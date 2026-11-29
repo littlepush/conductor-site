@@ -117,25 +117,12 @@ EXPECTED_FOREIGN_KEYS = {
 }
 
 EXPECTED_CHECK_CONSTRAINTS = {
-    "device_codes_status_check": (
-        "status",
-        "'pending'::text",
-        "'approved'::text",
-        "'consumed'::text",
-    ),
-    "external_login_requests_state_hash_check": ("length(state_hash) = 32",),
-    "external_login_requests_browser_hash_check": ("length(browser_hash) = 32",),
-    "external_login_requests_provider_check": (
-        "provider",
-        "'google'::text",
-        "'github'::text",
-        "'oidc'::text",
-    ),
-    "external_login_requests_verifier_check": ("length(verifier) = 43",),
-    "external_login_requests_nonce_check": (
-        "nonce IS NULL",
-        "length(nonce) = 43",
-    ),
+    "device_codes_status_check",
+    "external_login_requests_state_hash_check",
+    "external_login_requests_browser_hash_check",
+    "external_login_requests_provider_check",
+    "external_login_requests_verifier_check",
+    "external_login_requests_nonce_check",
 }
 
 
@@ -145,6 +132,56 @@ async def _initialized_database(database_url: str) -> Database:
     await database.connect()
     await database.init_schema()
     return database
+
+
+async def _insert_external_login_request(
+    database: Database,
+    marker: int,
+    *,
+    state_hash: bytes | None = None,
+    browser_hash: bytes = b"b" * 32,
+    provider: str = "google",
+    verifier: str = "v" * 43,
+    nonce: str | None = None,
+) -> None:
+    await database.pool.execute(
+        "INSERT INTO external_login_requests("
+        "state_hash, browser_hash, provider, issuer, client_id, verifier, nonce,"
+        " next_path, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        state_hash if state_hash is not None else bytes([marker]) * 32,
+        browser_hash,
+        provider,
+        "https://issuer.example",
+        "client-id",
+        verifier,
+        nonce,
+        "/",
+        "2027-01-02T03:04:05.000Z",
+    )
+
+
+async def _assert_external_login_request_rejected(
+    database: Database,
+    constraint_name: str,
+    marker: int,
+    *,
+    state_hash: bytes | None = None,
+    browser_hash: bytes = b"b" * 32,
+    provider: str = "google",
+    verifier: str = "v" * 43,
+    nonce: str | None = None,
+) -> None:
+    with pytest.raises(asyncpg.CheckViolationError) as error:
+        await _insert_external_login_request(
+            database,
+            marker,
+            state_hash=state_hash,
+            browser_hash=browser_hash,
+            provider=provider,
+            verifier=verifier,
+            nonce=nonce,
+        )
+    assert error.value.constraint_name == constraint_name
 
 
 @pytest.mark.asyncio
@@ -214,17 +251,12 @@ async def test_empty_database_creates_exact_schema_and_second_start_is_safe(
 
         check_constraints = await database.pool.fetch(
             """
-            SELECT conname, pg_get_constraintdef(oid) AS definition
+            SELECT conname
             FROM pg_catalog.pg_constraint
             WHERE contype = 'c' AND connamespace = 'public'::regnamespace
             """
         )
-        check_definitions = {
-            row["conname"]: " ".join(row["definition"].split()) for row in check_constraints
-        }
-        assert check_definitions.keys() == EXPECTED_CHECK_CONSTRAINTS.keys()
-        for name, required_fragments in EXPECTED_CHECK_CONSTRAINTS.items():
-            assert all(fragment in check_definitions[name] for fragment in required_fragments)
+        assert {row["conname"] for row in check_constraints} == EXPECTED_CHECK_CONSTRAINTS
         assert (
             await database.pool.fetchval("SELECT value FROM meta WHERE key = 'schema_version'")
             == "1"
@@ -234,6 +266,105 @@ async def test_empty_database_creates_exact_schema_and_second_start_is_safe(
 
     reopened = await _initialized_database(database_url)
     await reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_check_constraints_accept_and_reject_expected_values(
+    database_url: str,
+) -> None:
+    """Each check constraint accepts valid values and rejects values outside its rule."""
+    database = await _initialized_database(database_url)
+    try:
+        for marker, status in enumerate(("pending", "approved", "consumed"), start=1):
+            await database.pool.execute(
+                "INSERT INTO device_codes("
+                "code_hash, user_code_hash, device_name, status, created_at, expires_at)"
+                " VALUES ($1, $2, $3, $4, $5, $6)",
+                bytes([marker]),
+                bytes([marker + 10]),
+                "Test device",
+                status,
+                "2026-01-02T03:04:05.000Z",
+                "2027-01-02T03:04:05.000Z",
+            )
+        with pytest.raises(asyncpg.CheckViolationError) as status_error:
+            await database.pool.execute(
+                "INSERT INTO device_codes("
+                "code_hash, user_code_hash, device_name, status, created_at, expires_at)"
+                " VALUES ($1, $2, $3, $4, $5, $6)",
+                b"invalid-status",
+                b"invalid-user-code",
+                "Test device",
+                "rejected",
+                "2026-01-02T03:04:05.000Z",
+                "2027-01-02T03:04:05.000Z",
+            )
+        assert status_error.value.constraint_name == "device_codes_status_check"
+
+        for marker, provider in enumerate(("google", "github", "oidc"), start=20):
+            await _insert_external_login_request(
+                database,
+                marker,
+                provider=provider,
+                nonce=None if marker == 20 else "n" * 43,
+            )
+
+        await _assert_external_login_request_rejected(
+            database,
+            "external_login_requests_state_hash_check",
+            30,
+            state_hash=b"s" * 31,
+        )
+        await _assert_external_login_request_rejected(
+            database,
+            "external_login_requests_state_hash_check",
+            31,
+            state_hash=b"s" * 33,
+        )
+        await _assert_external_login_request_rejected(
+            database,
+            "external_login_requests_browser_hash_check",
+            32,
+            browser_hash=b"b" * 31,
+        )
+        await _assert_external_login_request_rejected(
+            database,
+            "external_login_requests_browser_hash_check",
+            33,
+            browser_hash=b"b" * 33,
+        )
+        await _assert_external_login_request_rejected(
+            database,
+            "external_login_requests_provider_check",
+            34,
+            provider="saml",
+        )
+        await _assert_external_login_request_rejected(
+            database,
+            "external_login_requests_verifier_check",
+            35,
+            verifier="v" * 42,
+        )
+        await _assert_external_login_request_rejected(
+            database,
+            "external_login_requests_verifier_check",
+            36,
+            verifier="v" * 44,
+        )
+        await _assert_external_login_request_rejected(
+            database,
+            "external_login_requests_nonce_check",
+            37,
+            nonce="n" * 42,
+        )
+        await _assert_external_login_request_rejected(
+            database,
+            "external_login_requests_nonce_check",
+            38,
+            nonce="n" * 44,
+        )
+    finally:
+        await database.close()
 
 
 @pytest.mark.asyncio
