@@ -1310,6 +1310,7 @@ body[data-page="login"] .auth-switch {
   margin-top: 4px;
   font-size: 12px;
   color: var(--err);
+  overflow-wrap: anywhere;
 }
 
 .auth-submit {
@@ -1359,6 +1360,7 @@ body[data-page="login"] .auth-switch {
   text-align: center;
   font-size: 12px;
   color: var(--accent);
+  overflow-wrap: anywhere;
 }
 
 .auth-buttons {
@@ -1476,7 +1478,7 @@ body[data-page="login"] .auth-switch {
 }
 
 .service-row {
-  margin-top: 7px;
+  margin-top: var(--space-sm);
   height: 48px;
   display: flex;
   align-items: center;
@@ -1639,6 +1641,7 @@ body[data-page="login"] .auth-switch {
   margin-top: 12px;
   font-size: 12px;
   color: var(--err);
+  overflow-wrap: anywhere;
 }
 
 .modal-actions {
@@ -1675,7 +1678,7 @@ body[data-page="login"] .auth-switch {
     min-width: 0;
     height: auto;
     display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr);
     gap: var(--space-md);
     padding: var(--space-md);
     border: 1px solid var(--border-subtle);
@@ -1696,7 +1699,7 @@ body[data-page="login"] .auth-switch {
   }
 
   .service-last {
-    text-align: right;
+    text-align: left;
     overflow-wrap: anywhere;
   }
 

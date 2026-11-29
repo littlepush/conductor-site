@@ -68,6 +68,14 @@ def test_signed_in_pages_include_mobile_layout_contract() -> None:
     assert 'body[data-page="services"] .topbar' in css
     assert "min-height: var(--space-44)" in css
     assert "overflow-wrap: anywhere" in css
+    assert "--space-sm: 12px;" in css
+    assert ".service-row {\n  margin-top: var(--space-sm);" in css
+    narrow_css = css.rsplit("@media (max-width: 1023px)", 1)[1]
+    narrow_service_rule = narrow_css.split(".service-row {", 1)[1].split("}", 1)[0]
+    assert "grid-template-columns: minmax(0, 1fr);" in narrow_service_rule
+    for selector in (".field-error", ".auth-success", ".modal-error"):
+        rule = css.split(f"{selector} {{", 1)[1].split("}", 1)[0]
+        assert "overflow-wrap: anywhere;" in rule
     assert "overflow-x: hidden" not in css
     assert "max-height: calc(100dvh - 32px)" in css
     assert "overflow-y: auto" in css
