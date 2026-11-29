@@ -82,26 +82,26 @@ EXPECTED_COLUMNS = {
 }
 
 EXPECTED_INDEXES = {
-    "meta_pkey",
-    "users_pkey",
-    "users_email_key",
-    "web_sessions_pkey",
-    "idx_web_sessions_user",
-    "app_tokens_pkey",
-    "idx_app_tokens_user",
-    "device_codes_pkey",
-    "device_codes_user_code_hash_key",
-    "devices_pkey",
-    "devices_token_hash_key",
-    "idx_devices_user",
-    "services_pkey",
-    "services_device_id_key",
-    "idx_services_user",
-    "rate_limits_pkey",
-    "external_identities_pkey",
-    "idx_external_identities_user",
-    "external_login_requests_pkey",
-    "idx_external_login_requests_expires",
+    "meta_pkey": (("key",), True),
+    "users_pkey": (("id",), True),
+    "users_email_key": (("email",), True),
+    "web_sessions_pkey": (("id_hash",), True),
+    "idx_web_sessions_user": (("user_id",), False),
+    "app_tokens_pkey": (("token_hash",), True),
+    "idx_app_tokens_user": (("user_id",), False),
+    "device_codes_pkey": (("code_hash",), True),
+    "device_codes_user_code_hash_key": (("user_code_hash",), True),
+    "devices_pkey": (("id",), True),
+    "devices_token_hash_key": (("token_hash",), True),
+    "idx_devices_user": (("user_id",), False),
+    "services_pkey": (("id",), True),
+    "services_device_id_key": (("device_id",), True),
+    "idx_services_user": (("user_id", "name", "id"), False),
+    "rate_limits_pkey": (("scope", "subject_hash"), True),
+    "external_identities_pkey": (("issuer", "subject"), True),
+    "idx_external_identities_user": (("user_id",), False),
+    "external_login_requests_pkey": (("state_hash",), True),
+    "idx_external_login_requests_expires": (("expires_at",), False),
 }
 
 EXPECTED_FOREIGN_KEYS = {
@@ -113,6 +113,28 @@ EXPECTED_FOREIGN_KEYS = {
     "services_user_id_fkey": "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE",
     "external_identities_user_id_fkey": (
         "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE"
+    ),
+}
+
+EXPECTED_CHECK_CONSTRAINTS = {
+    "device_codes_status_check": (
+        "status",
+        "'pending'::text",
+        "'approved'::text",
+        "'consumed'::text",
+    ),
+    "external_login_requests_state_hash_check": ("length(state_hash) = 32",),
+    "external_login_requests_browser_hash_check": ("length(browser_hash) = 32",),
+    "external_login_requests_provider_check": (
+        "provider",
+        "'google'::text",
+        "'github'::text",
+        "'oidc'::text",
+    ),
+    "external_login_requests_verifier_check": ("length(verifier) = 43",),
+    "external_login_requests_nonce_check": (
+        "nonce IS NULL",
+        "length(nonce) = 43",
     ),
 }
 
@@ -153,9 +175,31 @@ async def test_empty_database_creates_exact_schema_and_second_start_is_safe(
         assert {name: tuple(value) for name, value in actual_columns.items()} == EXPECTED_COLUMNS
 
         indexes = await database.pool.fetch(
-            "SELECT indexname FROM pg_catalog.pg_indexes WHERE schemaname = 'public'"
+            """
+            SELECT index_table.relname AS index_name, index_record.indisunique,
+                   array_agg(column_record.attname ORDER BY index_column.ordinality)
+                       AS column_names
+            FROM pg_catalog.pg_index AS index_record
+            JOIN pg_catalog.pg_class AS table_record
+              ON table_record.oid = index_record.indrelid
+            JOIN pg_catalog.pg_namespace AS namespace_record
+              ON namespace_record.oid = table_record.relnamespace
+            JOIN pg_catalog.pg_class AS index_table
+              ON index_table.oid = index_record.indexrelid
+            CROSS JOIN LATERAL unnest(index_record.indkey) WITH ORDINALITY
+              AS index_column(attnum, ordinality)
+            JOIN pg_catalog.pg_attribute AS column_record
+              ON column_record.attrelid = table_record.oid
+             AND column_record.attnum = index_column.attnum
+            WHERE namespace_record.nspname = 'public'
+              AND table_record.relname = ANY($1::text[])
+            GROUP BY index_table.relname, index_record.indisunique
+            """,
+            sorted(TABLE_NAMES),
         )
-        assert {row["indexname"] for row in indexes} == EXPECTED_INDEXES
+        assert {
+            row["index_name"]: (tuple(row["column_names"]), row["indisunique"]) for row in indexes
+        } == EXPECTED_INDEXES
 
         foreign_keys = await database.pool.fetch(
             """
@@ -167,6 +211,20 @@ async def test_empty_database_creates_exact_schema_and_second_start_is_safe(
         assert {row["conname"]: row["definition"] for row in foreign_keys} == (
             EXPECTED_FOREIGN_KEYS
         )
+
+        check_constraints = await database.pool.fetch(
+            """
+            SELECT conname, pg_get_constraintdef(oid) AS definition
+            FROM pg_catalog.pg_constraint
+            WHERE contype = 'c' AND connamespace = 'public'::regnamespace
+            """
+        )
+        check_definitions = {
+            row["conname"]: " ".join(row["definition"].split()) for row in check_constraints
+        }
+        assert check_definitions.keys() == EXPECTED_CHECK_CONSTRAINTS.keys()
+        for name, required_fragments in EXPECTED_CHECK_CONSTRAINTS.items():
+            assert all(fragment in check_definitions[name] for fragment in required_fragments)
         assert (
             await database.pool.fetchval("SELECT value FROM meta WHERE key = 'schema_version'")
             == "1"
@@ -213,23 +271,34 @@ async def test_schema_creation_failure_rolls_back_every_table(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("existing_object", ["table", "view"])
-async def test_existing_business_name_without_meta_is_rejected(
-    database_url: str, existing_object: str
-) -> None:
-    """A business table or same-named non-table cannot be treated as an empty database."""
+async def test_existing_business_table_without_meta_is_rejected(database_url: str) -> None:
+    """A business table without the remaining schema cannot be treated as an empty database."""
     connection = await asyncpg.connect(database_url)
     try:
-        if existing_object == "table":
-            await connection.execute("CREATE TABLE users(id text)")
-        else:
-            await connection.execute("CREATE VIEW users AS SELECT 'id'::text AS id")
+        await connection.execute("CREATE TABLE users(id text)")
     finally:
         await connection.close()
     database = Database(database_url)
     await database.connect()
     try:
         with pytest.raises(DatabaseSchemaError, match="incomplete"):
+            await database.init_schema()
+    finally:
+        await database.close()
+
+
+@pytest.mark.asyncio
+async def test_same_named_view_in_complete_schema_is_rejected(database_url: str) -> None:
+    """A view using a required table name is rejected when every other table is valid."""
+    database = await _initialized_database(database_url)
+    try:
+        await database.pool.execute("DROP TABLE rate_limits")
+        await database.pool.execute(
+            "CREATE VIEW rate_limits AS"
+            " SELECT 'scope'::text AS scope, '\\x00'::bytea AS subject_hash,"
+            " '2000-01-01T00:00:00.000Z'::text AS window_started_at, 1 AS attempts"
+        )
+        with pytest.raises(DatabaseSchemaError, match="not ordinary tables: rate_limits"):
             await database.init_schema()
     finally:
         await database.close()
