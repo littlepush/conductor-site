@@ -118,10 +118,10 @@ The response has the following required fields. None of these fields are `null`.
 |---|---|---|
 | `status` | string | Currently always `ok`. It means that the Site process handled this request successfully. It does not report database or external identity provider availability. |
 | `login_methods` | array of objects | Web sign-in methods in password, Google, GitHub, and OIDC order. Password is always present; external providers are present only when enabled. |
-| `login_methods[].id` | string | Stable identifier. Current values are `password`, `google`, `github`, and `oidc`. |
+| `login_methods[].id` | string | Stable identifier that is unique within the array. Current values are `password`, `google`, `github`, and `oidc`. |
 | `login_methods[].flow` | string | `password` for the email and password form, or `browser_redirect` for an external provider. |
-| `login_methods[].display_name` | string | Text to display to the user. The password method uses `Email and password`; OIDC uses its configured display name, or `SSO` by default. |
-| `login_methods[].start_path` | string | Same-origin absolute path used to start sign-in. It has no scheme, host, query, or fragment. |
+| `login_methods[].display_name` | string | Text to display to the user. The password method uses `Email and password`; an OIDC display name contains 1–64 characters and defaults to `SSO`. |
+| `login_methods[].start_path` | string | Same-origin absolute path used to start sign-in. It starts with exactly one slash and has no scheme, host, query, or fragment. |
 
 An instance with OIDC enabled can return:
 
@@ -149,7 +149,9 @@ For `flow: "password"`, send a JSON object containing `email:string` and `passwo
 
 For `flow: "browser_redirect"`, send an empty JSON object to `start_path` with a same-origin POST. The optional `next:string` field follows the rules in §3.2. Open the returned `authorization_url` in the same browser session. A successful callback creates a website session. This flow does not issue an iOS account token.
 
-Clients should process methods in response order, ignore unknown response fields, and ignore methods whose `flow` they do not support. A connection failure, timeout, non-200 response, or invalid response means that Site status is unknown; it does not mean that the instance has no sign-in methods.
+Clients should process methods in response order and ignore unknown response fields. They must ignore methods whose `flow` they do not support or whose `start_path` does not meet the same-origin path constraints above.
+
+An unexpected request handling failure returns HTTP 500 with `{"error":{"code":"internal_error","message":"internal server error"}}`. A connection failure, timeout, non-200 response, or invalid response means that Site status is unknown; it does not mean that the instance has no sign-in methods.
 
 ### 3.2 External Login API
 See §3.1 Public Site Status when a client needs to discover every enabled web sign-in method, including password, before sign-in.
