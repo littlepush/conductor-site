@@ -1,0 +1,299 @@
+"""Configuration tests (design doc §3, §4): the public URL scheme rule and env/flag merge.
+
+Remote entry points must be HTTPS/WSS, so plain HTTP is only accepted for
+loopback hosts (localhost / 127.x / ::1) where local development runs; the
+rule is enforced at load_config, the single write entry of the configuration.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from conductor_service.config import (
+    ENV_GITHUB_CLIENT_ID,
+    ENV_GITHUB_CLIENT_SECRET,
+    ENV_GITHUB_ENABLED,
+    ENV_GOOGLE_CLIENT_ID,
+    ENV_GOOGLE_CLIENT_SECRET,
+    ENV_GOOGLE_ENABLED,
+    ENV_OIDC_CLIENT_ID,
+    ENV_OIDC_CLIENT_SECRET,
+    ENV_OIDC_DISPLAY_NAME,
+    ENV_OIDC_ENABLED,
+    ENV_OIDC_ISSUER,
+    load_config,
+    public_origin_of,
+    validate_public_url,
+)
+
+PROVIDER_ENV_NAMES = (
+    ENV_GOOGLE_ENABLED,
+    ENV_GOOGLE_CLIENT_ID,
+    ENV_GOOGLE_CLIENT_SECRET,
+    ENV_GITHUB_ENABLED,
+    ENV_GITHUB_CLIENT_ID,
+    ENV_GITHUB_CLIENT_SECRET,
+    ENV_OIDC_ENABLED,
+    ENV_OIDC_ISSUER,
+    ENV_OIDC_CLIENT_ID,
+    ENV_OIDC_CLIENT_SECRET,
+    ENV_OIDC_DISPLAY_NAME,
+)
+
+
+@pytest.fixture(autouse=True)
+def clear_provider_environment(monkeypatch) -> None:
+    """Keep provider configuration tests independent of the process environment."""
+    for name in PROVIDER_ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://conductor.example.com",
+        "http://127.0.0.1:8420",
+        "http://127.168.1.2:8420",
+        "http://localhost:8420",
+        "http://[::1]:8420",
+    ],
+)
+def test_validate_public_url_accepts_https_and_loopback_http(url: str) -> None:
+    """HTTPS everywhere; plain HTTP only for the localhost name and loopback IP literals."""
+    validate_public_url(url)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://conductor.example.com",
+        "http://conductor.example.com:8443",
+        "ftp://conductor.example.com",
+        # Domain names that merely look like loopback addresses are still
+        # domains: only the localhost name and IP literals count as loopback.
+        "http://127.example.com:8420",
+        "http://sub.localhost:8420",
+    ],
+)
+def test_validate_public_url_rejects_plain_http_sites(url: str) -> None:
+    """A non-loopback plain-HTTP address cannot become the public origin (design doc §3)."""
+    with pytest.raises(ValueError, match="HTTPS"):
+        validate_public_url(url)
+
+
+def test_load_config_rejects_plain_http_site(tmp_path, monkeypatch) -> None:
+    """load_config fails fast when the environment carries a plain-HTTP site origin."""
+    monkeypatch.setenv("CONDUCTOR_SERVICE_PUBLIC_URL", "http://conductor.example.com")
+    with pytest.raises(ValueError, match="HTTPS"):
+        load_config(cli_home=str(tmp_path))
+
+
+def test_load_config_defaults_to_loopback_http(tmp_path, monkeypatch) -> None:
+    """Without configuration the service defaults to the loopback development origin."""
+    for name in (
+        "CONDUCTOR_SERVICE_PUBLIC_URL",
+        "CONDUCTOR_SERVICE_HOST",
+        "CONDUCTOR_SERVICE_PORT",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    config = load_config(cli_home=str(tmp_path))
+    assert config.public_url == "http://127.0.0.1:8420"
+    assert config.public_origin == "http://127.0.0.1:8420"
+
+
+def test_load_config_accepts_https_public_url(tmp_path) -> None:
+    """An HTTPS origin passes through with its origin form normalized."""
+    config = load_config(
+        cli_home=str(tmp_path),
+        cli_port=8443,
+        cli_public_url="https://conductor.example.com",
+    )
+    assert config.public_url == "https://conductor.example.com"
+    assert config.public_origin == "https://conductor.example.com"
+    assert config.db_path == tmp_path / "conductor-service.db"
+
+
+def test_load_config_rejects_url_with_path_or_query(tmp_path) -> None:
+    """The public URL is an origin only: no path, query or fragment (design doc §4)."""
+    with pytest.raises(ValueError, match="path"):
+        load_config(cli_home=str(tmp_path), cli_public_url="https://conductor.example.com/site")
+
+
+def test_public_origin_normalizes_explicit_and_default_ports() -> None:
+    """Origin comparison input: default ports dropped, explicit ports kept, host lowercased."""
+    assert public_origin_of("https://Conductor.Example.com") == "https://conductor.example.com"
+    assert public_origin_of("https://conductor.example.com:8443") == (
+        "https://conductor.example.com:8443"
+    )
+    assert public_origin_of("http://localhost") == "http://localhost"
+
+
+@pytest.mark.parametrize(
+    ("google_enabled", "github_enabled", "oidc_enabled"),
+    [
+        (False, False, False),
+        (False, False, True),
+        (False, True, False),
+        (False, True, True),
+        (True, False, False),
+        (True, False, True),
+        (True, True, False),
+        (True, True, True),
+    ],
+)
+def test_provider_switches_are_independent(
+    tmp_path, monkeypatch, google_enabled: bool, github_enabled: bool, oidc_enabled: bool
+) -> None:
+    """Every combination enables only its selected provider groups."""
+    values = {
+        ENV_GOOGLE_ENABLED: str(google_enabled),
+        ENV_GOOGLE_CLIENT_ID: "google-client",
+        ENV_GOOGLE_CLIENT_SECRET: "google-secret",
+        ENV_GITHUB_ENABLED: str(github_enabled),
+        ENV_GITHUB_CLIENT_ID: "github-client",
+        ENV_GITHUB_CLIENT_SECRET: "github-secret",
+        ENV_OIDC_ENABLED: str(oidc_enabled),
+        ENV_OIDC_ISSUER: "https://id.example.org/realms/team",
+        ENV_OIDC_CLIENT_ID: "oidc-client",
+        ENV_OIDC_CLIENT_SECRET: "oidc-secret",
+        ENV_OIDC_DISPLAY_NAME: "Team SSO",
+    }
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+
+    config = load_config(cli_home=str(tmp_path))
+
+    assert (config.google is not None) is google_enabled
+    assert (config.github is not None) is github_enabled
+    assert (config.oidc is not None) is oidc_enabled
+    assert config.google_enabled is google_enabled
+    assert config.github_enabled is github_enabled
+    assert config.oidc_enabled is oidc_enabled
+    assert "google-secret" not in repr(config)
+    assert "github-secret" not in repr(config)
+    assert "oidc-secret" not in repr(config)
+
+
+def test_provider_switches_default_to_disabled(tmp_path) -> None:
+    """Password-only deployments need no external provider variables."""
+    config = load_config(cli_home=str(tmp_path))
+    assert config.google is None
+    assert config.github is None
+    assert config.oidc is None
+
+
+def test_disabled_providers_ignore_their_other_values(tmp_path, monkeypatch) -> None:
+    """Residual fields do not configure or validate a disabled provider."""
+    for name in (ENV_GOOGLE_ENABLED, ENV_GITHUB_ENABLED, ENV_OIDC_ENABLED):
+        monkeypatch.setenv(name, " false ")
+    monkeypatch.setenv(ENV_GOOGLE_CLIENT_SECRET, "")
+    monkeypatch.setenv(ENV_GITHUB_CLIENT_ID, "")
+    monkeypatch.setenv(ENV_OIDC_ISSUER, "http://invalid.example")
+    monkeypatch.setenv(ENV_OIDC_DISPLAY_NAME, "\n")
+
+    config = load_config(cli_home=str(tmp_path))
+
+    assert config.google is None
+    assert config.github is None
+    assert config.oidc is None
+
+
+@pytest.mark.parametrize("name", [ENV_GOOGLE_ENABLED, ENV_GITHUB_ENABLED, ENV_OIDC_ENABLED])
+@pytest.mark.parametrize("value", ["", "yes", "1"])
+def test_provider_switch_rejects_invalid_boolean(
+    tmp_path, monkeypatch, name: str, value: str
+) -> None:
+    """An explicit provider switch accepts only true or false."""
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=name):
+        load_config(cli_home=str(tmp_path))
+
+
+@pytest.mark.parametrize(
+    ("enabled_name", "present_values", "missing_name"),
+    [
+        (
+            ENV_GOOGLE_ENABLED,
+            {ENV_GOOGLE_CLIENT_SECRET: "configured-private-value"},
+            ENV_GOOGLE_CLIENT_ID,
+        ),
+        (
+            ENV_GITHUB_ENABLED,
+            {ENV_GITHUB_CLIENT_ID: "configured-client-value"},
+            ENV_GITHUB_CLIENT_SECRET,
+        ),
+        (
+            ENV_OIDC_ENABLED,
+            {
+                ENV_OIDC_ISSUER: "https://id.example.org",
+                ENV_OIDC_CLIENT_ID: "configured-client-value",
+            },
+            ENV_OIDC_CLIENT_SECRET,
+        ),
+    ],
+)
+def test_enabled_provider_requires_its_own_fields(
+    tmp_path,
+    monkeypatch,
+    enabled_name: str,
+    present_values: dict[str, str],
+    missing_name: str,
+) -> None:
+    """A provider fails configuration when one of its enabled fields is missing."""
+    monkeypatch.setenv(enabled_name, "true")
+    for name, value in present_values.items():
+        monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=missing_name) as info:
+        load_config(cli_home=str(tmp_path))
+    assert all(value not in str(info.value) for value in present_values.values())
+
+
+@pytest.mark.parametrize(
+    "issuer",
+    [
+        "http://id.example.org",
+        "id.example.org",
+        "https://user@id.example.org",
+        "https://id.example.org?tenant=team",
+        "https://id.example.org?",
+        "https://id.example.org#team",
+        "https://id.example.org#",
+        "https://id.example.org:bad",
+        "https://[invalid",
+        " https://id.example.org",
+        "https://id.example.org/team name",
+    ],
+)
+def test_oidc_issuer_requires_absolute_https_url(tmp_path, monkeypatch, issuer: str) -> None:
+    """The private issuer is trusted only in the documented HTTPS URL form."""
+    monkeypatch.setenv(ENV_OIDC_ENABLED, "true")
+    monkeypatch.setenv(ENV_OIDC_ISSUER, issuer)
+    monkeypatch.setenv(ENV_OIDC_CLIENT_ID, "client")
+    monkeypatch.setenv(ENV_OIDC_CLIENT_SECRET, "secret")
+    with pytest.raises(ValueError, match=ENV_OIDC_ISSUER):
+        load_config(cli_home=str(tmp_path))
+
+
+def test_oidc_display_name_is_trimmed_and_defaults_to_sso(tmp_path, monkeypatch) -> None:
+    """The optional label has a stable default and removes surrounding whitespace."""
+    monkeypatch.setenv(ENV_OIDC_ENABLED, "true")
+    monkeypatch.setenv(ENV_OIDC_ISSUER, "https://id.example.org/realms/team")
+    monkeypatch.setenv(ENV_OIDC_CLIENT_ID, "client")
+    monkeypatch.setenv(ENV_OIDC_CLIENT_SECRET, "secret")
+    assert load_config(cli_home=str(tmp_path)).oidc.display_name == "SSO"
+
+    monkeypatch.setenv(ENV_OIDC_DISPLAY_NAME, "  Team SSO  ")
+    oidc = load_config(cli_home=str(tmp_path)).oidc
+    assert oidc is not None and oidc.display_name == "Team SSO"
+
+
+@pytest.mark.parametrize("display_name", ["", "   ", "line\nbreak", "x" * 65])
+def test_oidc_display_name_rejects_invalid_text(tmp_path, monkeypatch, display_name: str) -> None:
+    """The private provider label is short plain text."""
+    monkeypatch.setenv(ENV_OIDC_ENABLED, "true")
+    monkeypatch.setenv(ENV_OIDC_ISSUER, "https://id.example.org")
+    monkeypatch.setenv(ENV_OIDC_CLIENT_ID, "client")
+    monkeypatch.setenv(ENV_OIDC_CLIENT_SECRET, "secret")
+    monkeypatch.setenv(ENV_OIDC_DISPLAY_NAME, display_name)
+    with pytest.raises(ValueError, match=ENV_OIDC_DISPLAY_NAME):
+        load_config(cli_home=str(tmp_path))
