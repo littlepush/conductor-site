@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from aiohttp.test_utils import TestClient
 
@@ -45,6 +47,25 @@ async def test_site_assets_are_served(client: TestClient) -> None:
         response = await client.get(f"/site/{tail}")
         assert response.status == 200, tail
         assert response.content_type == content_type, tail
+
+
+def test_signed_in_pages_include_mobile_layout_contract() -> None:
+    """Services and authorization keep their mobile controls usable without horizontal overflow."""
+    site_directory = Path(__file__).parents[1] / "src" / "conductor_service" / "site"
+    services = (site_directory / "services.html").read_text()
+    activate = (site_directory / "activate.html").read_text()
+    css = (site_directory / "site.css").read_text()
+    script = (site_directory / "site.js").read_text()
+
+    assert 'id="services-loading" role="status"' in services
+    assert 'id="services-error" role="alert"' in services
+    assert 'name="viewport" content="width=device-width, initial-scale=1.0"' in activate
+    assert "@media (max-width: 1023px)" in css
+    assert 'body[data-page="services"] .topbar' in css
+    assert "min-height: var(--space-44)" in css
+    assert "overflow-wrap: anywhere" in css
+    assert 'event.key !== "Tab"' in script
+    assert "deleteReturnFocus.isConnected" in script
 
 
 @pytest.mark.asyncio

@@ -369,6 +369,7 @@ function serviceRow(item, onDelete) {
 
   const status = document.createElement("span");
   status.className = "service-status";
+  status.dataset.label = "Status";
   const dot = document.createElement("span");
   dot.className = `status-dot ${item.online ? "online" : "offline"}`;
   const label = document.createElement("span");
@@ -379,6 +380,7 @@ function serviceRow(item, onDelete) {
 
   const last = document.createElement("span");
   last.className = "service-last";
+  last.dataset.label = "Last seen";
   last.textContent = formatLastSeen(item.last_seen_at);
   row.appendChild(last);
 
@@ -411,6 +413,7 @@ function serviceRow(item, onDelete) {
 
 async function initServicesPage() {
   const rowsEl = document.getElementById("service-rows");
+  const loadingEl = document.getElementById("services-loading");
   const emptyEl = document.getElementById("services-empty");
   const countEl = document.getElementById("services-count");
   const errorEl = document.getElementById("services-error");
@@ -419,6 +422,7 @@ async function initServicesPage() {
   const deleteError = document.getElementById("delete-error");
   const deleteConfirm = document.getElementById("delete-confirm");
   let pendingDelete = null;
+  let deleteReturnFocus = null;
 
   const me = await api("/api/conductor/me");
   if (me.status !== 200) {
@@ -434,6 +438,7 @@ async function initServicesPage() {
     }
     countEl.textContent = String(items.length);
     emptyEl.hidden = items.length > 0;
+    loadingEl.hidden = true;
   }
 
   const list = await api("/api/conductor/services");
@@ -444,6 +449,7 @@ async function initServicesPage() {
     return;
   }
   if (list.status !== 200) {
+    loadingEl.hidden = true;
     errorEl.textContent = errorText(list.body, "the service list is unavailable");
     errorEl.hidden = false;
     return;
@@ -452,16 +458,24 @@ async function initServicesPage() {
 
   function openDelete(item) {
     pendingDelete = item;
+    deleteReturnFocus = document.activeElement;
     deleteError.hidden = true;
     deleteConfirm.disabled = false;
     // S4.3.2: one consequence sentence with the service name in it.
     deleteBody.textContent = `Removes ${item.name} and its remote access. The podium on your machine keeps running locally.`;
     scrim.classList.add("modal-open");
+    document.getElementById("delete-cancel").focus();
   }
 
   function closeDelete() {
     pendingDelete = null;
     scrim.classList.remove("modal-open");
+    const focusTarget =
+      deleteReturnFocus instanceof HTMLElement && deleteReturnFocus.isConnected
+        ? deleteReturnFocus
+        : document.getElementById("signout");
+    deleteReturnFocus = null;
+    focusTarget.focus();
   }
 
   document.getElementById("delete-cancel").addEventListener("click", closeDelete);
@@ -469,7 +483,24 @@ async function initServicesPage() {
     if (event.target === scrim) closeDelete();
   });
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") closeDelete();
+    if (!scrim.classList.contains("modal-open")) return;
+    if (event.key === "Escape") {
+      closeDelete();
+      return;
+    }
+    if (event.key !== "Tab") return;
+    const focusable = Array.from(
+      scrim.querySelectorAll('button:not([disabled]), [href], [tabindex]:not([tabindex="-1"])'),
+    );
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
   });
 
   deleteConfirm.addEventListener("click", async () => {
