@@ -449,7 +449,17 @@ async function initServicesPage() {
     loadingEl.hidden = true;
   }
 
-  const list = await api("/api/conductor/services");
+  let list;
+  try {
+    list = await api("/api/conductor/services");
+  } catch {
+    tableEl.hidden = true;
+    loadingEl.hidden = true;
+    errorEl.textContent =
+      "network · the request could not be sent, check the connection and try again";
+    errorEl.hidden = false;
+    return;
+  }
   if (list.status === 401) {
     // The session expired between the page load and this call (S4.3): jump to
     // /login and come back to this page afterwards.
@@ -516,20 +526,34 @@ async function initServicesPage() {
 
   deleteConfirm.addEventListener("click", async () => {
     if (!pendingDelete) return;
+    const deletingItem = pendingDelete;
+    const deletingReturnFocus = deleteReturnFocus;
     deleteConfirm.disabled = true;
     deleteCancel.focus();
     deleteError.hidden = true;
     try {
-      const { status, body } = await api(`/api/conductor/devices/${pendingDelete.device_id}`, {
+      const { status, body } = await api(`/api/conductor/devices/${deletingItem.device_id}`, {
         method: "DELETE",
       });
       if (status === 204) {
-        const deletedIndex = list.body.items.findIndex((item) => item.id === pendingDelete.id);
-        const items = list.body.items.filter((item) => item.id !== pendingDelete.id);
+        const deletedIndex = list.body.items.findIndex((item) => item.id === deletingItem.id);
+        const items = list.body.items.filter((item) => item.id !== deletingItem.id);
+        const restoreAfterClosedDialog =
+          !scrim.classList.contains("modal-open") && document.activeElement === deletingReturnFocus;
         list.body.items = items;
         render(items);
         const nextIndex = Math.min(deletedIndex, items.length - 1);
-        closeDelete(nextIndex >= 0 ? rowsEl.children[nextIndex] : titleEl);
+        const nextFocus = nextIndex >= 0 ? rowsEl.children[nextIndex] : titleEl;
+        if (pendingDelete === deletingItem) {
+          closeDelete(nextFocus);
+        } else if (pendingDelete) {
+          const pendingIndex = items.findIndex((item) => item.id === pendingDelete.id);
+          if (pendingIndex >= 0) {
+            deleteReturnFocus = rowsEl.children[pendingIndex].querySelector(".service-delete");
+          }
+        } else if (restoreAfterClosedDialog) {
+          nextFocus.focus();
+        }
         return;
       }
       if (status === 401) {
@@ -537,11 +561,13 @@ async function initServicesPage() {
         goToLogin();
         return;
       }
+      if (pendingDelete !== deletingItem) return;
       deleteConfirm.disabled = false;
       deleteError.textContent = errorText(body, "the service could not be removed");
       deleteError.hidden = false;
     } catch {
       // No answer at all: the retry must stay possible in this modal.
+      if (pendingDelete !== deletingItem) return;
       deleteConfirm.disabled = false;
       deleteError.textContent =
         "network · the request could not be sent, check the connection and try again";
