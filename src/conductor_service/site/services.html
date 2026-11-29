@@ -1,0 +1,74 @@
+<!doctype html>
+<!-- conductor site services list (designs/web/screens/S4.3-site-services.png,
+     empty state S4.3.1, delete confirm S4.3.2). The rows render through site.js
+     from GET /api/conductor/services; user data goes in via textContent only. -->
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2040%2040%22%3E%3Crect%20width%3D%2240%22%20height%3D%2240%22%20rx%3D%229%22%20fill%3D%22%234AFF8A%22%2F%3E%3Cpath%20d%3D%22M15%2021.5%20L30.5%2011.5%22%20stroke%3D%22%230A0E0A%22%20stroke-width%3D%224%22%20stroke-linecap%3D%22round%22%20fill%3D%22none%22%2F%3E%3Cpath%20d%3D%22M19.5%2022%20L19.5%2035%22%20stroke%3D%22%230A0E0A%22%20stroke-width%3D%224%22%20stroke-linecap%3D%22round%22%20fill%3D%22none%22%2F%3E%3C%2Fsvg%3E" />
+    <title>Services — CONDUCTOR</title>
+    <link rel="stylesheet" href="/site/site.css" />
+  </head>
+  <body data-page="services">
+    <header class="topbar">
+      <a class="topbar-brand" href="/">
+        <span class="logo-chip" style="width: 18px; height: 18px">
+          <svg width="18" height="18" viewBox="0 0 40 40" aria-hidden="true">
+            <path d="M15 21.5 L30.5 11.5" stroke="#0A0E0A" stroke-width="4" stroke-linecap="round" fill="none" />
+            <path d="M19.5 22 L19.5 35" stroke="#0A0E0A" stroke-width="4" stroke-linecap="round" fill="none" />
+          </svg>
+        </span>
+        <span class="topbar-wordmark">CONDUCTOR</span>
+      </a>
+      <nav class="topbar-actions">
+        <span class="topbar-email" id="account-email"></span>
+        <button class="btn btn-ghost topbar-btn" type="button" id="signout">Sign out</button>
+      </nav>
+    </header>
+    <main class="page-column">
+      <section class="services-body">
+        <div class="services-title-row">
+          <span class="services-title">Services</span>
+          <span class="services-count" id="services-count">0</span>
+        </div>
+        <div class="services-table">
+          <div class="services-head">
+            <span class="service-col-name">Name</span>
+            <span class="service-col-status">Status</span>
+            <span class="service-col-last">Last seen</span>
+            <span style="width: 118px; flex: none"></span>
+          </div>
+          <div id="service-rows"></div>
+        </div>
+        <div class="services-empty" id="services-empty" hidden>
+          <span class="logo-chip" style="width: 40px; height: 40px">
+            <svg width="40" height="40" viewBox="0 0 40 40" aria-hidden="true">
+              <path d="M15 21.5 L30.5 11.5" stroke="#0A0E0A" stroke-width="4" stroke-linecap="round" fill="none" />
+              <path d="M19.5 22 L19.5 35" stroke="#0A0E0A" stroke-width="4" stroke-linecap="round" fill="none" />
+            </svg>
+          </span>
+          <div class="services-empty-title">No services yet</div>
+          <div class="services-empty-hint">
+            Sign in on a podium with the same account.<br />
+            It appears here once it connects.
+          </div>
+        </div>
+        <div class="services-note">Services appear here when a podium signs in with your account.</div>
+        <div class="services-error" id="services-error" hidden></div>
+      </section>
+    </main>
+    <div class="modal-scrim" id="delete-scrim">
+      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="delete-title">
+        <h2 class="modal-title" id="delete-title">Delete service</h2>
+        <p class="modal-body" id="delete-body"></p>
+        <div class="modal-error" id="delete-error" hidden></div>
+        <div class="modal-actions">
+          <button class="btn btn-ghost" type="button" id="delete-cancel">Cancel</button>
+          <button class="btn btn-danger" type="button" id="delete-confirm">Delete service</button>
+        </div>
+      </div>
+    </div>
+    <script src="/site/site.js"></script>
+  </body>
+</html>

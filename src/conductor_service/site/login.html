@@ -1,0 +1,60 @@
+<!doctype html>
+<!-- conductor site login (designs/web/screens/S4.1-site-login.png). Static markup;
+     the form posts through site.js and honors ?next= to return to the original page. -->
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="referrer" content="no-referrer" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2040%2040%22%3E%3Crect%20width%3D%2240%22%20height%3D%2240%22%20rx%3D%229%22%20fill%3D%22%234AFF8A%22%2F%3E%3Cpath%20d%3D%22M15%2021.5%20L30.5%2011.5%22%20stroke%3D%22%230A0E0A%22%20stroke-width%3D%224%22%20stroke-linecap%3D%22round%22%20fill%3D%22none%22%2F%3E%3Cpath%20d%3D%22M19.5%2022%20L19.5%2035%22%20stroke%3D%22%230A0E0A%22%20stroke-width%3D%224%22%20stroke-linecap%3D%22round%22%20fill%3D%22none%22%2F%3E%3C%2Fsvg%3E" />
+    <title>Sign in — CONDUCTOR</title>
+    <link rel="stylesheet" href="/site/site.css" />
+  </head>
+  <body data-page="login">
+    <header class="home-topbar">
+      <a class="home-brand" href="/">
+        <span class="home-logo">
+          <img src="/site/assets/conductor-logo.png" alt="" />
+        </span>
+        <span class="home-wordmark">CONDUCTOR</span>
+      </a>
+      <nav class="login-account-actions" aria-label="Account">
+        <a class="login-account-link" href="/register" data-auth-link="register">Create account</a>
+      </nav>
+    </header>
+    <main class="page-column">
+      <section class="auth-wrap">
+        <form class="auth-card" id="auth-form" novalidate>
+          <h1 class="auth-title">Sign in</h1>
+          <section class="external-auth" id="external-auth" aria-label="External sign-in options" hidden>
+            <div class="external-provider-buttons" id="external-provider-buttons"></div>
+            <div class="external-auth-status" id="external-auth-status" aria-live="polite" hidden>
+              <div class="external-auth-messages" id="external-auth-message"></div>
+              <button class="external-auth-retry" id="external-auth-retry" type="button" hidden>Retry</button>
+            </div>
+          </section>
+          <div class="auth-divider" id="auth-divider" hidden>
+            <span>or</span>
+          </div>
+          <div class="field">
+            <label class="field-label" for="email">Email</label>
+            <input class="field-input" type="email" id="email" name="email" autocomplete="email" spellcheck="false" />
+            <div class="field-error" id="email-error" hidden></div>
+          </div>
+          <div class="field">
+            <label class="field-label" for="password">Password</label>
+            <input class="field-input" type="password" id="password" name="password" autocomplete="current-password" />
+            <div class="field-error" id="password-error" hidden></div>
+          </div>
+          <button class="btn btn-primary auth-submit" type="submit" id="submit">Sign in</button>
+          <div class="auth-switch">
+            <span>No account yet?</span>
+            <a class="link" href="/register" data-auth-link="register">Create one</a>
+          </div>
+        </form>
+        <div class="auth-note">Sessions last 7 days. Sign in again to get a new session.</div>
+      </section>
+    </main>
+    <script src="/site/site.js"></script>
+  </body>
+</html>

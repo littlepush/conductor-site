@@ -1,0 +1,500 @@
+"""PostgreSQL storage operations for accounts, credentials, devices, and services."""
+
+from __future__ import annotations
+
+import hmac
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Literal
+
+import asyncpg
+
+from conductor_service.db import Database
+
+
+@dataclass(frozen=True)
+class ConsumedDevice:
+    """The outcome of a one-time device authorization consumption."""
+
+    user_id: str
+    account_email: str
+    device_name: str
+    device_id: str
+    service_id: str
+
+
+@dataclass(frozen=True)
+class ExternalAccountResult:
+    """The local-account result for one verified external identity."""
+
+    status: Literal["created", "existing", "account_exists"]
+    user_id: str | None
+    email: str
+
+
+@dataclass(frozen=True)
+class ExternalLoginRequest:
+    """A consumed external authorization request."""
+
+    provider: str
+    issuer: str
+    client_id: str
+    verifier: str
+    nonce: str | None
+    next_path: str
+
+
+class Store:
+    """All SQL access for the conductor service."""
+
+    def __init__(self, db: Database) -> None:
+        self._db = db
+
+    @asynccontextmanager
+    async def _transaction(self) -> AsyncIterator[asyncpg.Connection]:
+        """Borrow one connection and run an atomic READ COMMITTED transaction."""
+        async with (
+            self._db.pool.acquire() as connection,
+            connection.transaction(isolation="read_committed"),
+        ):
+            yield connection
+
+    # ---- users ----
+
+    async def create_user(
+        self, user_id: str, email: str, password_salt: bytes, password_hash: bytes, created_at: str
+    ) -> bool:
+        """Insert an account; return False when the normalized email already exists."""
+        inserted_id = await self._db.pool.fetchval(
+            "INSERT INTO users(id, email, password_salt, password_hash, created_at)"
+            " VALUES ($1, $2, $3, $4, $5)"
+            " ON CONFLICT(email) DO NOTHING RETURNING id",
+            user_id,
+            email,
+            password_salt,
+            password_hash,
+            created_at,
+        )
+        return inserted_id is not None
+
+    async def get_user_by_email(self, email: str) -> asyncpg.Record | None:
+        """Return the account row for a normalized email."""
+        return await self._db.pool.fetchrow(
+            "SELECT id, email, password_salt, password_hash, created_at FROM users WHERE email = $1",
+            email,
+        )
+
+    async def get_user_by_external_identity(
+        self, issuer: str, subject: str
+    ) -> asyncpg.Record | None:
+        """Return the local account linked to an exact external identity."""
+        return await self._db.pool.fetchrow(
+            "SELECT u.id, u.email, u.created_at FROM external_identities i"
+            " JOIN users u ON u.id = i.user_id"
+            " WHERE i.issuer = $1 AND i.subject = $2",
+            issuer,
+            subject,
+        )
+
+    async def find_or_create_external_user(
+        self,
+        *,
+        issuer: str,
+        subject: str,
+        email: str,
+        user_id: str,
+        password_salt: bytes,
+        password_hash: bytes,
+        created_at: str,
+    ) -> ExternalAccountResult:
+        """Find an external identity or create its user and link atomically."""
+        async with self._transaction() as transaction:
+            await transaction.execute(
+                "SELECT pg_advisory_xact_lock("
+                "8421, hashtext(jsonb_build_array($1::text, $2::text)::text))",
+                issuer,
+                subject,
+            )
+            identity_user = await transaction.fetchrow(
+                "SELECT u.id, u.email FROM external_identities i"
+                " JOIN users u ON u.id = i.user_id"
+                " WHERE i.issuer = $1 AND i.subject = $2",
+                issuer,
+                subject,
+            )
+            if identity_user is not None:
+                return ExternalAccountResult(
+                    status="existing",
+                    user_id=identity_user["id"],
+                    email=identity_user["email"],
+                )
+            inserted_id = await transaction.fetchval(
+                "INSERT INTO users(id, email, password_salt, password_hash, created_at)"
+                " VALUES ($1, $2, $3, $4, $5)"
+                " ON CONFLICT(email) DO NOTHING RETURNING id",
+                user_id,
+                email,
+                password_salt,
+                password_hash,
+                created_at,
+            )
+            if inserted_id is None:
+                return ExternalAccountResult(status="account_exists", user_id=None, email=email)
+            await transaction.execute(
+                "INSERT INTO external_identities(issuer, subject, user_id, created_at)"
+                " VALUES ($1, $2, $3, $4)",
+                issuer,
+                subject,
+                user_id,
+                created_at,
+            )
+            return ExternalAccountResult(status="created", user_id=user_id, email=email)
+
+    # ---- external login requests ----
+
+    async def create_external_login_request(
+        self,
+        *,
+        state_hash: bytes,
+        browser_hash: bytes,
+        provider: str,
+        issuer: str,
+        client_id: str,
+        verifier: str,
+        nonce: str | None,
+        next_path: str,
+        now: str,
+        expires_at: str,
+    ) -> None:
+        """Store one authorization request after deleting expired requests."""
+        async with self._transaction() as transaction:
+            await transaction.execute(
+                "DELETE FROM external_login_requests WHERE expires_at <= $1", now
+            )
+            await transaction.execute(
+                "INSERT INTO external_login_requests("
+                "state_hash, browser_hash, provider, issuer, client_id, verifier, nonce,"
+                " next_path, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                state_hash,
+                browser_hash,
+                provider,
+                issuer,
+                client_id,
+                verifier,
+                nonce,
+                next_path,
+                expires_at,
+            )
+
+    async def consume_external_login_request(
+        self,
+        *,
+        state_hash: bytes,
+        browser_hash: bytes,
+        provider: str,
+        issuer: str,
+        client_id: str,
+        now: str,
+    ) -> ExternalLoginRequest | None:
+        """Delete and return one matching unexpired authorization request."""
+        async with self._transaction() as transaction:
+            row = await transaction.fetchrow(
+                "SELECT browser_hash, provider, issuer, client_id, verifier, nonce,"
+                " next_path, expires_at FROM external_login_requests"
+                " WHERE state_hash = $1 FOR UPDATE",
+                state_hash,
+            )
+            if row is None:
+                return None
+            configuration_matches = (
+                row["provider"] == provider
+                and row["issuer"] == issuer
+                and row["client_id"] == client_id
+            )
+            if row["expires_at"] <= now or not configuration_matches:
+                await transaction.execute(
+                    "DELETE FROM external_login_requests WHERE state_hash = $1", state_hash
+                )
+                return None
+            if not hmac.compare_digest(row["browser_hash"], browser_hash):
+                return None
+            await transaction.execute(
+                "DELETE FROM external_login_requests WHERE state_hash = $1", state_hash
+            )
+            return ExternalLoginRequest(
+                provider=row["provider"],
+                issuer=row["issuer"],
+                client_id=row["client_id"],
+                verifier=row["verifier"],
+                nonce=row["nonce"],
+                next_path=row["next_path"],
+            )
+
+    # ---- web sessions ----
+
+    async def create_web_session(
+        self, user_id: str, token_hash: bytes, created_at: str, expires_at: str
+    ) -> None:
+        """Mint a browser session and delete expired sessions atomically."""
+        async with self._transaction() as transaction:
+            await transaction.execute("DELETE FROM web_sessions WHERE expires_at <= $1", created_at)
+            await transaction.execute(
+                "INSERT INTO web_sessions(id_hash, user_id, created_at, expires_at)"
+                " VALUES ($1, $2, $3, $4)",
+                token_hash,
+                user_id,
+                created_at,
+                expires_at,
+            )
+
+    async def get_user_by_web_session(self, token_hash: bytes, now: str) -> asyncpg.Record | None:
+        """Return the account behind an unexpired session cookie."""
+        return await self._db.pool.fetchrow(
+            "SELECT u.id, u.email, u.created_at FROM web_sessions s"
+            " JOIN users u ON u.id = s.user_id"
+            " WHERE s.id_hash = $1 AND s.expires_at > $2",
+            token_hash,
+            now,
+        )
+
+    async def delete_web_session(self, token_hash: bytes) -> None:
+        """Remove one session row."""
+        await self._db.pool.execute("DELETE FROM web_sessions WHERE id_hash = $1", token_hash)
+
+    # ---- app tokens ----
+
+    async def create_app_token(
+        self, user_id: str, token_hash: bytes, created_at: str, expires_at: str
+    ) -> None:
+        """Mint an app token and delete expired tokens atomically."""
+        async with self._transaction() as transaction:
+            await transaction.execute("DELETE FROM app_tokens WHERE expires_at <= $1", created_at)
+            await transaction.execute(
+                "INSERT INTO app_tokens(token_hash, user_id, created_at, expires_at)"
+                " VALUES ($1, $2, $3, $4)",
+                token_hash,
+                user_id,
+                created_at,
+                expires_at,
+            )
+
+    async def get_user_by_app_token(self, token_hash: bytes, now: str) -> asyncpg.Record | None:
+        """Return the account behind an unexpired app token."""
+        return await self._db.pool.fetchrow(
+            "SELECT u.id, u.email, u.created_at FROM app_tokens t"
+            " JOIN users u ON u.id = t.user_id"
+            " WHERE t.token_hash = $1 AND t.expires_at > $2",
+            token_hash,
+            now,
+        )
+
+    async def delete_app_token(self, token_hash: bytes) -> bool:
+        """Revoke one app token; return False when it is already absent."""
+        deleted = await self._db.pool.fetchval(
+            "DELETE FROM app_tokens WHERE token_hash = $1 RETURNING true", token_hash
+        )
+        return deleted is True
+
+    # ---- device codes ----
+
+    async def create_device_code(
+        self,
+        code_hash: bytes,
+        user_code_hash: bytes,
+        device_name: str,
+        created_at: str,
+        expires_at: str,
+    ) -> None:
+        """Register an authorization request after deleting expired codes."""
+        async with self._transaction() as transaction:
+            await transaction.execute("DELETE FROM device_codes WHERE expires_at <= $1", created_at)
+            await transaction.execute(
+                "INSERT INTO device_codes("
+                "code_hash, user_code_hash, device_name, status, user_id, created_at, expires_at)"
+                " VALUES ($1, $2, $3, 'pending', NULL, $4, $5)",
+                code_hash,
+                user_code_hash,
+                device_name,
+                created_at,
+                expires_at,
+            )
+
+    async def get_pending_device_code(
+        self, user_code_hash: bytes, now: str
+    ) -> asyncpg.Record | None:
+        """Return a pending, unexpired code by its user-code digest."""
+        return await self._db.pool.fetchrow(
+            "SELECT device_name, expires_at FROM device_codes"
+            " WHERE user_code_hash = $1 AND status = 'pending' AND expires_at > $2",
+            user_code_hash,
+            now,
+        )
+
+    async def approve_device_code(self, user_code_hash: bytes, user_id: str, now: str) -> str:
+        """Approve a pending code and return ``ok``, ``unknown``, ``expired``, or ``used``."""
+        async with self._transaction() as transaction:
+            row = await transaction.fetchrow(
+                "SELECT status, expires_at FROM device_codes WHERE user_code_hash = $1 FOR UPDATE",
+                user_code_hash,
+            )
+            if row is None:
+                return "unknown"
+            if row["expires_at"] <= now:
+                return "expired"
+            if row["status"] != "pending":
+                return "used"
+            await transaction.execute(
+                "UPDATE device_codes SET status = 'approved', user_id = $1"
+                " WHERE user_code_hash = $2",
+                user_id,
+                user_code_hash,
+            )
+            return "ok"
+
+    async def get_device_code(self, code_hash: bytes, now: str) -> asyncpg.Record | None:
+        """Return an unexpired code row by its device-code digest."""
+        return await self._db.pool.fetchrow(
+            "SELECT status, device_name, user_id, expires_at FROM device_codes"
+            " WHERE code_hash = $1 AND expires_at > $2",
+            code_hash,
+            now,
+        )
+
+    async def consume_device_code(
+        self,
+        code_hash: bytes,
+        now: str,
+        device_id: str,
+        device_token_hash: bytes,
+        service_id: str,
+        created_at: str,
+    ) -> ConsumedDevice | None:
+        """Consume one approved code and create its device and service atomically."""
+        async with self._transaction() as transaction:
+            code_row = await transaction.fetchrow(
+                "DELETE FROM device_codes"
+                " WHERE code_hash = $1 AND status = 'approved' AND expires_at > $2"
+                " RETURNING device_name, user_id",
+                code_hash,
+                now,
+            )
+            if code_row is None or code_row["user_id"] is None:
+                return None
+            user_row = await transaction.fetchrow(
+                "SELECT email FROM users WHERE id = $1", code_row["user_id"]
+            )
+            if user_row is None:
+                raise RuntimeError("approved device code references a missing user")
+            user_id = code_row["user_id"]
+            device_name = code_row["device_name"]
+            await transaction.execute(
+                "INSERT INTO devices(id, user_id, token_hash, name, created_at)"
+                " VALUES ($1, $2, $3, $4, $5)",
+                device_id,
+                user_id,
+                device_token_hash,
+                device_name,
+                created_at,
+            )
+            await transaction.execute(
+                "INSERT INTO services(id, device_id, user_id, name, created_at, last_seen_at)"
+                " VALUES ($1, $2, $3, $4, $5, NULL)",
+                service_id,
+                device_id,
+                user_id,
+                device_name,
+                created_at,
+            )
+            return ConsumedDevice(
+                user_id=user_id,
+                account_email=user_row["email"],
+                device_name=device_name,
+                device_id=device_id,
+                service_id=service_id,
+            )
+
+    # ---- devices and services ----
+
+    async def get_service(self, service_id: str) -> asyncpg.Record | None:
+        """Return one service row by id."""
+        return await self._db.pool.fetchrow(
+            "SELECT id, device_id, user_id, name, created_at, last_seen_at FROM services"
+            " WHERE id = $1",
+            service_id,
+        )
+
+    async def get_service_by_device(self, device_id: str) -> asyncpg.Record | None:
+        """Return the service associated with one device."""
+        return await self._db.pool.fetchrow(
+            "SELECT id, device_id, user_id, name, created_at, last_seen_at FROM services"
+            " WHERE device_id = $1",
+            device_id,
+        )
+
+    async def touch_service_last_seen(self, service_id: str, seen_at: str) -> None:
+        """Record when the service most recently connected."""
+        await self._db.pool.execute(
+            "UPDATE services SET last_seen_at = $1 WHERE id = $2", seen_at, service_id
+        )
+
+    async def get_device(self, device_id: str) -> asyncpg.Record | None:
+        """Return one device row by id."""
+        return await self._db.pool.fetchrow(
+            "SELECT id, user_id, name, created_at FROM devices WHERE id = $1", device_id
+        )
+
+    async def get_device_by_token_hash(self, token_hash: bytes) -> asyncpg.Record | None:
+        """Return the device associated with a device-token digest."""
+        return await self._db.pool.fetchrow(
+            "SELECT id, user_id, name, created_at FROM devices WHERE token_hash = $1", token_hash
+        )
+
+    async def delete_device(self, device_id: str) -> str | None:
+        """Delete a device and return the service id removed by the foreign-key cascade."""
+        async with self._transaction() as transaction:
+            service_id = await transaction.fetchval(
+                "SELECT id FROM services WHERE device_id = $1", device_id
+            )
+            await transaction.execute("DELETE FROM devices WHERE id = $1", device_id)
+            return service_id
+
+    async def list_services_for_user(self, user_id: str) -> list[asyncpg.Record]:
+        """Return the account's services sorted by name and id."""
+        return list(
+            await self._db.pool.fetch(
+                "SELECT id, device_id, name, last_seen_at FROM services"
+                " WHERE user_id = $1 ORDER BY name, id",
+                user_id,
+            )
+        )
+
+    # ---- rate limits ----
+
+    async def hit_rate_limit(
+        self, scope: str, subject_hash: bytes, window_started_at: str, limit: int
+    ) -> bool:
+        """Count one request in a fixed window and return whether it is allowed."""
+        async with self._transaction() as transaction:
+            await transaction.execute(
+                "SELECT pg_advisory_xact_lock(8420, hashtext($1::text))", scope
+            )
+            await transaction.execute(
+                "DELETE FROM rate_limits WHERE scope = $1 AND window_started_at < $2",
+                scope,
+                window_started_at,
+            )
+            attempts = await transaction.fetchval(
+                "INSERT INTO rate_limits(scope, subject_hash, window_started_at, attempts)"
+                " VALUES ($1, $2, $3, 1)"
+                " ON CONFLICT(scope, subject_hash) DO UPDATE"
+                " SET attempts = rate_limits.attempts + 1"
+                " WHERE rate_limits.window_started_at = EXCLUDED.window_started_at"
+                " AND rate_limits.attempts < $4"
+                " RETURNING attempts",
+                scope,
+                subject_hash,
+                window_started_at,
+                limit,
+            )
+            return attempts is not None

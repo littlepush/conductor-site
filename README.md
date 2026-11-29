@@ -1,93 +1,225 @@
-# conductor-site
+# conductor service
 
+The conductor service holds user accounts, registered Podium services, and the
+browser authorization flow that makes a Podium service available to remote
+clients. Its public behavior is defined in [`docs/api.md`](docs/api.md).
 
+## What it does
 
-## Getting started
+- Account registration and password login with scrypt-hashed passwords, plus
+  optional Google, GitHub and private OIDC browser sign-in. All successful
+  methods issue the same browser session cookie (`conductor_session`,
+  HttpOnly / Secure / SameSite=Lax).
+- iOS app tokens (bearer, 30-day fixed expiry) and their revocation.
+- Podium device authorization: device codes, user codes, browser approval,
+  one-time polling that creates the device and its single service.
+- Service listing per account (online status from live connections) and
+  device removal with immediate connection teardown.
+- The outbound podium connection endpoint (`/connect/v1`, device-token
+  authenticated) and the HTTP / WebSocket service proxy under
+  `/p/{service_id}/...`, serving the same musical build as podium's local
+  `/web/`.
+- Its own website (home, login, register, services list, device
+  authorization confirmation) served straight from the package.
+- Fixed-window rate limits per IP / email / code / account.
+- PostgreSQL storage with an explicit schema version and transactional schema
+  initialization.
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+The authoritative protocol for every endpoint, the database shape and the
+proxy/tunnel wire contract is [docs/api.md](docs/api.md). The Podium management
+API and connector documentation remain in the separate conductor product
+repository under `podium/docs/`.
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+## Site pages
 
-## Add your files
+The service serves its own website straight from the package
+(`src/conductor_service/site/`, plain HTML / CSS / JS, no build step).
+The visuals follow the finalized S4 boards in `designs/web/` with the
+terminal-skin token values; page behavior lives in `site.js` and talks to
+the account APIs.
 
-* [Create](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#create-a-file) or [upload](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#upload-a-file) files
-* [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
+| Path | Page |
+|---|---|
+| `/` | Product home (intro + sign-in / register entries) |
+| `/login`, `/register` | Account pages; login lists enabled external providers and both pages honor `?next=` |
+| `/services` | Signed-in service list (session checked by the page; 401 jumps to `/login?next=`) |
+| `/activate?code=...` | Podium device authorization confirmation |
+| `/site/{asset}` | Page assets (css, js, fonts) |
 
+Same-build musical support: the musical frontend build uses relative asset
+URLs, so one build loads both under podium's `/web/` and under the proxied
+`/p/{service_id}/web/` prefix (design doc §8). `/p/{id}/web` without the
+trailing slash redirects to `/p/{id}/web/` so the relative asset URLs keep
+resolving inside the service prefix.
+
+## Database startup
+
+`CONDUCTOR_SERVICE_DATABASE_URL` is required and must be a `postgresql://` or
+`postgres://` connection URL. The selected database must already exist, and
+the service uses its `public` schema. Database names, credentials and TLS
+parameters belong in this URL and must be supplied through the environment.
+
+Before opening the HTTP listener, the service starts a `READ COMMITTED`
+transaction and takes a PostgreSQL transaction advisory lock. It then handles
+the `public` schema as follows:
+
+| Database state | Startup behavior |
+|---|---|
+| None of the ten service table names exist | Create all tables and indexes, write `meta('schema_version', '1')`, and commit. |
+| All ten names are ordinary tables and the version is `1` | Use the existing schema. |
+| Any service table is missing, has the wrong object type, or has a missing or unsupported version | Stop before opening the listener. |
+| Connection or schema creation fails | Roll back the transaction and stop. |
+
+This repository has no SQLite import or file-based migration path. The first
+PostgreSQL deployment starts with an empty database. Existing website sessions,
+account tokens, device authorizations and registered services are not copied
+from the former SQLite database. Users must register or sign in again, iOS
+clients must sign in again, and each Podium must complete device authorization
+again. The new database assigns new device and service IDs.
+
+## Run locally
+
+Install the locked development environment from this repository:
+
+```bash
+uv sync --locked
 ```
-cd existing_repo
-git remote add origin https://code.impush.cc/pushlab/conductor-site.git
-git branch -M main
-git push -uf origin main
+
+Create an empty PostgreSQL database, set its connection URL, and start the
+service:
+
+```bash
+createdb conductor_site
+export CONDUCTOR_SERVICE_DATABASE_URL=postgresql://localhost/conductor_site
+uv run conductor-service --port 8420
 ```
 
-## Integrate with your tools
+Configuration comes from flags and environment variables (flags win):
 
-* [Set up project integrations](https://code.impush.cc/pushlab/conductor-site/-/settings/integrations)
+| Flag | Environment variable | Default |
+|---|---|---|
+| none | `CONDUCTOR_SERVICE_DATABASE_URL` | Required |
+| `--host` | `CONDUCTOR_SERVICE_HOST` | `127.0.0.1` |
+| `--port` | `CONDUCTOR_SERVICE_PORT` | `8420` |
+| `--public-url` | `CONDUCTOR_SERVICE_PUBLIC_URL` | `http://127.0.0.1:<port>` |
 
-## Collaborate with your team
+`public-url` must be the scheme/host(/port) origin only — no path, query or
+fragment. Remote entry points are HTTPS-only (design doc §3): non-loopback
+origins must use HTTPS, and the service refuses to start with a plain-HTTP
+public URL for any other host. Plain HTTP is allowed for loopback hosts
+(localhost / 127.x / ::1) where local development terminates TLS elsewhere.
 
-* [Invite team members and collaborators](https://docs.gitlab.com/ee/user/project/members/)
-* [Create a new merge request](https://docs.gitlab.com/ee/user/project/merge_requests/creating_merge_requests.html)
-* [Automatically close issues from merge requests](https://docs.gitlab.com/ee/user/project/issues/managing_issues.html#closing-issues-automatically)
-* [Enable merge request approvals](https://docs.gitlab.com/ee/user/project/merge_requests/approvals/)
-* [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
+### External sign-in configuration
 
-## Test and Deploy
+Google, GitHub and private OIDC have independent environment-variable
+switches. All three switches default to `false`, so a password-only deployment
+does not need any provider variables.
 
-Use the built-in continuous integration in GitLab.
+| Switch | Required when the switch is `true` | Optional |
+|---|---|---|
+| `CONDUCTOR_SERVICE_GOOGLE_ENABLED` | `CONDUCTOR_SERVICE_GOOGLE_CLIENT_ID`, `CONDUCTOR_SERVICE_GOOGLE_CLIENT_SECRET` | none |
+| `CONDUCTOR_SERVICE_GITHUB_ENABLED` | `CONDUCTOR_SERVICE_GITHUB_CLIENT_ID`, `CONDUCTOR_SERVICE_GITHUB_CLIENT_SECRET` | none |
+| `CONDUCTOR_SERVICE_OIDC_ENABLED` | `CONDUCTOR_SERVICE_OIDC_ISSUER`, `CONDUCTOR_SERVICE_OIDC_CLIENT_ID`, `CONDUCTOR_SERVICE_OIDC_CLIENT_SECRET` | `CONDUCTOR_SERVICE_OIDC_DISPLAY_NAME` (default `SSO`) |
 
-* [Get started with GitLab CI/CD](https://docs.gitlab.com/ee/ci/quick_start/)
-* [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/ee/user/application_security/sast/)
-* [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/ee/topics/autodevops/requirements.html)
-* [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/ee/user/clusters/agent/)
-* [Set up protected environments](https://docs.gitlab.com/ee/ci/environments/protected_environments.html)
+An explicit switch accepts only `true` or `false`, ignoring surrounding
+whitespace and letter case. When a switch is false or omitted, the service
+ignores the other variables in that group. When it is true, every required
+value must be non-empty. The OIDC issuer must be an absolute HTTPS URL without
+user information, a query or a fragment; paths are allowed. The optional
+display name is trimmed and must contain 1–64 characters without control
+characters.
 
-***
+Register the exact callback URI for every enabled client:
 
-# Editing this README
+| Provider | Callback URI |
+|---|---|
+| Google | `<public-url>/api/conductor/auth/google/callback` |
+| GitHub | `<public-url>/api/conductor/auth/github/callback` |
+| Private OIDC | `<public-url>/api/conductor/auth/oidc/callback` |
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
+Password-only example (no external provider variables are set):
 
-## Suggestions for a good README
+```bash
+export CONDUCTOR_SERVICE_DATABASE_URL=postgresql://localhost/conductor_site
+uv run conductor-service
+```
 
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+Private OIDC-only example using placeholder values:
 
-## Name
-Choose a self-explaining name for your project.
+```bash
+export CONDUCTOR_SERVICE_DATABASE_URL=postgresql://localhost/conductor_site
+export CONDUCTOR_SERVICE_PUBLIC_URL=https://conductor.example
+export CONDUCTOR_SERVICE_OIDC_ENABLED=true
+export CONDUCTOR_SERVICE_OIDC_ISSUER=https://id.example/realms/team
+export CONDUCTOR_SERVICE_OIDC_CLIENT_ID=replace-with-client-id
+export CONDUCTOR_SERVICE_OIDC_CLIENT_SECRET=replace-with-client-secret
+export CONDUCTOR_SERVICE_OIDC_DISPLAY_NAME="Team SSO"
+uv run conductor-service
+```
 
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
+For that example, register
+`https://conductor.example/api/conductor/auth/oidc/callback` with the OIDC
+provider. The service discovers metadata at
+`https://id.example/realms/team/.well-known/openid-configuration`.
 
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
+External sign-in can create a local account on the first successful login, but
+only when the provider supplies a verified email address. Later logins use the
+provider's stable issuer and subject identifier. An existing local account with
+the same email is never linked automatically; the user must use the sign-in
+method already associated with that email.
 
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+## Test
 
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
+```bash
+uv sync --locked
+uv run ruff check .
+uv run ruff format --check .
+uv run pytest
+```
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
+## Release
 
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
+This repository does not publish or deploy itself. The `conductor-shell`
+repository records exact conductor-site and conductor product commits, runs
+their combined checks, builds the site image, and deploys that image by digest.
+Run releases only from a clean `conductor-shell` `main` checkout that matches
+`origin/main`.
 
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
+The first production release has two explicit commands. Prepare and merge the
+version change first:
 
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
+```bash
+scripts/release.sh --prepare patch
+```
 
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
+After the production OIDC settings have been added to the Kubernetes Secret,
+publish the exact prepared version reported by the first command:
 
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
+```bash
+scripts/release.sh --publish X.Y.Z
+```
 
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
+For later releases, use a version increment or an explicit version. The script
+prepares the version change and publishes it after the required checks pass:
 
-## License
-For open source projects, say how it is licensed.
+```bash
+scripts/release.sh patch
+```
 
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+## API surface
+
+The authoritative contract is [docs/api.md](docs/api.md) (the design
+document §4–§7). The endpoint groups in brief:
+
+- site pages `/`, `/login`, `/register`, `/services`, `/activate?code=...`
+  and their `/site/{asset}` files;
+- account APIs under `/api/conductor/*`: `POST /register`, `POST /login`,
+  `POST /logout`, `GET /me`, `GET /services`, `POST /app-tokens`,
+  `DELETE /app-tokens/current`, `POST /device-codes`,
+  `GET /device-codes/{user_code}`, `POST /device-codes/approve`,
+  `POST /device-codes/poll`, `DELETE /devices/{device_id}`;
+- external browser sign-in under `/api/conductor/auth/*`: `GET /providers`,
+  `POST /{provider}/start`, `GET /{provider}/callback`;
+- the proxied service paths `/p/{service_id}/web/`, `/p/{service_id}/api/...`,
+  `/p/{service_id}/ws/client`, `/p/{service_id}/ws/terminal`;
+- the podium outbound tunnel `WS /connect/v1`.

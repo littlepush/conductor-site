@@ -1,0 +1,164 @@
+"""Assemble and run the aiohttp application.
+
+The persistence context connects to PostgreSQL and initializes or verifies
+schema version 1 before the listener opens. The request middlewares preserve
+the documented JSON error, proxy path, and browser Origin behavior.
+
+Usage examples:
+    app = create_app(load_config())
+    await serve(load_config())
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import AsyncIterator
+
+from aiohttp import web
+
+from conductor_service.api import register_api_routes
+from conductor_service.config import Config, same_origin
+from conductor_service.db import Database
+from conductor_service.errors import error_code_for_status, error_response
+from conductor_service.keys import KEY_CONFIG, KEY_DB, KEY_PRESENCE, KEY_RATE_LIMITER, KEY_STORE
+from conductor_service.presence import ServicePresence
+from conductor_service.proxy import register_proxy_routes
+from conductor_service.proxy.protocol import raw_path_problem
+from conductor_service.proxy.tunnel import KEY_TUNNELS
+from conductor_service.ratelimit import RateLimiter
+from conductor_service.site_pages import register_site_routes
+from conductor_service.store import Store
+
+logger = logging.getLogger(__name__)
+
+_API_SCOPE = "/api/conductor/"
+_SERVICE_PREFIX = "/p/"
+_STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "DELETE", "PATCH"})
+
+
+@web.middleware
+async def error_shape_middleware(request: web.Request, handler) -> web.StreamResponse:
+    """Render every error in the uniform JSON response shape."""
+    try:
+        return await handler(request)
+    except web.HTTPException as exc:
+        if exc.status < 400:
+            raise
+        return error_response(
+            exc.status, error_code_for_status(exc.status), exc.reason or "request failed"
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception(
+            "unhandled error while serving %s %s",
+            request.method,
+            redact_path_for_logs(request.path),
+        )
+        return error_response(500, "internal_error", "internal server error")
+
+
+def redact_path_for_logs(path: str) -> str:
+    """Remove query strings and device confirmation codes from a request path."""
+    path = path.split("?", 1)[0]
+    prefix = f"{_API_SCOPE}device-codes/"
+    if path.startswith(prefix) and len(path) > len(prefix):
+        return f"{prefix}{{redacted}}"
+    return path
+
+
+@web.middleware
+async def proxy_path_middleware(request: web.Request, handler) -> web.StreamResponse:
+    """Reject proxied targets containing ambiguous or unsafe path forms."""
+    if request.path.startswith(_SERVICE_PREFIX):
+        problem = raw_path_problem(request.raw_path)
+        if problem is not None:
+            return error_response(400, "bad_request", f"malformed request path: {problem}")
+    return await handler(request)
+
+
+@web.middleware
+async def browser_origin_middleware(request: web.Request, handler) -> web.StreamResponse:
+    """Reject state-changing cookie requests that do not come from this site."""
+    if (
+        request.method in _STATE_CHANGING_METHODS
+        and (request.path.startswith(_API_SCOPE) or request.path.startswith(_SERVICE_PREFIX))
+        and request.headers.get("Cookie")
+    ):
+        origin = request.headers.get("Origin")
+        if origin is None or not same_origin(origin, request.app[KEY_CONFIG].public_url):
+            return error_response(
+                403,
+                "forbidden",
+                "browser requests that change data must come from the conductor site",
+            )
+    return await handler(request)
+
+
+async def _persistence(app: web.Application) -> AsyncIterator[None]:
+    """Connect PostgreSQL, initialize storage objects, and close the pool at shutdown."""
+    database = Database(app[KEY_CONFIG].database_url)
+    await database.connect()
+    try:
+        await database.init_schema()
+    except BaseException:
+        await database.close()
+        raise
+    app[KEY_DB] = database
+    store = Store(database)
+    app[KEY_STORE] = store
+    app[KEY_RATE_LIMITER] = RateLimiter(store)
+    try:
+        yield
+    finally:
+        await database.close()
+
+
+def create_app(config: Config, presence: ServicePresence | None = None) -> web.Application:
+    """Assemble the aiohttp application route table, middleware, and lifecycle."""
+    app = web.Application(
+        middlewares=[
+            error_shape_middleware,
+            proxy_path_middleware,
+            browser_origin_middleware,
+        ]
+    )
+    app[KEY_CONFIG] = config
+    app[KEY_PRESENCE] = presence if presence is not None else ServicePresence()
+    app[KEY_TUNNELS] = {}
+    app.cleanup_ctx.append(_persistence)
+    register_api_routes(app)
+    register_proxy_routes(app)
+    register_site_routes(app)
+    return app
+
+
+async def serve(
+    config: Config,
+    presence: ServicePresence | None = None,
+    *,
+    ready: asyncio.Event | None = None,
+) -> None:
+    """Run the service until cancelled and set ``ready`` after the listener opens."""
+    runner = web.AppRunner(create_app(config, presence), access_log=None)
+    await runner.setup()
+    try:
+        site = web.TCPSite(runner, host=config.host, port=config.port)
+        await site.start()
+        address = runner.addresses[0]
+        logger.info(
+            "conductor service listening on %s:%s (public url %s)",
+            address[0],
+            address[1],
+            config.public_url,
+        )
+    except BaseException:
+        await runner.cleanup()
+        raise
+    if ready is not None:
+        ready.set()
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await runner.cleanup()

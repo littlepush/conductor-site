@@ -1,0 +1,239 @@
+"""PostgreSQL connection pool and schema initialization.
+
+The service uses one asyncpg pool per process. Startup takes a PostgreSQL
+transaction advisory lock before it examines the public schema, so concurrent
+processes either create the complete schema once or observe the committed
+result. This service starts with schema version 1 and intentionally has no
+SQLite migration, backup, or restore path.
+
+Usage example:
+    database = Database(database_url)
+    await database.connect()
+    await database.init_schema()
+    ...
+    await database.close()
+"""
+
+from __future__ import annotations
+
+import asyncpg
+
+SCHEMA_VERSION = "1"
+SCHEMA_LOCK_KEY = 842001
+
+TABLE_NAMES = frozenset(
+    {
+        "meta",
+        "users",
+        "web_sessions",
+        "app_tokens",
+        "device_codes",
+        "devices",
+        "services",
+        "rate_limits",
+        "external_identities",
+        "external_login_requests",
+    }
+)
+
+_SCHEMA_STATEMENTS = (
+    """
+    CREATE TABLE meta (
+        key   TEXT COLLATE "C" PRIMARY KEY,
+        value TEXT COLLATE "C" NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE users (
+        id            TEXT COLLATE "C" PRIMARY KEY,
+        email         TEXT COLLATE "C" NOT NULL UNIQUE,
+        password_salt BYTEA NOT NULL,
+        password_hash BYTEA NOT NULL,
+        created_at    TEXT COLLATE "C" NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE web_sessions (
+        id_hash    BYTEA PRIMARY KEY,
+        user_id    TEXT COLLATE "C" NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at TEXT COLLATE "C" NOT NULL,
+        expires_at TEXT COLLATE "C" NOT NULL
+    )
+    """,
+    "CREATE INDEX idx_web_sessions_user ON web_sessions(user_id)",
+    """
+    CREATE TABLE app_tokens (
+        token_hash BYTEA PRIMARY KEY,
+        user_id    TEXT COLLATE "C" NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at TEXT COLLATE "C" NOT NULL,
+        expires_at TEXT COLLATE "C" NOT NULL
+    )
+    """,
+    "CREATE INDEX idx_app_tokens_user ON app_tokens(user_id)",
+    """
+    CREATE TABLE device_codes (
+        code_hash      BYTEA PRIMARY KEY,
+        user_code_hash BYTEA NOT NULL UNIQUE,
+        device_name    TEXT COLLATE "C" NOT NULL,
+        status         TEXT COLLATE "C" NOT NULL
+            CHECK(status IN ('pending', 'approved', 'consumed')),
+        user_id        TEXT COLLATE "C" REFERENCES users(id),
+        created_at     TEXT COLLATE "C" NOT NULL,
+        expires_at     TEXT COLLATE "C" NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE devices (
+        id         TEXT COLLATE "C" PRIMARY KEY,
+        user_id    TEXT COLLATE "C" NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        token_hash BYTEA NOT NULL UNIQUE,
+        name       TEXT COLLATE "C" NOT NULL,
+        created_at TEXT COLLATE "C" NOT NULL
+    )
+    """,
+    "CREATE INDEX idx_devices_user ON devices(user_id)",
+    """
+    CREATE TABLE services (
+        id           TEXT COLLATE "C" PRIMARY KEY,
+        device_id    TEXT COLLATE "C" NOT NULL UNIQUE
+            REFERENCES devices(id) ON DELETE CASCADE,
+        user_id      TEXT COLLATE "C" NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        name         TEXT COLLATE "C" NOT NULL,
+        created_at   TEXT COLLATE "C" NOT NULL,
+        last_seen_at TEXT COLLATE "C"
+    )
+    """,
+    "CREATE INDEX idx_services_user ON services(user_id, name, id)",
+    """
+    CREATE TABLE rate_limits (
+        scope             TEXT COLLATE "C" NOT NULL,
+        subject_hash      BYTEA NOT NULL,
+        window_started_at TEXT COLLATE "C" NOT NULL,
+        attempts          INTEGER NOT NULL,
+        PRIMARY KEY(scope, subject_hash)
+    )
+    """,
+    """
+    CREATE TABLE external_identities (
+        issuer     TEXT COLLATE "C" NOT NULL,
+        subject    TEXT COLLATE "C" NOT NULL,
+        user_id    TEXT COLLATE "C" NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at TEXT COLLATE "C" NOT NULL,
+        PRIMARY KEY(issuer, subject)
+    )
+    """,
+    "CREATE INDEX idx_external_identities_user ON external_identities(user_id)",
+    """
+    CREATE TABLE external_login_requests (
+        state_hash   BYTEA NOT NULL PRIMARY KEY CHECK(length(state_hash) = 32),
+        browser_hash BYTEA NOT NULL CHECK(length(browser_hash) = 32),
+        provider     TEXT COLLATE "C" NOT NULL
+            CHECK(provider IN ('google', 'github', 'oidc')),
+        issuer       TEXT COLLATE "C" NOT NULL,
+        client_id    TEXT COLLATE "C" NOT NULL,
+        verifier     TEXT COLLATE "C" NOT NULL CHECK(length(verifier) = 43),
+        nonce        TEXT COLLATE "C" CHECK(nonce IS NULL OR length(nonce) = 43),
+        next_path    TEXT COLLATE "C" NOT NULL,
+        expires_at   TEXT COLLATE "C" NOT NULL
+    )
+    """,
+    "CREATE INDEX idx_external_login_requests_expires ON external_login_requests(expires_at)",
+    "INSERT INTO meta(key, value) VALUES ('schema_version', '1')",
+)
+
+
+class DatabaseSchemaError(RuntimeError):
+    """The public schema is not empty and does not match schema version 1."""
+
+
+async def _setup_connection(connection: asyncpg.Connection) -> None:
+    """Keep every borrowed connection in the database's public schema."""
+    await connection.execute("SET search_path TO public")
+
+
+class Database:
+    """Own the process-wide asyncpg pool and initialize the public schema."""
+
+    def __init__(self, database_url: str) -> None:
+        self._database_url = database_url
+        self._pool: asyncpg.Pool | None = None
+
+    @property
+    def pool(self) -> asyncpg.Pool:
+        """Return the connected pool or raise before ``connect`` completes."""
+        if self._pool is None:
+            raise RuntimeError("the database is not connected yet (call connect() first)")
+        return self._pool
+
+    async def connect(self) -> None:
+        """Create the process pool with one initial and at most ten connections."""
+        if self._pool is not None:
+            return
+        self._pool = await asyncpg.create_pool(
+            dsn=self._database_url,
+            min_size=1,
+            max_size=10,
+            setup=_setup_connection,
+        )
+
+    async def init_schema(self) -> None:
+        """Create schema version 1 in an empty public schema or verify an existing one.
+
+        Any object using one of the ten table names makes this an existing
+        schema. Existing schemas must contain all ten names as ordinary tables
+        and must record version 1. The advisory lock and all checks or creates
+        share one READ COMMITTED transaction.
+        """
+        async with (
+            self.pool.acquire() as connection,
+            connection.transaction(isolation="read_committed"),
+        ):
+            await connection.execute("SET LOCAL search_path TO public")
+            await connection.execute("SELECT pg_advisory_xact_lock($1::bigint)", SCHEMA_LOCK_KEY)
+            rows = await connection.fetch(
+                """
+                    SELECT c.relname, c.relkind::text AS relkind
+                    FROM pg_catalog.pg_class AS c
+                    JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'public'
+                      AND c.relname = ANY($1::text[])
+                    """,
+                sorted(TABLE_NAMES),
+            )
+            if not rows:
+                for statement in _SCHEMA_STATEMENTS:
+                    await connection.execute(statement)
+                return
+
+            objects = {row["relname"]: row["relkind"] for row in rows}
+            missing = sorted(TABLE_NAMES - objects.keys())
+            wrong_kind = sorted(name for name, kind in objects.items() if kind != "r")
+            if missing or wrong_kind:
+                details: list[str] = []
+                if missing:
+                    details.append(f"missing tables: {', '.join(missing)}")
+                if wrong_kind:
+                    details.append(f"names that are not ordinary tables: {', '.join(wrong_kind)}")
+                raise DatabaseSchemaError(
+                    "the PostgreSQL public schema is incomplete (" + "; ".join(details) + ")"
+                )
+
+            version = await connection.fetchval(
+                "SELECT value FROM meta WHERE key = 'schema_version'"
+            )
+            if version is None:
+                raise DatabaseSchemaError(
+                    "the PostgreSQL public schema has no schema_version record"
+                )
+            if version != SCHEMA_VERSION:
+                raise DatabaseSchemaError(
+                    f"PostgreSQL schema version {version} is not supported; expected"
+                    f" version {SCHEMA_VERSION}"
+                )
+
+    async def close(self) -> None:
+        """Close the connection pool; repeated calls are safe."""
+        if self._pool is None:
+            return
+        await self._pool.close()
+        self._pool = None
