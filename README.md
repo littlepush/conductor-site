@@ -79,14 +79,17 @@ again. The new database assigns new device and service IDs.
 
 ## Run locally
 
-Install the locked development environment from this repository:
+Run the following commands from the root of this standalone repository. It has
+its own `pyproject.toml` and `uv.lock`; no parent uv workspace or conductor
+product checkout is required. Install the locked development environment:
 
 ```bash
 uv sync --locked
 ```
 
 Create an empty PostgreSQL database, set its connection URL, and start the
-service:
+service. The first service start creates the ten tables and records schema
+version `1`; no separate schema command is required:
 
 ```bash
 createdb conductor_site
@@ -183,27 +186,28 @@ This repository does not publish or deploy itself. The `conductor-shell`
 repository records exact conductor-site and conductor product commits, runs
 their combined checks, builds the site image, and deploys that image by digest.
 Run releases only from a clean `conductor-shell` `main` checkout that matches
-`origin/main`.
+`origin/main`. The release script is in that repository, not this one.
 
 The first production release has two explicit commands. Prepare and merge the
 version change first:
 
 ```bash
-scripts/release.sh --prepare patch
+# Run from the conductor-shell repository root.
+./scripts/release.sh --prepare patch
 ```
 
 After the production OIDC settings have been added to the Kubernetes Secret,
 publish the exact prepared version reported by the first command:
 
 ```bash
-scripts/release.sh --publish X.Y.Z
+./scripts/release.sh --publish X.Y.Z
 ```
 
 For later releases, use a version increment or an explicit version. The script
 prepares the version change and publishes it after the required checks pass:
 
 ```bash
-scripts/release.sh patch
+./scripts/release.sh patch
 ```
 
 ## API surface

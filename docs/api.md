@@ -176,8 +176,9 @@ Fixed time window: Counting starts as soon as a request arrives (successful requ
 The service requires `CONDUCTOR_SERVICE_DATABASE_URL`, using the
 `postgresql://` or `postgres://` URL form, and stores all data in the selected
 database's `public` schema. Each process owns one asyncpg pool with one initial
-connection and at most ten connections. Every borrowed connection uses the
-`public` search path. UTC time is standardized as
+connection and at most ten connections. New connections run
+`SET search_path TO public`, and transactions use PostgreSQL's default
+`READ COMMITTED` isolation. UTC time is standardized as
 `YYYY-MM-DDTHH:MM:SS.sssZ`; primary keys are UUID text; token and session
 values are stored only as SHA-256 digests.
 
@@ -193,7 +194,7 @@ byte-by-byte PostgreSQL text ordering. All columns are `NOT NULL` except
 | `users` | `id TEXT COLLATE "C" PRIMARY KEY`; `email TEXT COLLATE "C" UNIQUE`; `password_salt BYTEA`; `password_hash BYTEA`; `created_at TEXT COLLATE "C"` | Accounts |
 | `web_sessions` | `id_hash BYTEA PRIMARY KEY`; `user_id TEXT COLLATE "C" REFERENCES users(id) ON DELETE CASCADE`; `created_at TEXT COLLATE "C"`; `expires_at TEXT COLLATE "C"` | Website sessions, valid for 7 days after issuance |
 | `app_tokens` | `token_hash BYTEA PRIMARY KEY`; `user_id TEXT COLLATE "C" REFERENCES users(id) ON DELETE CASCADE`; `created_at TEXT COLLATE "C"`; `expires_at TEXT COLLATE "C"` | iOS account tokens, valid for 30 days after issuance |
-| `device_codes` | `code_hash BYTEA PRIMARY KEY`; `user_code_hash BYTEA UNIQUE`; `device_name TEXT COLLATE "C"`; `status TEXT COLLATE "C" CHECK(status IN ('pending','approved','consumed'))`; `user_id TEXT COLLATE "C" REFERENCES users(id)` (nullable); `created_at TEXT COLLATE "C"`; `expires_at TEXT COLLATE "C"` | Device authorization, valid for 5 minutes; `user_id` is written on approval |
+| `device_codes` | `code_hash BYTEA PRIMARY KEY`; `user_code_hash BYTEA UNIQUE`; `device_name TEXT COLLATE "C"`; `status TEXT COLLATE "C" CHECK(status IN ('pending','approved','consumed'))`; `user_id TEXT COLLATE "C" REFERENCES users(id) ON DELETE NO ACTION` (nullable); `created_at TEXT COLLATE "C"`; `expires_at TEXT COLLATE "C"` | Device authorization, valid for 5 minutes; `user_id` is written on approval |
 | `devices` | `id TEXT COLLATE "C" PRIMARY KEY`; `user_id TEXT COLLATE "C" REFERENCES users(id) ON DELETE CASCADE`; `token_hash BYTEA UNIQUE`; `name TEXT COLLATE "C"`; `created_at TEXT COLLATE "C"` | Podium identity and display name |
 | `services` | `id TEXT COLLATE "C" PRIMARY KEY`; `device_id TEXT COLLATE "C" UNIQUE REFERENCES devices(id) ON DELETE CASCADE`; `user_id TEXT COLLATE "C" REFERENCES users(id) ON DELETE CASCADE`; `name TEXT COLLATE "C"`; `created_at TEXT COLLATE "C"`; `last_seen_at TEXT COLLATE "C"` (nullable) | One service per Podium; online status comes only from the active connection registry |
 | `rate_limits` | `scope TEXT COLLATE "C"`; `subject_hash BYTEA`; `window_started_at TEXT COLLATE "C"`; `attempts INTEGER`; `PRIMARY KEY(scope, subject_hash)` | §5 fixed-window request count |
@@ -211,7 +212,7 @@ Indexes: `idx_web_sessions_user ON web_sessions(user_id)`,
 
 The current `schema_version` is `1`. Before the HTTP listener opens, the
 service begins a `READ COMMITTED` transaction, sets the local search path to
-`public`, and takes transaction advisory lock `842001`. It queries
+`public`, and runs `SELECT pg_advisory_xact_lock(842001::bigint)`. It queries
 `pg_catalog.pg_class` and `pg_catalog.pg_namespace` for the ten table names
 listed above.
 
@@ -237,9 +238,12 @@ clients must authenticate and authorize their devices again.
   `INSERT ... ON CONFLICT(email) DO NOTHING RETURNING id` to determine whether
   the response is 201 or 409.
 - External account creation runs in one `READ COMMITTED` transaction. It takes
-  a transaction advisory lock for the exact issuer and subject, checks the
-  full values after obtaining the lock, inserts the user only when the email
-  is unused, and then inserts the identity. Any failure rolls back both rows.
+  transaction advisory lock
+  `(8421, hashtext(jsonb_build_array($1::text, $2::text)::text))`, with issuer
+  and subject bound in that order. The JSON array preserves the boundary
+  between the two values. After obtaining the lock, the service checks the
+  full issuer and subject, inserts the user only when the email is unused, and
+  then inserts the identity. Any failure rolls back both rows.
 - External login request consumption locks the matching state row with
   `FOR UPDATE`. An expired request or a request saved for different provider
   settings is deleted. A browser digest mismatch leaves the request in place.
