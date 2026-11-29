@@ -34,7 +34,7 @@ import time
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
-import aiosqlite
+import asyncpg
 from aiohttp import web
 
 from conductor_service.api.common import (
@@ -98,7 +98,7 @@ def register_proxy_routes(app: web.Application) -> None:
 
 async def _resolve_service(
     request: web.Request,
-) -> tuple[aiosqlite.Row | None, web.Response | None]:
+) -> tuple[asyncpg.Record | None, web.Response | None]:
     """The signed-in account's own service row, or the error response to return.
 
     Authentication comes first (401 without credentials); a service that

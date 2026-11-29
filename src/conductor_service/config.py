@@ -21,10 +21,9 @@ import ipaddress
 import os
 import unicodedata
 from dataclasses import dataclass, field
-from pathlib import Path
 from urllib.parse import urlsplit
 
-ENV_HOME = "CONDUCTOR_SERVICE_HOME"
+ENV_DATABASE_URL = "CONDUCTOR_SERVICE_DATABASE_URL"
 ENV_HOST = "CONDUCTOR_SERVICE_HOST"
 ENV_PORT = "CONDUCTOR_SERVICE_PORT"
 ENV_PUBLIC_URL = "CONDUCTOR_SERVICE_PUBLIC_URL"
@@ -69,16 +68,11 @@ class Config:
 
     host: str
     port: int
-    home: Path
+    database_url: str = field(repr=False)
     public_url: str
     google: OAuthClientConfig | None = None
     github: OAuthClientConfig | None = None
     oidc: OIDCClientConfig | None = None
-
-    @property
-    def db_path(self) -> Path:
-        """SQLite database path (WAL mode)."""
-        return self.home / "conductor-service.db"
 
     @property
     def public_origin(self) -> str:
@@ -253,12 +247,11 @@ def validate_oidc_issuer(issuer: str) -> None:
 
 
 def load_config(
-    cli_home: str | None = None,
     cli_host: str | None = None,
     cli_port: int | None = None,
     cli_public_url: str | None = None,
 ) -> Config:
-    """Merge CLI flags over environment variables over defaults; validates public_url."""
+    """Merge CLI flags over environment variables over defaults and validate the result."""
     google = _oauth_client_from_env(
         ENV_GOOGLE_ENABLED, ENV_GOOGLE_CLIENT_ID, ENV_GOOGLE_CLIENT_SECRET
     )
@@ -266,11 +259,15 @@ def load_config(
         ENV_GITHUB_ENABLED, ENV_GITHUB_CLIENT_ID, ENV_GITHUB_CLIENT_SECRET
     )
     oidc = _oidc_client_from_env()
-    home = Path(
-        cli_home
-        or os.environ.get(ENV_HOME)
-        or Path.home() / ".local" / "share" / "conductor-service"
-    )
+    database_url = os.environ.get(ENV_DATABASE_URL)
+    if database_url is None or not database_url.strip():
+        raise ValueError(f"{ENV_DATABASE_URL} is required")
+    try:
+        database_parts = urlsplit(database_url)
+    except ValueError as exc:
+        raise ValueError(f"{ENV_DATABASE_URL} must be a valid PostgreSQL URL") from exc
+    if database_parts.scheme not in ("postgresql", "postgres") or not database_parts.hostname:
+        raise ValueError(f"{ENV_DATABASE_URL} must be a valid PostgreSQL URL")
     host = cli_host or os.environ.get(ENV_HOST) or DEFAULT_HOST
     port = cli_port
     if port is None:
@@ -288,7 +285,7 @@ def load_config(
     return Config(
         host=host,
         port=port,
-        home=home,
+        database_url=database_url,
         public_url=public_url.rstrip("/"),
         google=google,
         github=github,

@@ -15,7 +15,7 @@ Usage examples:
 
 from __future__ import annotations
 
-import aiosqlite
+import asyncpg
 from aiohttp import web
 
 from conductor_service.config import Config
@@ -92,7 +92,7 @@ def bearer_token(request: web.Request) -> str | None:
     return value.strip()
 
 
-async def current_web_user(request: web.Request) -> aiosqlite.Row | None:
+async def current_web_user(request: web.Request) -> asyncpg.Record | None:
     """The account behind the session cookie (None when the cookie is absent or expired)."""
     token = session_token(request)
     if not token:
@@ -101,7 +101,7 @@ async def current_web_user(request: web.Request) -> aiosqlite.Row | None:
     return await store.get_user_by_web_session(sha256_digest(token), now_ts())
 
 
-async def current_bearer_user(request: web.Request) -> aiosqlite.Row | None:
+async def current_bearer_user(request: web.Request) -> asyncpg.Record | None:
     """The account behind an iOS app token (None when absent or expired)."""
     token = bearer_token(request)
     if not token:
@@ -110,7 +110,7 @@ async def current_bearer_user(request: web.Request) -> aiosqlite.Row | None:
     return await store.get_user_by_app_token(sha256_digest(token), now_ts())
 
 
-async def current_web_or_bearer_user(request: web.Request) -> aiosqlite.Row | None:
+async def current_web_or_bearer_user(request: web.Request) -> asyncpg.Record | None:
     """Cookie first, then iOS bearer token (the /services contract, design doc §6)."""
     user = await current_web_user(request)
     if user is not None:
@@ -118,7 +118,7 @@ async def current_web_or_bearer_user(request: web.Request) -> aiosqlite.Row | No
     return await current_bearer_user(request)
 
 
-async def bearer_device(request: web.Request) -> aiosqlite.Row | None:
+async def bearer_device(request: web.Request) -> asyncpg.Record | None:
     """The device behind a device bearer token (None when absent or revoked)."""
     token = bearer_token(request)
     if not token:

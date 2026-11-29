@@ -10,6 +10,7 @@ from __future__ import annotations
 import pytest
 
 from conductor_service.config import (
+    ENV_DATABASE_URL,
     ENV_GITHUB_CLIENT_ID,
     ENV_GITHUB_CLIENT_SECRET,
     ENV_GITHUB_ENABLED,
@@ -44,6 +45,7 @@ PROVIDER_ENV_NAMES = (
 @pytest.fixture(autouse=True)
 def clear_provider_environment(monkeypatch) -> None:
     """Keep provider configuration tests independent of the process environment."""
+    monkeypatch.setenv(ENV_DATABASE_URL, "postgresql://test:test@localhost/conductor_test")
     for name in PROVIDER_ENV_NAMES:
         monkeypatch.delenv(name, raising=False)
 
@@ -85,7 +87,7 @@ def test_load_config_rejects_plain_http_site(tmp_path, monkeypatch) -> None:
     """load_config fails fast when the environment carries a plain-HTTP site origin."""
     monkeypatch.setenv("CONDUCTOR_SERVICE_PUBLIC_URL", "http://conductor.example.com")
     with pytest.raises(ValueError, match="HTTPS"):
-        load_config(cli_home=str(tmp_path))
+        load_config()
 
 
 def test_load_config_defaults_to_loopback_http(tmp_path, monkeypatch) -> None:
@@ -96,7 +98,7 @@ def test_load_config_defaults_to_loopback_http(tmp_path, monkeypatch) -> None:
         "CONDUCTOR_SERVICE_PORT",
     ):
         monkeypatch.delenv(name, raising=False)
-    config = load_config(cli_home=str(tmp_path))
+    config = load_config()
     assert config.public_url == "http://127.0.0.1:8420"
     assert config.public_origin == "http://127.0.0.1:8420"
 
@@ -104,19 +106,39 @@ def test_load_config_defaults_to_loopback_http(tmp_path, monkeypatch) -> None:
 def test_load_config_accepts_https_public_url(tmp_path) -> None:
     """An HTTPS origin passes through with its origin form normalized."""
     config = load_config(
-        cli_home=str(tmp_path),
         cli_port=8443,
         cli_public_url="https://conductor.example.com",
     )
     assert config.public_url == "https://conductor.example.com"
     assert config.public_origin == "https://conductor.example.com"
-    assert config.db_path == tmp_path / "conductor-service.db"
+    assert config.database_url == "postgresql://test:test@localhost/conductor_test"
+    assert "test:test" not in repr(config)
+
+
+def test_load_config_requires_database_url(monkeypatch) -> None:
+    """The service cannot start without an injected PostgreSQL URL."""
+    monkeypatch.delenv(ENV_DATABASE_URL)
+    with pytest.raises(ValueError, match=ENV_DATABASE_URL):
+        load_config()
+
+
+@pytest.mark.parametrize(
+    "database_url",
+    ["", "sqlite:///local.db", "postgresql:///missing-host", "not-a-url"],
+)
+def test_load_config_rejects_invalid_database_url(monkeypatch, database_url: str) -> None:
+    """Only a non-empty PostgreSQL URL with a host is accepted."""
+    monkeypatch.setenv(ENV_DATABASE_URL, database_url)
+    with pytest.raises(ValueError, match=ENV_DATABASE_URL) as info:
+        load_config()
+    if database_url:
+        assert database_url not in str(info.value)
 
 
 def test_load_config_rejects_url_with_path_or_query(tmp_path) -> None:
     """The public URL is an origin only: no path, query or fragment (design doc §4)."""
     with pytest.raises(ValueError, match="path"):
-        load_config(cli_home=str(tmp_path), cli_public_url="https://conductor.example.com/site")
+        load_config(cli_public_url="https://conductor.example.com/site")
 
 
 def test_public_origin_normalizes_explicit_and_default_ports() -> None:
@@ -161,7 +183,7 @@ def test_provider_switches_are_independent(
     for name, value in values.items():
         monkeypatch.setenv(name, value)
 
-    config = load_config(cli_home=str(tmp_path))
+    config = load_config()
 
     assert (config.google is not None) is google_enabled
     assert (config.github is not None) is github_enabled
@@ -176,7 +198,7 @@ def test_provider_switches_are_independent(
 
 def test_provider_switches_default_to_disabled(tmp_path) -> None:
     """Password-only deployments need no external provider variables."""
-    config = load_config(cli_home=str(tmp_path))
+    config = load_config()
     assert config.google is None
     assert config.github is None
     assert config.oidc is None
@@ -191,7 +213,7 @@ def test_disabled_providers_ignore_their_other_values(tmp_path, monkeypatch) -> 
     monkeypatch.setenv(ENV_OIDC_ISSUER, "http://invalid.example")
     monkeypatch.setenv(ENV_OIDC_DISPLAY_NAME, "\n")
 
-    config = load_config(cli_home=str(tmp_path))
+    config = load_config()
 
     assert config.google is None
     assert config.github is None
@@ -206,7 +228,7 @@ def test_provider_switch_rejects_invalid_boolean(
     """An explicit provider switch accepts only true or false."""
     monkeypatch.setenv(name, value)
     with pytest.raises(ValueError, match=name):
-        load_config(cli_home=str(tmp_path))
+        load_config()
 
 
 @pytest.mark.parametrize(
@@ -244,7 +266,7 @@ def test_enabled_provider_requires_its_own_fields(
     for name, value in present_values.items():
         monkeypatch.setenv(name, value)
     with pytest.raises(ValueError, match=missing_name) as info:
-        load_config(cli_home=str(tmp_path))
+        load_config()
     assert all(value not in str(info.value) for value in present_values.values())
 
 
@@ -271,7 +293,7 @@ def test_oidc_issuer_requires_absolute_https_url(tmp_path, monkeypatch, issuer: 
     monkeypatch.setenv(ENV_OIDC_CLIENT_ID, "client")
     monkeypatch.setenv(ENV_OIDC_CLIENT_SECRET, "secret")
     with pytest.raises(ValueError, match=ENV_OIDC_ISSUER):
-        load_config(cli_home=str(tmp_path))
+        load_config()
 
 
 def test_oidc_display_name_is_trimmed_and_defaults_to_sso(tmp_path, monkeypatch) -> None:
@@ -280,10 +302,10 @@ def test_oidc_display_name_is_trimmed_and_defaults_to_sso(tmp_path, monkeypatch)
     monkeypatch.setenv(ENV_OIDC_ISSUER, "https://id.example.org/realms/team")
     monkeypatch.setenv(ENV_OIDC_CLIENT_ID, "client")
     monkeypatch.setenv(ENV_OIDC_CLIENT_SECRET, "secret")
-    assert load_config(cli_home=str(tmp_path)).oidc.display_name == "SSO"
+    assert load_config().oidc.display_name == "SSO"
 
     monkeypatch.setenv(ENV_OIDC_DISPLAY_NAME, "  Team SSO  ")
-    oidc = load_config(cli_home=str(tmp_path)).oidc
+    oidc = load_config().oidc
     assert oidc is not None and oidc.display_name == "Team SSO"
 
 
@@ -296,4 +318,4 @@ def test_oidc_display_name_rejects_invalid_text(tmp_path, monkeypatch, display_n
     monkeypatch.setenv(ENV_OIDC_CLIENT_SECRET, "secret")
     monkeypatch.setenv(ENV_OIDC_DISPLAY_NAME, display_name)
     with pytest.raises(ValueError, match=ENV_OIDC_DISPLAY_NAME):
-        load_config(cli_home=str(tmp_path))
+        load_config()

@@ -1,16 +1,14 @@
-"""Store module."""
+"""PostgreSQL storage operations for accounts, credentials, devices, and services."""
 
 from __future__ import annotations
 
-import asyncio
 import hmac
-import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Literal
 
-import aiosqlite
+import asyncpg
 
 from conductor_service.db import Database
 
@@ -52,56 +50,52 @@ class Store:
 
     def __init__(self, db: Database) -> None:
         self._db = db
-        self._transaction_lock = asyncio.Lock()
 
     @asynccontextmanager
-    async def _transaction(self) -> AsyncIterator[aiosqlite.Connection]:
-        """Run one explicit transaction at a time on the shared transaction connection."""
-        async with self._transaction_lock:
-            txn = self._db.txn_connection
-            await txn.execute("BEGIN IMMEDIATE")
-            try:
-                yield txn
-            except BaseException:
-                await txn.execute("ROLLBACK")
-                raise
-            await txn.execute("COMMIT")
+    async def _transaction(self) -> AsyncIterator[asyncpg.Connection]:
+        """Borrow one connection and run an atomic READ COMMITTED transaction."""
+        async with (
+            self._db.pool.acquire() as connection,
+            connection.transaction(isolation="read_committed"),
+        ):
+            yield connection
 
     # ---- users ----
 
     async def create_user(
         self, user_id: str, email: str, password_salt: bytes, password_hash: bytes, created_at: str
     ) -> bool:
-        """Insert an account; False when the normalized email is already registered (UNIQUE)."""
-        try:
-            await self._db.connection.execute(
-                "INSERT INTO users(id, email, password_salt, password_hash, created_at)"
-                " VALUES (?, ?, ?, ?, ?)",
-                (user_id, email, password_salt, password_hash, created_at),
-            )
-        except sqlite3.IntegrityError:
-            return False
-        return True
+        """Insert an account; return False when the normalized email already exists."""
+        inserted_id = await self._db.pool.fetchval(
+            "INSERT INTO users(id, email, password_salt, password_hash, created_at)"
+            " VALUES ($1, $2, $3, $4, $5)"
+            " ON CONFLICT(email) DO NOTHING RETURNING id",
+            user_id,
+            email,
+            password_salt,
+            password_hash,
+            created_at,
+        )
+        return inserted_id is not None
 
-    async def get_user_by_email(self, email: str) -> aiosqlite.Row | None:
-        """The account row for a normalized email (None when absent)."""
-        async with self._db.connection.execute(
-            "SELECT id, email, password_salt, password_hash, created_at FROM users WHERE email = ?",
-            (email,),
-        ) as cursor:
-            return await cursor.fetchone()
+    async def get_user_by_email(self, email: str) -> asyncpg.Record | None:
+        """Return the account row for a normalized email."""
+        return await self._db.pool.fetchrow(
+            "SELECT id, email, password_salt, password_hash, created_at FROM users WHERE email = $1",
+            email,
+        )
 
     async def get_user_by_external_identity(
         self, issuer: str, subject: str
-    ) -> aiosqlite.Row | None:
-        """The local account linked to an exact external issuer and subject."""
-        async with self._db.connection.execute(
+    ) -> asyncpg.Record | None:
+        """Return the local account linked to an exact external identity."""
+        return await self._db.pool.fetchrow(
             "SELECT u.id, u.email, u.created_at FROM external_identities i"
             " JOIN users u ON u.id = i.user_id"
-            " WHERE i.issuer = ? AND i.subject = ?",
-            (issuer, subject),
-        ) as cursor:
-            return await cursor.fetchone()
+            " WHERE i.issuer = $1 AND i.subject = $2",
+            issuer,
+            subject,
+        )
 
     async def find_or_create_external_user(
         self,
@@ -114,47 +108,48 @@ class Store:
         password_hash: bytes,
         created_at: str,
     ) -> ExternalAccountResult:
-        """Find an external identity or create its user and link in one transaction.
-
-        The caller supplies an already validated and normalized email plus
-        credentials derived from a random password. An existing identity
-        always keeps its current local email. A matching email without this
-        identity returns ``account_exists`` and is never linked automatically.
-        """
-        async with self._transaction() as txn:
-            async with txn.execute(
+        """Find an external identity or create its user and link atomically."""
+        async with self._transaction() as transaction:
+            await transaction.execute(
+                "SELECT pg_advisory_xact_lock("
+                "8421, hashtext(jsonb_build_array($1::text, $2::text)::text))",
+                issuer,
+                subject,
+            )
+            identity_user = await transaction.fetchrow(
                 "SELECT u.id, u.email FROM external_identities i"
                 " JOIN users u ON u.id = i.user_id"
-                " WHERE i.issuer = ? AND i.subject = ?",
-                (issuer, subject),
-            ) as cursor:
-                identity_user = await cursor.fetchone()
+                " WHERE i.issuer = $1 AND i.subject = $2",
+                issuer,
+                subject,
+            )
             if identity_user is not None:
-                result = ExternalAccountResult(
+                return ExternalAccountResult(
                     status="existing",
                     user_id=identity_user["id"],
                     email=identity_user["email"],
                 )
-            else:
-                async with txn.execute("SELECT id FROM users WHERE email = ?", (email,)) as cursor:
-                    email_user = await cursor.fetchone()
-                if email_user is not None:
-                    result = ExternalAccountResult(
-                        status="account_exists", user_id=None, email=email
-                    )
-                else:
-                    await txn.execute(
-                        "INSERT INTO users(id, email, password_salt, password_hash, created_at)"
-                        " VALUES (?, ?, ?, ?, ?)",
-                        (user_id, email, password_salt, password_hash, created_at),
-                    )
-                    await txn.execute(
-                        "INSERT INTO external_identities(issuer, subject, user_id, created_at)"
-                        " VALUES (?, ?, ?, ?)",
-                        (issuer, subject, user_id, created_at),
-                    )
-                    result = ExternalAccountResult(status="created", user_id=user_id, email=email)
-        return result
+            inserted_id = await transaction.fetchval(
+                "INSERT INTO users(id, email, password_salt, password_hash, created_at)"
+                " VALUES ($1, $2, $3, $4, $5)"
+                " ON CONFLICT(email) DO NOTHING RETURNING id",
+                user_id,
+                email,
+                password_salt,
+                password_hash,
+                created_at,
+            )
+            if inserted_id is None:
+                return ExternalAccountResult(status="account_exists", user_id=None, email=email)
+            await transaction.execute(
+                "INSERT INTO external_identities(issuer, subject, user_id, created_at)"
+                " VALUES ($1, $2, $3, $4)",
+                issuer,
+                subject,
+                user_id,
+                created_at,
+            )
+            return ExternalAccountResult(status="created", user_id=user_id, email=email)
 
     # ---- external login requests ----
 
@@ -173,23 +168,23 @@ class Store:
         expires_at: str,
     ) -> None:
         """Store one authorization request after deleting expired requests."""
-        async with self._transaction() as txn:
-            await txn.execute("DELETE FROM external_login_requests WHERE expires_at <= ?", (now,))
-            await txn.execute(
+        async with self._transaction() as transaction:
+            await transaction.execute(
+                "DELETE FROM external_login_requests WHERE expires_at <= $1", now
+            )
+            await transaction.execute(
                 "INSERT INTO external_login_requests("
                 "state_hash, browser_hash, provider, issuer, client_id, verifier, nonce,"
-                " next_path, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    state_hash,
-                    browser_hash,
-                    provider,
-                    issuer,
-                    client_id,
-                    verifier,
-                    nonce,
-                    next_path,
-                    expires_at,
-                ),
+                " next_path, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                state_hash,
+                browser_hash,
+                provider,
+                issuer,
+                client_id,
+                verifier,
+                nonce,
+                next_path,
+                expires_at,
             )
 
     async def consume_external_login_request(
@@ -202,18 +197,14 @@ class Store:
         client_id: str,
         now: str,
     ) -> ExternalLoginRequest | None:
-        """Delete and return one matching unexpired authorization request.
-
-        A request from another browser or provider does not consume the row.
-        Expired rows and rows invalidated by a configuration change are deleted.
-        """
-        async with self._transaction() as txn:
-            async with txn.execute(
+        """Delete and return one matching unexpired authorization request."""
+        async with self._transaction() as transaction:
+            row = await transaction.fetchrow(
                 "SELECT browser_hash, provider, issuer, client_id, verifier, nonce,"
-                " next_path, expires_at FROM external_login_requests WHERE state_hash = ?",
-                (state_hash,),
-            ) as cursor:
-                row = await cursor.fetchone()
+                " next_path, expires_at FROM external_login_requests"
+                " WHERE state_hash = $1 FOR UPDATE",
+                state_hash,
+            )
             if row is None:
                 return None
             configuration_matches = (
@@ -222,14 +213,14 @@ class Store:
                 and row["client_id"] == client_id
             )
             if row["expires_at"] <= now or not configuration_matches:
-                await txn.execute(
-                    "DELETE FROM external_login_requests WHERE state_hash = ?", (state_hash,)
+                await transaction.execute(
+                    "DELETE FROM external_login_requests WHERE state_hash = $1", state_hash
                 )
                 return None
             if not hmac.compare_digest(row["browser_hash"], browser_hash):
                 return None
-            await txn.execute(
-                "DELETE FROM external_login_requests WHERE state_hash = ?", (state_hash,)
+            await transaction.execute(
+                "DELETE FROM external_login_requests WHERE state_hash = $1", state_hash
             )
             return ExternalLoginRequest(
                 provider=row["provider"],
@@ -245,61 +236,65 @@ class Store:
     async def create_web_session(
         self, user_id: str, token_hash: bytes, created_at: str, expires_at: str
     ) -> None:
-        """Mint a browser session; expired sessions are deleted in the same transaction (design doc §5)."""
-        async with self._transaction() as txn:
-            await txn.execute("DELETE FROM web_sessions WHERE expires_at <= ?", (created_at,))
-            await txn.execute(
+        """Mint a browser session and delete expired sessions atomically."""
+        async with self._transaction() as transaction:
+            await transaction.execute("DELETE FROM web_sessions WHERE expires_at <= $1", created_at)
+            await transaction.execute(
                 "INSERT INTO web_sessions(id_hash, user_id, created_at, expires_at)"
-                " VALUES (?, ?, ?, ?)",
-                (token_hash, user_id, created_at, expires_at),
+                " VALUES ($1, $2, $3, $4)",
+                token_hash,
+                user_id,
+                created_at,
+                expires_at,
             )
 
-    async def get_user_by_web_session(self, token_hash: bytes, now: str) -> aiosqlite.Row | None:
-        """The account behind an unexpired session cookie (authentication read, design doc §5)."""
-        async with self._db.connection.execute(
+    async def get_user_by_web_session(self, token_hash: bytes, now: str) -> asyncpg.Record | None:
+        """Return the account behind an unexpired session cookie."""
+        return await self._db.pool.fetchrow(
             "SELECT u.id, u.email, u.created_at FROM web_sessions s"
             " JOIN users u ON u.id = s.user_id"
-            " WHERE s.id_hash = ? AND s.expires_at > ?",
-            (token_hash, now),
-        ) as cursor:
-            return await cursor.fetchone()
+            " WHERE s.id_hash = $1 AND s.expires_at > $2",
+            token_hash,
+            now,
+        )
 
     async def delete_web_session(self, token_hash: bytes) -> None:
-        """Remove one session row (logout invalidates the credential immediately)."""
-        await self._db.connection.execute(
-            "DELETE FROM web_sessions WHERE id_hash = ?", (token_hash,)
-        )
+        """Remove one session row."""
+        await self._db.pool.execute("DELETE FROM web_sessions WHERE id_hash = $1", token_hash)
 
     # ---- app tokens ----
 
     async def create_app_token(
         self, user_id: str, token_hash: bytes, created_at: str, expires_at: str
     ) -> None:
-        """Mint an iOS token; expired tokens are deleted in the same transaction (design doc §5)."""
-        async with self._transaction() as txn:
-            await txn.execute("DELETE FROM app_tokens WHERE expires_at <= ?", (created_at,))
-            await txn.execute(
+        """Mint an app token and delete expired tokens atomically."""
+        async with self._transaction() as transaction:
+            await transaction.execute("DELETE FROM app_tokens WHERE expires_at <= $1", created_at)
+            await transaction.execute(
                 "INSERT INTO app_tokens(token_hash, user_id, created_at, expires_at)"
-                " VALUES (?, ?, ?, ?)",
-                (token_hash, user_id, created_at, expires_at),
+                " VALUES ($1, $2, $3, $4)",
+                token_hash,
+                user_id,
+                created_at,
+                expires_at,
             )
 
-    async def get_user_by_app_token(self, token_hash: bytes, now: str) -> aiosqlite.Row | None:
-        """The account behind an unexpired iOS bearer token (authentication read)."""
-        async with self._db.connection.execute(
+    async def get_user_by_app_token(self, token_hash: bytes, now: str) -> asyncpg.Record | None:
+        """Return the account behind an unexpired app token."""
+        return await self._db.pool.fetchrow(
             "SELECT u.id, u.email, u.created_at FROM app_tokens t"
             " JOIN users u ON u.id = t.user_id"
-            " WHERE t.token_hash = ? AND t.expires_at > ?",
-            (token_hash, now),
-        ) as cursor:
-            return await cursor.fetchone()
+            " WHERE t.token_hash = $1 AND t.expires_at > $2",
+            token_hash,
+            now,
+        )
 
     async def delete_app_token(self, token_hash: bytes) -> bool:
-        """Revoke one iOS token; False when the row is already gone."""
-        cursor = await self._db.connection.execute(
-            "DELETE FROM app_tokens WHERE token_hash = ?", (token_hash,)
+        """Revoke one app token; return False when it is already absent."""
+        deleted = await self._db.pool.fetchval(
+            "DELETE FROM app_tokens WHERE token_hash = $1 RETURNING true", token_hash
         )
-        return cursor.rowcount > 0
+        return deleted is True
 
     # ---- device codes ----
 
@@ -311,62 +306,60 @@ class Store:
         created_at: str,
         expires_at: str,
     ) -> None:
-        """Register an authorization request; expired codes are deleted in the same transaction."""
-        async with self._transaction() as txn:
-            await txn.execute("DELETE FROM device_codes WHERE expires_at <= ?", (created_at,))
-            await txn.execute(
-                "INSERT INTO device_codes"
-                "(code_hash, user_code_hash, device_name, status, user_id, created_at, expires_at)"
-                " VALUES (?, ?, ?, 'pending', NULL, ?, ?)",
-                (code_hash, user_code_hash, device_name, created_at, expires_at),
+        """Register an authorization request after deleting expired codes."""
+        async with self._transaction() as transaction:
+            await transaction.execute("DELETE FROM device_codes WHERE expires_at <= $1", created_at)
+            await transaction.execute(
+                "INSERT INTO device_codes("
+                "code_hash, user_code_hash, device_name, status, user_id, created_at, expires_at)"
+                " VALUES ($1, $2, $3, 'pending', NULL, $4, $5)",
+                code_hash,
+                user_code_hash,
+                device_name,
+                created_at,
+                expires_at,
             )
 
     async def get_pending_device_code(
         self, user_code_hash: bytes, now: str
-    ) -> aiosqlite.Row | None:
-        """The pending, unexpired code behind a user code (the confirmation-page read)."""
-        async with self._db.connection.execute(
+    ) -> asyncpg.Record | None:
+        """Return a pending, unexpired code by its user-code digest."""
+        return await self._db.pool.fetchrow(
             "SELECT device_name, expires_at FROM device_codes"
-            " WHERE user_code_hash = ? AND status = 'pending' AND expires_at > ?",
-            (user_code_hash, now),
-        ) as cursor:
-            return await cursor.fetchone()
+            " WHERE user_code_hash = $1 AND status = 'pending' AND expires_at > $2",
+            user_code_hash,
+            now,
+        )
 
     async def approve_device_code(self, user_code_hash: bytes, user_id: str, now: str) -> str:
-        """Approve a pending code. Returns "ok", "unknown", "expired" or "used".
+        """Approve a pending code and return ``ok``, ``unknown``, ``expired``, or ``used``."""
+        async with self._transaction() as transaction:
+            row = await transaction.fetchrow(
+                "SELECT status, expires_at FROM device_codes WHERE user_code_hash = $1 FOR UPDATE",
+                user_code_hash,
+            )
+            if row is None:
+                return "unknown"
+            if row["expires_at"] <= now:
+                return "expired"
+            if row["status"] != "pending":
+                return "used"
+            await transaction.execute(
+                "UPDATE device_codes SET status = 'approved', user_id = $1"
+                " WHERE user_code_hash = $2",
+                user_id,
+                user_code_hash,
+            )
+            return "ok"
 
-        The status guard sits inside the UPDATE, so two concurrent approvals
-        can never both succeed; a lost race is reported as "used".
-        """
-        outcome = "unknown"
-        async with self._transaction() as txn:
-            async with txn.execute(
-                "SELECT status, expires_at FROM device_codes WHERE user_code_hash = ?",
-                (user_code_hash,),
-            ) as cursor:
-                row = await cursor.fetchone()
-            if row is not None:
-                if row["expires_at"] <= now:
-                    outcome = "expired"
-                elif row["status"] != "pending":
-                    outcome = "used"
-                else:
-                    await txn.execute(
-                        "UPDATE device_codes SET status = 'approved', user_id = ?"
-                        " WHERE user_code_hash = ? AND status = 'pending'",
-                        (user_id, user_code_hash),
-                    )
-                    outcome = "ok"
-        return outcome
-
-    async def get_device_code(self, code_hash: bytes, now: str) -> aiosqlite.Row | None:
-        """An unexpired code row by its device code digest (the poll read)."""
-        async with self._db.connection.execute(
+    async def get_device_code(self, code_hash: bytes, now: str) -> asyncpg.Record | None:
+        """Return an unexpired code row by its device-code digest."""
+        return await self._db.pool.fetchrow(
             "SELECT status, device_name, user_id, expires_at FROM device_codes"
-            " WHERE code_hash = ? AND expires_at > ?",
-            (code_hash, now),
-        ) as cursor:
-            return await cursor.fetchone()
+            " WHERE code_hash = $1 AND expires_at > $2",
+            code_hash,
+            now,
+        )
 
     async def consume_device_code(
         self,
@@ -377,154 +370,131 @@ class Store:
         service_id: str,
         created_at: str,
     ) -> ConsumedDevice | None:
-        """Consume an approved code and create the device and its service in one transaction.
-
-        This is the design doc §5 atomic group: the first approved poll creates
-        the ``devices`` row (holding the one device token digest) and the
-        ``services`` row, deletes the code row, and only then reports success.
-        None means the code was not in the approved, unexpired state anymore
-        (the caller answers 404; the user starts a new authorization).
-        """
-        consumed: ConsumedDevice | None = None
-        async with self._transaction() as txn:
-            async with txn.execute(
-                "SELECT device_name, user_id FROM device_codes"
-                " WHERE code_hash = ? AND status = 'approved' AND expires_at > ?",
-                (code_hash, now),
-            ) as cursor:
-                code_row = await cursor.fetchone()
-            if code_row is not None and code_row["user_id"] is not None:
-                async with txn.execute(
-                    "SELECT email FROM users WHERE id = ?", (code_row["user_id"],)
-                ) as cursor:
-                    user_row = await cursor.fetchone()
-                if user_row is not None:
-                    user_id = code_row["user_id"]
-                    device_name = code_row["device_name"]
-                    await txn.execute(
-                        "INSERT INTO devices(id, user_id, token_hash, name, created_at)"
-                        " VALUES (?, ?, ?, ?, ?)",
-                        (device_id, user_id, device_token_hash, device_name, created_at),
-                    )
-                    await txn.execute(
-                        "INSERT INTO services(id, device_id, user_id, name, created_at, last_seen_at)"
-                        " VALUES (?, ?, ?, ?, ?, NULL)",
-                        (service_id, device_id, user_id, device_name, created_at),
-                    )
-                    await txn.execute("DELETE FROM device_codes WHERE code_hash = ?", (code_hash,))
-                    consumed = ConsumedDevice(
-                        user_id=user_id,
-                        account_email=user_row["email"],
-                        device_name=device_name,
-                        device_id=device_id,
-                        service_id=service_id,
-                    )
-        return consumed
+        """Consume one approved code and create its device and service atomically."""
+        async with self._transaction() as transaction:
+            code_row = await transaction.fetchrow(
+                "DELETE FROM device_codes"
+                " WHERE code_hash = $1 AND status = 'approved' AND expires_at > $2"
+                " RETURNING device_name, user_id",
+                code_hash,
+                now,
+            )
+            if code_row is None or code_row["user_id"] is None:
+                return None
+            user_row = await transaction.fetchrow(
+                "SELECT email FROM users WHERE id = $1", code_row["user_id"]
+            )
+            if user_row is None:
+                raise RuntimeError("approved device code references a missing user")
+            user_id = code_row["user_id"]
+            device_name = code_row["device_name"]
+            await transaction.execute(
+                "INSERT INTO devices(id, user_id, token_hash, name, created_at)"
+                " VALUES ($1, $2, $3, $4, $5)",
+                device_id,
+                user_id,
+                device_token_hash,
+                device_name,
+                created_at,
+            )
+            await transaction.execute(
+                "INSERT INTO services(id, device_id, user_id, name, created_at, last_seen_at)"
+                " VALUES ($1, $2, $3, $4, $5, NULL)",
+                service_id,
+                device_id,
+                user_id,
+                device_name,
+                created_at,
+            )
+            return ConsumedDevice(
+                user_id=user_id,
+                account_email=user_row["email"],
+                device_name=device_name,
+                device_id=device_id,
+                service_id=service_id,
+            )
 
     # ---- devices and services ----
 
-    async def get_service(self, service_id: str) -> aiosqlite.Row | None:
-        """One service row by id (None when absent; callers compare user_id for ownership)."""
-        async with self._db.connection.execute(
+    async def get_service(self, service_id: str) -> asyncpg.Record | None:
+        """Return one service row by id."""
+        return await self._db.pool.fetchrow(
             "SELECT id, device_id, user_id, name, created_at, last_seen_at FROM services"
-            " WHERE id = ?",
-            (service_id,),
-        ) as cursor:
-            return await cursor.fetchone()
-
-    async def get_service_by_device(self, device_id: str) -> aiosqlite.Row | None:
-        """The service behind a podium device (one service per device, design doc §5)."""
-        async with self._db.connection.execute(
-            "SELECT id, device_id, user_id, name, created_at, last_seen_at FROM services"
-            " WHERE device_id = ?",
-            (device_id,),
-        ) as cursor:
-            return await cursor.fetchone()
-
-    async def touch_service_last_seen(self, service_id: str, seen_at: str) -> None:
-        """Record that the service connected just now (the list's "last seen" value)."""
-        await self._db.connection.execute(
-            "UPDATE services SET last_seen_at = ? WHERE id = ?", (seen_at, service_id)
+            " WHERE id = $1",
+            service_id,
         )
 
-    async def get_device(self, device_id: str) -> aiosqlite.Row | None:
-        """One device row by id (None when absent)."""
-        async with self._db.connection.execute(
-            "SELECT id, user_id, name, created_at FROM devices WHERE id = ?", (device_id,)
-        ) as cursor:
-            return await cursor.fetchone()
+    async def get_service_by_device(self, device_id: str) -> asyncpg.Record | None:
+        """Return the service associated with one device."""
+        return await self._db.pool.fetchrow(
+            "SELECT id, device_id, user_id, name, created_at, last_seen_at FROM services"
+            " WHERE device_id = $1",
+            device_id,
+        )
 
-    async def get_device_by_token_hash(self, token_hash: bytes) -> aiosqlite.Row | None:
-        """The device behind a device token digest (podium identity, design doc §5)."""
-        async with self._db.connection.execute(
-            "SELECT id, user_id, name, created_at FROM devices WHERE token_hash = ?",
-            (token_hash,),
-        ) as cursor:
-            return await cursor.fetchone()
+    async def touch_service_last_seen(self, service_id: str, seen_at: str) -> None:
+        """Record when the service most recently connected."""
+        await self._db.pool.execute(
+            "UPDATE services SET last_seen_at = $1 WHERE id = $2", seen_at, service_id
+        )
+
+    async def get_device(self, device_id: str) -> asyncpg.Record | None:
+        """Return one device row by id."""
+        return await self._db.pool.fetchrow(
+            "SELECT id, user_id, name, created_at FROM devices WHERE id = $1", device_id
+        )
+
+    async def get_device_by_token_hash(self, token_hash: bytes) -> asyncpg.Record | None:
+        """Return the device associated with a device-token digest."""
+        return await self._db.pool.fetchrow(
+            "SELECT id, user_id, name, created_at FROM devices WHERE token_hash = $1", token_hash
+        )
 
     async def delete_device(self, device_id: str) -> str | None:
-        """Delete a device; the FK cascade removes its service. Returns the removed service id.
+        """Delete a device and return the service id removed by the foreign-key cascade."""
+        async with self._transaction() as transaction:
+            service_id = await transaction.fetchval(
+                "SELECT id FROM services WHERE device_id = $1", device_id
+            )
+            await transaction.execute("DELETE FROM devices WHERE id = $1", device_id)
+            return service_id
 
-        The live connection (if any) is closed by the caller using the
-        returned service id; the list never keeps a service that cannot
-        connect again (design doc §5).
-        """
-        service_id: str | None = None
-        async with self._transaction() as txn:
-            async with txn.execute(
-                "SELECT id FROM services WHERE device_id = ?", (device_id,)
-            ) as cursor:
-                row = await cursor.fetchone()
-            if row is not None:
-                service_id = row["id"]
-            await txn.execute("DELETE FROM devices WHERE id = ?", (device_id,))
-        return service_id
-
-    async def list_services_for_user(self, user_id: str) -> list[aiosqlite.Row]:
-        """The account's services, sorted by name then id (design doc §6)."""
-        async with self._db.connection.execute(
-            "SELECT id, device_id, name, last_seen_at FROM services"
-            " WHERE user_id = ? ORDER BY name, id",
-            (user_id,),
-        ) as cursor:
-            return list(await cursor.fetchall())
+    async def list_services_for_user(self, user_id: str) -> list[asyncpg.Record]:
+        """Return the account's services sorted by name and id."""
+        return list(
+            await self._db.pool.fetch(
+                "SELECT id, device_id, name, last_seen_at FROM services"
+                " WHERE user_id = $1 ORDER BY name, id",
+                user_id,
+            )
+        )
 
     # ---- rate limits ----
 
     async def hit_rate_limit(
         self, scope: str, subject_hash: bytes, window_started_at: str, limit: int
     ) -> bool:
-        """Count one request in its fixed window; False when the window is already exhausted.
-
-        Runs as one transaction (design doc §5): earlier-window rows of this
-        scope are deleted here, the current row is read and incremented here,
-        so concurrent requests cannot slip past the limit. Requests count on
-        arrival, successful or not (design doc §6).
-        """
-        allowed = False
-        async with self._transaction() as txn:
-            await txn.execute(
-                "DELETE FROM rate_limits WHERE scope = ? AND window_started_at < ?",
-                (scope, window_started_at),
+        """Count one request in a fixed window and return whether it is allowed."""
+        async with self._transaction() as transaction:
+            await transaction.execute(
+                "SELECT pg_advisory_xact_lock(8420, hashtext($1::text))", scope
             )
-            async with txn.execute(
-                "SELECT attempts FROM rate_limits"
-                " WHERE scope = ? AND subject_hash = ? AND window_started_at = ?",
-                (scope, subject_hash, window_started_at),
-            ) as cursor:
-                row = await cursor.fetchone()
-            if row is None:
-                await txn.execute(
-                    "INSERT INTO rate_limits(scope, subject_hash, window_started_at, attempts)"
-                    " VALUES (?, ?, ?, 1)",
-                    (scope, subject_hash, window_started_at),
-                )
-                allowed = True
-            elif row["attempts"] < limit:
-                await txn.execute(
-                    "UPDATE rate_limits SET attempts = attempts + 1"
-                    " WHERE scope = ? AND subject_hash = ?",
-                    (scope, subject_hash),
-                )
-                allowed = True
-        return allowed
+            await transaction.execute(
+                "DELETE FROM rate_limits WHERE scope = $1 AND window_started_at < $2",
+                scope,
+                window_started_at,
+            )
+            attempts = await transaction.fetchval(
+                "INSERT INTO rate_limits(scope, subject_hash, window_started_at, attempts)"
+                " VALUES ($1, $2, $3, 1)"
+                " ON CONFLICT(scope, subject_hash) DO UPDATE"
+                " SET attempts = rate_limits.attempts + 1"
+                " WHERE rate_limits.window_started_at = EXCLUDED.window_started_at"
+                " AND rate_limits.attempts < $4"
+                " RETURNING attempts",
+                scope,
+                subject_hash,
+                window_started_at,
+                limit,
+            )
+            return attempts is not None

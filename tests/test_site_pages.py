@@ -1,0 +1,104 @@
+"""Test site pages module."""
+
+from __future__ import annotations
+
+import pytest
+from aiohttp.test_utils import TestClient
+
+PAGE_EXPECTS = {
+    "/": "One template.",
+    "/login": "Sign in",
+    "/register": "Create account",
+    "/services": "Services",
+    "/activate": "Authorize device",
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path,marker", sorted(PAGE_EXPECTS.items()))
+async def test_page_serves_html(client: TestClient, path: str, marker: str) -> None:
+    """Each page answers 200 text/html and carries its board marker text."""
+    response = await client.get(path)
+    assert response.status == 200
+    assert response.content_type == "text/html"
+    body = await response.text()
+    assert marker in body
+
+
+@pytest.mark.asyncio
+async def test_site_assets_are_served(client: TestClient) -> None:
+    """The css, the page script and a font come through the /site/ prefix.
+
+    The server maps the site's own asset extensions to their media types
+    explicitly (site_pages.ASSET_CONTENT_TYPES) — the runtime's mime
+    registry varies across Python versions and OS images — so the exact
+    types are part of the contract and asserted as such.
+    """
+    for tail, content_type in (
+        ("site.css", "text/css"),
+        ("site.js", "text/javascript"),
+        ("assets/conductor-logo.png", "image/png"),
+        ("assets/template-editor.png", "image/png"),
+        ("assets/task-execution.png", "image/png"),
+        ("fonts/inter-latin-400-normal.woff2", "font/woff2"),
+    ):
+        response = await client.get(f"/site/{tail}")
+        assert response.status == 200, tail
+        assert response.content_type == content_type, tail
+
+
+@pytest.mark.asyncio
+async def test_site_asset_traversal_is_refused(client: TestClient) -> None:
+    """A ../ tail cannot escape the site directory."""
+    response = await client.get("/site/..%2Fsite_pages.py")
+    assert response.status == 404
+
+
+@pytest.mark.asyncio
+async def test_unknown_page_keeps_error_shape(client: TestClient) -> None:
+    """Paths without a page answer the uniform JSON error, not an HTML fallback."""
+    response = await client.get("/no-such-page")
+    assert response.status == 404
+    body = await response.json()
+    assert body["error"]["code"] == "not_found"
+
+
+@pytest.mark.asyncio
+async def test_page_responses_are_cache_guarded(client: TestClient) -> None:
+    """HTML answers carry no-cache so a fix is visible on the next reload."""
+    response = await client.get("/")
+    assert response.headers["Cache-Control"] == "no-cache"
+
+
+@pytest.mark.asyncio
+async def test_home_page_links_to_public_source(client: TestClient) -> None:
+    """The public home page does not expose private release addresses."""
+    response = await client.get("/")
+    body = await response.text()
+
+    assert body.count("https://github.com/littlepush/conductor#build-from-source") == 2
+    assert "impush" not in body.lower()
+
+
+@pytest.mark.asyncio
+async def test_login_page_contains_external_sign_in_controls(client: TestClient) -> None:
+    """The login page exposes the dynamic provider region without hiding the password form."""
+    response = await client.get("/login")
+    body = await response.text()
+
+    assert response.headers["Referrer-Policy"] == "no-referrer"
+    assert 'id="external-provider-buttons"' in body
+    assert 'id="external-auth-status" aria-live="polite"' in body
+    assert 'id="external-auth-retry"' in body
+    assert 'id="auth-divider"' in body
+    assert 'id="auth-form"' in body
+    assert body.count('data-auth-link="register"') == 2
+
+
+@pytest.mark.asyncio
+async def test_register_page_marks_login_links_for_next_parameter(client: TestClient) -> None:
+    """Both links back to login can receive the validated return target in site.js."""
+    response = await client.get("/register")
+    body = await response.text()
+
+    assert body.count('data-auth-link="login"') == 2
