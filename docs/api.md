@@ -302,7 +302,9 @@ Frame type (the value of `headers` is a string or an array of strings — an arr
 | `request_end` | C→P | None | Empty | End of request body |
 | `response_start` | P→C | `status:int, headers` | Empty | Local machine response status and header |
 | `response_data` | P→C | None | Response body byte (≤1 MiB) | Response block |
-| `response_end` | P→C | None | Empty | Response End | | `ws_open` | C→P | `path, query, headers` | Empty | Client WS has been authenticated; headers only contain 'Sec-WebSocket-Protocol' (not provided as an empty object) | | `ws_ready` | P→C | `status:101, subprotocol:string|null` | Empty | Local handshake completed; Returns only the protocol selected by podium |
+| `response_end` | P→C | None | Empty | Response End |
+| `ws_open` | C→P | `path, query, headers` | Empty | Client WS has been authenticated; headers only contain 'Sec-WebSocket-Protocol' (not provided as an empty object) |
+| `ws_ready` | P→C | `status:101, subprotocol:string|null` | Empty | Local handshake completed; Returns only the protocol selected by podium |
 | `ws_data` | Bidirectional | `opcode:'text'|' binary', direction:'to_podium'|' to_client'` | A complete WS message | Each frame corresponds exactly to one client message |
 | `cancel` | C→P | `reason:'client_disconnected'|'upstream_timeout'` | None | Request canceled / client disconnected |
 | `ws_close` | Bi-directional | `code:int, reason:string` | None | WebSocket closed (close code retained) |
