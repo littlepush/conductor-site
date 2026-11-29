@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from importlib.resources import files
 from pathlib import Path
 
@@ -40,3 +41,14 @@ def test_repository_license_is_present() -> None:
     license_path = Path(__file__).parents[1] / "LICENSE"
     assert license_path.is_file()
     assert license_path.read_text(encoding="utf-8").startswith("MIT License\n")
+
+
+def test_ci_uses_an_immutable_shell_configuration() -> None:
+    """The site pipeline imports the reviewed shell job from one full commit ID."""
+    ci_path = Path(__file__).parents[1] / ".gitlab-ci.yml"
+    content = ci_path.read_text(encoding="utf-8")
+
+    assert "project: pushlab/conductor-shell" in content
+    assert "file: /ci/site.yml" in content
+    match = re.search(r"^\s*ref: ([0-9a-f]{40})$", content, flags=re.MULTILINE)
+    assert match is not None

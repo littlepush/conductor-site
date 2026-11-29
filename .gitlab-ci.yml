@@ -1,0 +1,9 @@
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+
+include:
+  - project: pushlab/conductor-shell
+    ref: e748223ec1371a174a98235c014753f8cdbeeaf3
+    file: /ci/site.yml
