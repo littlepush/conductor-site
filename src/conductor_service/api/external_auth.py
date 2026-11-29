@@ -10,7 +10,7 @@ from urllib.parse import urlencode
 from aiohttp import web
 
 from conductor_service.api.common import issue_web_session, peer_ip
-from conductor_service.config import same_origin
+from conductor_service.config import Config, same_origin
 from conductor_service.errors import (
     bad_request,
     error_response,
@@ -40,14 +40,19 @@ _STATE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{43}$")
 _ACTIVATION_PATH_PATTERN = re.compile(r"^/activate\?code=[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{8}$")
 
 
-async def handle_providers(request: web.Request) -> web.Response:
-    """GET /auth/providers: list enabled providers in display order."""
-    config = request.app[KEY_CONFIG]
+def enabled_provider_public_info(config: Config) -> list[dict[str, str]]:
+    """Return enabled provider ids and display names in public display order."""
     providers = []
     for provider_id in ("google", "github", "oidc"):
         provider = configured_provider(config, provider_id)
         if provider is not None:
             providers.append({"id": provider.provider_id, "display_name": provider.display_name})
+    return providers
+
+
+async def handle_providers(request: web.Request) -> web.Response:
+    """GET /auth/providers: list enabled providers in display order."""
+    providers = enabled_provider_public_info(request.app[KEY_CONFIG])
     return _no_store(web.json_response({"providers": providers}))
 
 

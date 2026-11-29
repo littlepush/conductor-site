@@ -25,19 +25,50 @@ from conductor_service.api.device_auth import (
     handle_device_code_info,
     handle_poll_device_code,
 )
-from conductor_service.api.external_auth import register_external_auth_routes
+from conductor_service.api.external_auth import (
+    EXTERNAL_AUTH_PREFIX,
+    enabled_provider_public_info,
+    register_external_auth_routes,
+)
 from conductor_service.api.services import handle_delete_device, handle_list_services
 from conductor_service.api.tokens import (
     handle_create_app_token,
     handle_delete_current_app_token,
 )
+from conductor_service.keys import KEY_CONFIG
 
 API_PREFIX = "/api/conductor"
+
+
+async def handle_status(request: web.Request) -> web.Response:
+    """GET /status: report process status and enabled web sign-in methods."""
+    login_methods = [
+        {
+            "id": "password",
+            "flow": "password",
+            "display_name": "Email and password",
+            "start_path": f"{API_PREFIX}/login",
+        }
+    ]
+    for provider in enabled_provider_public_info(request.app[KEY_CONFIG]):
+        provider_id = provider["id"]
+        login_methods.append(
+            {
+                "id": provider_id,
+                "flow": "browser_redirect",
+                "display_name": provider["display_name"],
+                "start_path": f"{EXTERNAL_AUTH_PREFIX}/{provider_id}/start",
+            }
+        )
+    response = web.json_response({"status": "ok", "login_methods": login_methods})
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 def register_api_routes(app: web.Application) -> None:
     """Add every account API route (the static ones before the dynamic catch-all)."""
     router = app.router
+    router.add_get(f"{API_PREFIX}/status", handle_status)
     router.add_post(f"{API_PREFIX}/register", handle_register)
     router.add_post(f"{API_PREFIX}/login", handle_login)
     router.add_post(f"{API_PREFIX}/logout", handle_logout)

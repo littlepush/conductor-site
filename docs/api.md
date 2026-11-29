@@ -109,7 +109,53 @@ Supplementary caliber:
 `online` comes from the active connections registry and does not have a boolean column; `last_seen_at` indicates the most recent tunnel connection time, and is `null` if it has never connected.
 - Logging out causes the corresponding session to immediately become invalid; account deletion of a device (via website operation) or the device logging out on its own (podium side, see podium/docs/api.md §22.4) will delete the device row within the same transaction, cascade delete the service row via foreign key, and immediately close the active connection—the list does not retain old services that can no longer connect. Logging in again will establish a new device and new service ID; old services are not transferred to the new account.
 - Account and service ownership are based on the conductor database; IDs reported by podium itself are not considered in the determination.
-### 3.1 External Login API
+### 3.1 Public Site Status
+`GET /api/conductor/status` returns the Site process status and the web sign-in methods enabled on this instance. It does not require authentication and returns the same response when a Cookie or Bearer token is present. Query parameters and request bodies are ignored. A successful response is JSON with `Cache-Control: no-store` and does not create a session or set a Cookie.
+
+The response has the following required fields. None of these fields are `null`.
+
+| Field | Type | Description |
+|---|---|---|
+| `status` | string | Currently always `ok`. It means that the Site process handled this request successfully. It does not report database or external identity provider availability. |
+| `login_methods` | array of objects | Web sign-in methods in password, Google, GitHub, and OIDC order. Password is always present; external providers are present only when enabled. |
+| `login_methods[].id` | string | Stable identifier that is unique within the array. Current values are `password`, `google`, `github`, and `oidc`. |
+| `login_methods[].flow` | string | `password` for the email and password form, or `browser_redirect` for an external provider. |
+| `login_methods[].display_name` | string | Text to display to the user. The password method uses `Email and password`; an OIDC display name contains 1–64 characters and defaults to `SSO`. |
+| `login_methods[].start_path` | string | Same-origin absolute path used to start sign-in. It starts with exactly one slash and has no scheme, host, query, or fragment. |
+
+An instance with OIDC enabled can return:
+
+```json
+{
+  "status": "ok",
+  "login_methods": [
+    {
+      "id": "password",
+      "flow": "password",
+      "display_name": "Email and password",
+      "start_path": "/api/conductor/login"
+    },
+    {
+      "id": "oidc",
+      "flow": "browser_redirect",
+      "display_name": "Team SSO",
+      "start_path": "/api/conductor/auth/oidc/start"
+    }
+  ]
+}
+```
+
+For `flow: "password"`, send a JSON object containing `email:string` and `password:string` to `start_path` with POST. A successful request creates the website session described in §1.3.
+
+For `flow: "browser_redirect"`, send an empty JSON object to `start_path` with a same-origin POST. The optional `next:string` field follows the rules in §3.2. Open the returned `authorization_url` in the same browser session. A successful callback creates a website session. This flow does not issue an iOS account token.
+
+Clients should process methods in response order and ignore unknown response fields. They must ignore methods whose `flow` they do not support or whose `start_path` does not meet the same-origin path constraints above.
+
+An unexpected request handling failure returns HTTP 500 with `{"error":{"code":"internal_error","message":"internal server error"}}`. A connection failure, timeout, non-200 response, or invalid response means that Site status is unknown; it does not mean that the instance has no sign-in methods.
+
+### 3.2 External Login API
+See §3.1 Public Site Status when a client needs to discover every enabled web sign-in method, including password, before sign-in.
+
 The path prefix is `/api/conductor/auth`, and the provider ID only allows `google`, `github`, `oidc`. The three providers are configured separately; all are off by default. All responses carry `Cache-Control: no-store`, and callback redirects also carry `Referrer-Policy: no-referrer`.
 | Method & Endpoint | Input | Success Response | Failure |
 |---|---|---|---|
