@@ -1478,7 +1478,7 @@ body[data-page="login"] .auth-switch {
 }
 
 .service-row {
-  margin-top: var(--space-sm);
+  margin-top: 7px;
   height: 48px;
   display: flex;
   align-items: center;
@@ -1675,6 +1675,7 @@ body[data-page="login"] .auth-switch {
   }
 
   .service-row {
+    margin-top: var(--space-sm);
     min-width: 0;
     height: auto;
     display: grid;
@@ -1704,7 +1705,8 @@ body[data-page="login"] .auth-switch {
   }
 
   .service-last::before {
-    display: block;
+    display: inline-block;
+    margin-right: var(--space-sm);
     color: var(--text-dim);
     content: attr(data-label);
   }
