@@ -322,7 +322,13 @@ async def test_rate_limit_boundary_allows_exact_limit(
     def fixed_now() -> int:
         return fixed_epoch
 
+    class FixedClock:
+        @staticmethod
+        def time() -> int:
+            return fixed_epoch
+
     monkeypatch.setattr(ratelimit_module, "now_epoch", fixed_now)
+    monkeypatch.setattr(ratelimit_module, "time", FixedClock)
     for _ in range(4):
         response = await first.post("/api/conductor/register", data="not-json")
         assert response.status == 400
@@ -345,7 +351,7 @@ async def test_rate_limit_boundary_allows_exact_limit(
 
     assert sorted(status for status, _retry_after in results) == [201, 429]
     retry_after = next(value for status, value in results if status == 429)
-    assert retry_after is not None and 1 <= retry_after <= 3600
+    assert retry_after == 3600 - fixed_epoch % 3600
     attempts = await first.app[KEY_DB].pool.fetchval(
         "SELECT attempts FROM rate_limits WHERE scope = 'register_ip'"
     )
