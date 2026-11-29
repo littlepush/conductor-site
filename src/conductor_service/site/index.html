@@ -1,0 +1,161 @@
+<!doctype html>
+<!-- conductor product home (designs/web/screens/S4-site-home.png). -->
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" href="/site/assets/conductor-logo.png" />
+    <title>Conductor — One template. Every agent. One result.</title>
+    <link rel="stylesheet" href="/site/site.css" />
+  </head>
+  <body data-page="home">
+    <header class="home-topbar">
+      <a class="home-brand" href="#product" aria-label="Conductor home">
+        <span class="home-logo"><img src="/site/assets/conductor-logo.png" alt="" /></span>
+        <span class="home-wordmark">CONDUCTOR</span>
+      </a>
+      <nav class="home-nav" aria-label="Product navigation">
+        <a href="#product">Product</a>
+        <a href="#templates">Templates</a>
+        <a href="#task-flow">Task flow</a>
+        <a href="#download">Download</a>
+      </nav>
+      <div class="home-account-actions">
+        <a class="home-sign-in" href="/login">Sign in</a>
+        <a class="home-header-cta" href="#download">Get Conductor <span aria-hidden="true">↗</span></a>
+      </div>
+    </header>
+
+    <main id="product" class="home-page">
+      <section class="home-intro" aria-labelledby="home-heading">
+        <div class="home-intro-copy">
+          <p class="home-kicker">MULTI-AGENT ORCHESTRATION</p>
+          <h1 id="home-heading">
+            <span>One template.</span>
+            <span class="home-heading-accent">Every agent.</span>
+            <span>One result.</span>
+          </h1>
+          <p class="home-intro-text">
+            Build a visual workflow that gives each AI provider and every human reviewer a clear
+            part to play. Conductor carries the context from first input to final delivery.
+          </p>
+          <div class="home-intro-actions">
+            <a
+              class="home-button home-button-primary"
+              href="https://github.com/littlepush/conductor#build-from-source"
+            >
+              View source
+            </a>
+            <a class="home-button home-button-link" href="#templates">
+              Explore templates <span aria-hidden="true">↗</span>
+            </a>
+          </div>
+          <div class="home-providers" aria-label="Supported workflow roles">
+            <p>Works across your providers</p>
+            <ul>
+              <li>OpenCode</li>
+              <li>Kimi</li>
+              <li>Claude</li>
+              <li>Human</li>
+            </ul>
+          </div>
+        </div>
+
+        <div id="templates" class="home-template">
+          <div class="home-figure-heading">
+            <span>01 / DESIGN THE WORKFLOW</span>
+            <span>7 STEPS · 15 TRANSITIONS</span>
+          </div>
+          <img
+            class="home-product-shot"
+            src="/site/assets/template-editor.png"
+            alt="A visual workflow template with agent steps, a human review, branches, and delivery steps"
+          />
+          <ol class="home-workflow-steps">
+            <li><span>01</span><strong>Plan</strong><small>OpenCode</small></li>
+            <li><span>02</span><strong>Review</strong><small>Kimi</small></li>
+            <li><span>03</span><strong>Build</strong><small>OpenCode</small></li>
+            <li><span>04</span><strong>Approve</strong><small>Human</small></li>
+            <li><span>05</span><strong>Deliver</strong><small>Artifacts</small></li>
+          </ol>
+        </div>
+      </section>
+
+      <section class="home-template-summary" aria-label="Template summary">
+        <h2>Not another chat window.<br />A way to direct the whole job.</h2>
+        <p>
+          A Template is more than a prompt. It defines who plans, who reviews, where the work
+          branches, when a person decides, and what the final delivery includes.
+        </p>
+      </section>
+
+      <section id="task-flow" class="home-task-flow" aria-labelledby="task-flow-heading">
+        <img
+          class="home-product-shot"
+          src="/site/assets/task-execution.png"
+          alt="A completed Conductor task showing agent jobs, artifacts, and the final response"
+        />
+        <div class="home-task-copy">
+          <p class="home-kicker">02 / WATCH THE WORK UNFOLD</p>
+          <h2 id="task-flow-heading">The plan becomes<br />the work. Visibly.</h2>
+          <p class="home-task-intro">
+            Follow each job, decision and handoff in real time. The final answer arrives with the
+            path that produced it.
+          </p>
+          <ol class="home-task-points">
+            <li>
+              <span>01</span>
+              <div><strong>Every provider has its own job</strong><small>See who is working, what changed, and where the task goes next.</small></div>
+            </li>
+            <li>
+              <span>02</span>
+              <div><strong>Human input stays in context</strong><small>A review decision becomes part of the run, not a separate conversation.</small></div>
+            </li>
+            <li>
+              <span>03</span>
+              <div><strong>The result keeps its evidence</strong><small>Artifacts, tool calls and the final response remain connected.</small></div>
+            </li>
+          </ol>
+        </div>
+      </section>
+
+      <section class="home-capabilities" aria-label="Workflow capabilities">
+        <div class="home-capabilities-lead">
+          <span>BUILT FOR REAL WORK</span>
+          <strong>Control the route,<br />not just the prompt.</strong>
+        </div>
+        <div><span aria-hidden="true">↳</span><strong>Branches</strong><small>Choose the next step</small></div>
+        <div><span aria-hidden="true">Ⅱ</span><strong>Parallel jobs</strong><small>Work at the same time</small></div>
+        <div><span aria-hidden="true">↻</span><strong>Loops &amp; retries</strong><small>Repeat with a limit</small></div>
+        <div><span aria-hidden="true">◇</span><strong>Artifacts</strong><small>Carry work between steps</small></div>
+      </section>
+
+      <section id="download" class="home-download" aria-labelledby="download-heading">
+        <div class="home-download-heading">
+          <div>
+            <p class="home-kicker">03 / DOWNLOAD CONDUCTOR</p>
+            <h2 id="download-heading">Wherever you work.</h2>
+          </div>
+          <p>One account for your services, your workflows and your results, across desktop, tablet and mobile.</p>
+        </div>
+        <div class="home-download-grid">
+          <a href="https://github.com/littlepush/conductor#build-from-source">
+            <strong>Source code</strong><small>Build instructions</small><span aria-hidden="true">↗</span>
+          </a>
+          <div><strong>Windows</strong><small>Desktop client</small></div>
+          <div><strong>iOS</strong><small>iPhone</small></div>
+          <div><strong>iPadOS</strong><small>iPad</small></div>
+          <div><strong>Android</strong><small>Mobile client</small></div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="home-footer">
+      <a class="home-footer-brand" href="#product">
+        <img src="/site/assets/conductor-logo.png" alt="" />
+        <span>CONDUCTOR</span>
+      </a>
+      <p>Many agents. One coordinated result.</p>
+    </footer>
+  </body>
+</html>

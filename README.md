@@ -1,93 +1,223 @@
-# conductor-site
+# conductor service
 
+The conductor service holds user accounts, registered Podium services, and the
+browser authorization flow that makes a Podium service available to remote
+clients. Its public behavior is defined in [`docs/api.md`](docs/api.md).
 
+## What it does
 
-## Getting started
+- Account registration and password login with scrypt-hashed passwords, plus
+  optional Google, GitHub and private OIDC browser sign-in. All successful
+  methods issue the same browser session cookie (`conductor_session`,
+  HttpOnly / Secure / SameSite=Lax).
+- iOS app tokens (bearer, 30-day fixed expiry) and their revocation.
+- Podium device authorization: device codes, user codes, browser approval,
+  one-time polling that creates the device and its single service.
+- Service listing per account (online status from live connections) and
+  device removal with immediate connection teardown.
+- The outbound podium connection endpoint (`/connect/v1`, device-token
+  authenticated) and the HTTP / WebSocket service proxy under
+  `/p/{service_id}/...`, serving the same musical build as podium's local
+  `/web/`.
+- Its own website (home, login, register, services list, device
+  authorization confirmation) served straight from the package.
+- Fixed-window rate limits per IP / email / code / account (design doc §6).
+- SQLite storage with a monotonic `schema_version` and single-transaction
+  migrations (design doc §9); unattended upgrades back the file up, verify
+  the upgraded service, and restore the backup when the checks fail (see
+  "Unattended upgrade behavior" below).
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+The authoritative protocol for every endpoint, the database shape and the
+proxy/tunnel wire contract is [docs/api.md](docs/api.md); the podium-side
+management API and connector live in the podium package
+(`podium/docs/api.md` §22, `podium/docs/architecture.md` §11).
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+## Site pages
 
-## Add your files
+The service serves its own website straight from the package
+(`src/conductor_service/site/`, plain HTML / CSS / JS, no build step).
+The visuals follow the finalized S4 boards in `designs/web/` with the
+terminal-skin token values; page behavior lives in `site.js` and talks to
+the account APIs.
 
-* [Create](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#create-a-file) or [upload](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#upload-a-file) files
-* [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
+| Path | Page |
+|---|---|
+| `/` | Product home (intro + sign-in / register entries) |
+| `/login`, `/register` | Account pages; login lists enabled external providers and both pages honor `?next=` |
+| `/services` | Signed-in service list (session checked by the page; 401 jumps to `/login?next=`) |
+| `/activate?code=...` | Podium device authorization confirmation |
+| `/site/{asset}` | Page assets (css, js, fonts) |
 
+Same-build musical support: the musical frontend build uses relative asset
+URLs, so one build loads both under podium's `/web/` and under the proxied
+`/p/{service_id}/web/` prefix (design doc §8). `/p/{id}/web` without the
+trailing slash redirects to `/p/{id}/web/` so the relative asset URLs keep
+resolving inside the service prefix.
+
+## Unattended upgrade behavior (design doc §9)
+
+At startup the service reads the `schema_version` recorded in the database's
+`meta` table:
+
+| Recorded version | What happens |
+|---|---|
+| none (fresh file) | The schema is created at the current version; nothing is backed up. |
+| current version | The service starts as it is. |
+| older version | The file is first copied to `conductor-service.db.pre-upgrade` in the same directory, then the pending migrations run inside one transaction. Every version between the recorded one and this program's must be registered in `_MIGRATIONS` (an empty tuple when its changes are pure additions); a claimed-but-unregistered version stops the startup before anything is written. |
+| newer version | The service refuses to start (exit code 1); a newer database must not be opened by an older program. |
+
+A migration failure rolls the whole startup step back: the file keeps its
+old version, no service starts, and the process exits with code 1.
+
+After a real upgrade the service runs automatic checks before its real
+address opens, covering the §9 list. While the checks run, the app answers
+only on a loopback-only listener on an ephemeral port — the configured
+address stays closed — so no outside write can land between the pre-upgrade
+backup and a possible restore:
+
+- the recorded database version matches this program;
+- the stored digest shapes that the account login and the device handshake
+  paths read, and the account / device / service references (including that
+  each service belongs to the same account as its device);
+- the documented unauthenticated answers of the site page, the account
+  APIs, a proxied service path, and a rejected `/connect/v1` handshake;
+- a full account journey through the real public APIs: the checks register
+  a short-lived account, sign in with it, authorize a device, open the
+  tunnel with the fresh device token, answer one proxied HTTP request and
+  one proxied WebSocket exchange from their own end of the tunnel, and then
+  remove everything they created. As a normal client they are subject to
+  the request limits (design doc §6) — an exhausted limit fails the check
+  honestly.
+
+An upgraded startup must either end up serving or restore. When any check
+fails or crashes, or the real service address cannot open after the checks
+passed, the process stops and the service itself restores the pre-upgrade
+database backup over the file: the backup is staged next to the database,
+the database being discarded is checkpointed first (its WAL content merges
+into the main file, so nothing committed is ever lost and no stale WAL can
+replay into the restored file), and the swap is one atomic rename. The
+process then exits with code 3 and prints the handover instruction on
+stderr: the previous program files must be restored before the service
+starts again, after which the old version runs against the restored
+database and podium devices reconnect with their persisted tokens. On
+success the backup file stays in place as the rollback point for a
+downgrade. A startup that finds the database already at its own version
+binds its address straight away; if that bind fails, the database is
+unchanged and the failure is a plain startup error.
+
+The install layout is outside this design (design doc §9), and which
+program consumes exit code 3 on a given host — the process supervisor, the
+installer or the release tooling — is an installation-environment decision
+that is still open. Until that program exists, the exit code, the stderr
+instruction and the restored backup file are the complete handover.
+
+An upgrade never regenerates device tokens or sessions, so no one signs in
+again and every service keeps its id.
+
+## Run locally
+
+```bash
+uv run conductor-service --help
+
+# A throwaway instance for a manual try: give every run its own fresh
+# subdirectory under $HOME/.agents/tmp/ — reusing a directory would carry
+# over its database, accounts and device authorizations.
+run_home=$(mktemp -d "$HOME/.agents/tmp/conductor-service-XXXXXX")
+uv run conductor-service --port 8420 --home "$run_home"
 ```
-cd existing_repo
-git remote add origin https://code.impush.cc/pushlab/conductor-site.git
-git branch -M main
-git push -uf origin main
+
+Configuration comes from flags and environment variables (flags win):
+
+| Flag | Environment variable | Default |
+|---|---|---|
+| `--host` | `CONDUCTOR_SERVICE_HOST` | `127.0.0.1` |
+| `--port` | `CONDUCTOR_SERVICE_PORT` | `8420` |
+| `--home` | `CONDUCTOR_SERVICE_HOME` | `~/.local/share/conductor-service` |
+| `--public-url` | `CONDUCTOR_SERVICE_PUBLIC_URL` | `http://127.0.0.1:<port>` |
+
+`public-url` must be the scheme/host(/port) origin only — no path, query or
+fragment. Remote entry points are HTTPS-only (design doc §3): non-loopback
+origins must use HTTPS, and the service refuses to start with a plain-HTTP
+public URL for any other host. Plain HTTP is allowed for loopback hosts
+(localhost / 127.x / ::1) where local development terminates TLS elsewhere.
+
+### External sign-in configuration
+
+Google, GitHub and private OIDC have independent environment-variable
+switches. All three switches default to `false`, so a password-only deployment
+does not need any provider variables.
+
+| Switch | Required when the switch is `true` | Optional |
+|---|---|---|
+| `CONDUCTOR_SERVICE_GOOGLE_ENABLED` | `CONDUCTOR_SERVICE_GOOGLE_CLIENT_ID`, `CONDUCTOR_SERVICE_GOOGLE_CLIENT_SECRET` | none |
+| `CONDUCTOR_SERVICE_GITHUB_ENABLED` | `CONDUCTOR_SERVICE_GITHUB_CLIENT_ID`, `CONDUCTOR_SERVICE_GITHUB_CLIENT_SECRET` | none |
+| `CONDUCTOR_SERVICE_OIDC_ENABLED` | `CONDUCTOR_SERVICE_OIDC_ISSUER`, `CONDUCTOR_SERVICE_OIDC_CLIENT_ID`, `CONDUCTOR_SERVICE_OIDC_CLIENT_SECRET` | `CONDUCTOR_SERVICE_OIDC_DISPLAY_NAME` (default `SSO`) |
+
+An explicit switch accepts only `true` or `false`, ignoring surrounding
+whitespace and letter case. When a switch is false or omitted, the service
+ignores the other variables in that group. When it is true, every required
+value must be non-empty. The OIDC issuer must be an absolute HTTPS URL without
+user information, a query or a fragment; paths are allowed. The optional
+display name is trimmed and must contain 1–64 characters without control
+characters.
+
+Register the exact callback URI for every enabled client:
+
+| Provider | Callback URI |
+|---|---|
+| Google | `<public-url>/api/conductor/auth/google/callback` |
+| GitHub | `<public-url>/api/conductor/auth/github/callback` |
+| Private OIDC | `<public-url>/api/conductor/auth/oidc/callback` |
+
+Password-only example (no external provider variables are set):
+
+```bash
+uv run conductor-service
 ```
 
-## Integrate with your tools
+Private OIDC-only example using placeholder values:
 
-* [Set up project integrations](https://code.impush.cc/pushlab/conductor-site/-/settings/integrations)
+```bash
+export CONDUCTOR_SERVICE_PUBLIC_URL=https://conductor.example
+export CONDUCTOR_SERVICE_OIDC_ENABLED=true
+export CONDUCTOR_SERVICE_OIDC_ISSUER=https://id.example/realms/team
+export CONDUCTOR_SERVICE_OIDC_CLIENT_ID=replace-with-client-id
+export CONDUCTOR_SERVICE_OIDC_CLIENT_SECRET=replace-with-client-secret
+export CONDUCTOR_SERVICE_OIDC_DISPLAY_NAME="Team SSO"
+uv run conductor-service
+```
 
-## Collaborate with your team
+For that example, register
+`https://conductor.example/api/conductor/auth/oidc/callback` with the OIDC
+provider. The service discovers metadata at
+`https://id.example/realms/team/.well-known/openid-configuration`.
 
-* [Invite team members and collaborators](https://docs.gitlab.com/ee/user/project/members/)
-* [Create a new merge request](https://docs.gitlab.com/ee/user/project/merge_requests/creating_merge_requests.html)
-* [Automatically close issues from merge requests](https://docs.gitlab.com/ee/user/project/issues/managing_issues.html#closing-issues-automatically)
-* [Enable merge request approvals](https://docs.gitlab.com/ee/user/project/merge_requests/approvals/)
-* [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
+External sign-in can create a local account on the first successful login, but
+only when the provider supplies a verified email address. Later logins use the
+provider's stable issuer and subject identifier. An existing local account with
+the same email is never linked automatically; the user must use the sign-in
+method already associated with that email.
 
-## Test and Deploy
+## Test
 
-Use the built-in continuous integration in GitLab.
+```bash
+uv run pytest conductor/tests
+```
 
-* [Get started with GitLab CI/CD](https://docs.gitlab.com/ee/ci/quick_start/)
-* [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/ee/user/application_security/sast/)
-* [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/ee/topics/autodevops/requirements.html)
-* [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/ee/user/clusters/agent/)
-* [Set up protected environments](https://docs.gitlab.com/ee/ci/environments/protected_environments.html)
+## API surface
 
-***
+The authoritative contract is [docs/api.md](docs/api.md) (the design
+document §4–§7). The endpoint groups in brief:
 
-# Editing this README
-
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
-
-## Suggestions for a good README
-
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
-
-## Name
-Choose a self-explaining name for your project.
-
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
-
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
-
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
-
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
-
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
-
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
-
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
-
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
-
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
-
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
-
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
-
-## License
-For open source projects, say how it is licensed.
-
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+- site pages `/`, `/login`, `/register`, `/services`, `/activate?code=...`
+  and their `/site/{asset}` files;
+- account APIs under `/api/conductor/*`: `POST /register`, `POST /login`,
+  `POST /logout`, `GET /me`, `GET /services`, `POST /app-tokens`,
+  `DELETE /app-tokens/current`, `POST /device-codes`,
+  `GET /device-codes/{user_code}`, `POST /device-codes/approve`,
+  `POST /device-codes/poll`, `DELETE /devices/{device_id}`;
+- external browser sign-in under `/api/conductor/auth/*`: `GET /providers`,
+  `POST /{provider}/start`, `GET /{provider}/callback`;
+- the proxied service paths `/p/{service_id}/web/`, `/p/{service_id}/api/...`,
+  `/p/{service_id}/ws/client`, `/p/{service_id}/ws/terminal`;
+- the podium outbound tunnel `WS /connect/v1`.
