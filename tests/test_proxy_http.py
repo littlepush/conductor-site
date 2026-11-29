@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import time
 from typing import Any
 
 import aiohttp
@@ -16,6 +17,7 @@ import pytest
 from aiohttp.test_utils import TestClient
 from yarl import URL
 
+from conductor_service.proxy.tunnel import KEY_TUNNELS
 from helpers import PUBLIC_URL, bearer_headers, cookie_headers, register_user
 from proxy_fakes import ProxyEnv
 
@@ -396,7 +398,15 @@ async def test_busy_limit_at_128_in_flight(client: TestClient) -> None:
         headers = {"Cookie": f"conductor_session={env.cookie}"}
         url = env.url("/api/slow")
         pending = [asyncio.create_task(session.get(url, headers=headers)) for _ in range(128)]
-        await asyncio.sleep(0.2)  # let the tunnels register the flows
+        # The busy limit engages only once the server has registered all 128
+        # flows; a fixed sleep races that registration on a slow runner.
+        # Poll the live tunnel session until every flow is counted.
+        tunnel_session = client.server.app[KEY_TUNNELS][env.service_id]
+        deadline = time.monotonic() + 10.0
+        while tunnel_session.in_flight < 128:
+            if time.monotonic() > deadline:
+                pytest.fail("the 128 requests did not register as in flight in time")
+            await asyncio.sleep(0.02)
         extra = await session.get(url, headers=headers)
         assert extra.status == 503
         assert (await extra.json())["error"]["code"] == "busy"
