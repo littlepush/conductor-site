@@ -5,5 +5,5 @@ workflow:
 
 include:
   - project: pushlab/conductor-shell
-    ref: e748223ec1371a174a98235c014753f8cdbeeaf3
+    ref: ea66ae8f3db1b2c109ee2d5f9eccac063ac72ae0
     file: /ci/site.yml
