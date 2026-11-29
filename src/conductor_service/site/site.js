@@ -424,6 +424,7 @@ async function initServicesPage() {
   const scrim = document.getElementById("delete-scrim");
   const deleteBody = document.getElementById("delete-body");
   const deleteError = document.getElementById("delete-error");
+  const deleteCancel = document.getElementById("delete-cancel");
   const deleteConfirm = document.getElementById("delete-confirm");
   let pendingDelete = null;
   let deleteReturnFocus = null;
@@ -472,7 +473,7 @@ async function initServicesPage() {
     // S4.3.2: one consequence sentence with the service name in it.
     deleteBody.textContent = `Removes ${item.name} and its remote access. The podium on your machine keeps running locally.`;
     scrim.classList.add("modal-open");
-    document.getElementById("delete-cancel").focus();
+    deleteCancel.focus();
   }
 
   function closeDelete(nextFocus = null) {
@@ -488,7 +489,7 @@ async function initServicesPage() {
     focusTarget.focus();
   }
 
-  document.getElementById("delete-cancel").addEventListener("click", closeDelete);
+  deleteCancel.addEventListener("click", closeDelete);
   scrim.addEventListener("click", (event) => {
     if (event.target === scrim) closeDelete();
   });
@@ -516,6 +517,7 @@ async function initServicesPage() {
   deleteConfirm.addEventListener("click", async () => {
     if (!pendingDelete) return;
     deleteConfirm.disabled = true;
+    deleteCancel.focus();
     deleteError.hidden = true;
     try {
       const { status, body } = await api(`/api/conductor/devices/${pendingDelete.device_id}`, {
