@@ -361,6 +361,7 @@ async function initAuthForm(kind) {
 function serviceRow(item, onDelete) {
   const row = document.createElement("div");
   row.className = "service-row";
+  row.tabIndex = -1;
 
   const name = document.createElement("span");
   name.className = "service-name";
@@ -413,8 +414,11 @@ function serviceRow(item, onDelete) {
 
 async function initServicesPage() {
   const rowsEl = document.getElementById("service-rows");
+  const tableEl = document.getElementById("services-table");
   const loadingEl = document.getElementById("services-loading");
   const emptyEl = document.getElementById("services-empty");
+  const noteEl = document.getElementById("services-note");
+  const titleEl = document.getElementById("services-title");
   const countEl = document.getElementById("services-count");
   const errorEl = document.getElementById("services-error");
   const scrim = document.getElementById("delete-scrim");
@@ -437,7 +441,10 @@ async function initServicesPage() {
       rowsEl.appendChild(serviceRow(item, openDelete));
     }
     countEl.textContent = String(items.length);
+    countEl.hidden = false;
+    tableEl.hidden = items.length === 0;
     emptyEl.hidden = items.length > 0;
+    noteEl.hidden = items.length === 0;
     loadingEl.hidden = true;
   }
 
@@ -449,6 +456,7 @@ async function initServicesPage() {
     return;
   }
   if (list.status !== 200) {
+    tableEl.hidden = true;
     loadingEl.hidden = true;
     errorEl.textContent = errorText(list.body, "the service list is unavailable");
     errorEl.hidden = false;
@@ -467,11 +475,13 @@ async function initServicesPage() {
     document.getElementById("delete-cancel").focus();
   }
 
-  function closeDelete() {
+  function closeDelete(nextFocus = null) {
     pendingDelete = null;
     scrim.classList.remove("modal-open");
     const focusTarget =
-      deleteReturnFocus instanceof HTMLElement && deleteReturnFocus.isConnected
+      nextFocus instanceof HTMLElement
+        ? nextFocus
+        : deleteReturnFocus instanceof HTMLElement && deleteReturnFocus.isConnected
         ? deleteReturnFocus
         : document.getElementById("signout");
     deleteReturnFocus = null;
@@ -512,10 +522,12 @@ async function initServicesPage() {
         method: "DELETE",
       });
       if (status === 204) {
+        const deletedIndex = list.body.items.findIndex((item) => item.id === pendingDelete.id);
         const items = list.body.items.filter((item) => item.id !== pendingDelete.id);
         list.body.items = items;
         render(items);
-        closeDelete();
+        const nextIndex = Math.min(deletedIndex, items.length - 1);
+        closeDelete(nextIndex >= 0 ? rowsEl.children[nextIndex] : titleEl);
         return;
       }
       if (status === 401) {

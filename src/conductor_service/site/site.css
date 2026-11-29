@@ -1432,6 +1432,12 @@ body[data-page="login"] .auth-switch {
   color: var(--text-primary);
 }
 
+.services-title:focus-visible,
+.service-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
 .services-count {
   font-size: 15px;
   font-weight: 600;
@@ -1590,6 +1596,10 @@ body[data-page="login"] .auth-switch {
   display: none;
   align-items: center;
   justify-content: center;
+  padding: max(var(--space-md), env(safe-area-inset-top))
+    max(var(--space-md), env(safe-area-inset-right))
+    max(var(--space-md), env(safe-area-inset-bottom))
+    max(var(--space-md), env(safe-area-inset-left));
   z-index: 50; /* modal layer, designs/web/design-tokens.md section 6 */
 }
 
@@ -1599,6 +1609,9 @@ body[data-page="login"] .auth-switch {
 
 .modal-card {
   width: 420px;
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 28px;
   background: var(--bg-elevated);
   border-radius: var(--radius-page);
@@ -1642,11 +1655,6 @@ body[data-page="login"] .auth-switch {
 }
 
 @media (max-width: 1023px) {
-  body[data-page="services"],
-  body[data-page="activate"] {
-    overflow-x: hidden;
-  }
-
   .services-body {
     width: auto;
     max-width: none;
@@ -1720,11 +1728,11 @@ body[data-page="login"] .auth-switch {
   }
 
   .services-empty {
-    padding: 72px var(--space-md) 80px;
+    padding: var(--space-32) var(--space-md) 80px;
   }
 
   .services-empty-title {
-    margin-top: var(--space-32);
+    margin-top: var(--space-md);
   }
 
   .services-empty-hint {
@@ -1733,7 +1741,8 @@ body[data-page="login"] .auth-switch {
   }
 
   .modal-card {
-    width: min(420px, calc(100% - 32px));
+    width: min(420px, 100%);
+    max-width: 100%;
   }
 
   .modal-actions .btn {
@@ -1804,7 +1813,7 @@ body[data-page="login"] .auth-switch {
 
   .modal-actions {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(auto-fit, minmax(min(148px, 100%), 1fr));
     gap: var(--space-sm);
   }
 

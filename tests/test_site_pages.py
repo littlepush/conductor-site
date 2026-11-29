@@ -59,13 +59,42 @@ def test_signed_in_pages_include_mobile_layout_contract() -> None:
 
     assert 'id="services-loading" role="status"' in services
     assert 'id="services-error" role="alert"' in services
+    assert 'id="services-count" hidden' in services
+    assert 'id="services-title" tabindex="-1"' in services
+    assert 'id="services-note" hidden' in services
+    assert "<br" not in services
     assert 'name="viewport" content="width=device-width, initial-scale=1.0"' in activate
     assert "@media (max-width: 1023px)" in css
     assert 'body[data-page="services"] .topbar' in css
     assert "min-height: var(--space-44)" in css
     assert "overflow-wrap: anywhere" in css
+    assert "overflow-x: hidden" not in css
+    assert "max-height: calc(100dvh - 32px)" in css
+    assert "overflow-y: auto" in css
+    assert "repeat(auto-fit" in css
     assert 'event.key !== "Tab"' in script
     assert "deleteReturnFocus.isConnected" in script
+    assert "rowsEl.children[nextIndex]" in script
+    assert "rowsEl.children[nextIndex] : titleEl" in script
+
+
+def test_signed_in_mobile_boards_are_indexed() -> None:
+    """Every signed-in mobile board is committed at the documented viewport size."""
+    repository = Path(__file__).parents[1]
+    readme = (repository / "README.md").read_text()
+    screens = repository / "designs" / "web" / "screens"
+
+    for name in (
+        "S4.3-site-services-mobile.png",
+        "S4.3.1-site-services-empty-mobile.png",
+        "S4.3.2-site-delete-confirm-mobile.png",
+        "S4.4-site-device-authorization-mobile.png",
+    ):
+        assert name in readme
+        header = (screens / name).read_bytes()[:24]
+        assert header[:8] == b"\x89PNG\r\n\x1a\n"
+        assert int.from_bytes(header[16:20], "big") == 390
+        assert int.from_bytes(header[20:24], "big") == 844
 
 
 @pytest.mark.asyncio

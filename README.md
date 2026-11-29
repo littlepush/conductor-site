@@ -46,6 +46,16 @@ the account APIs.
 | `/activate?code=...` | Podium device authorization confirmation |
 | `/site/{asset}` | Page assets (css, js, fonts) |
 
+Final site boards are indexed under `designs/web/screens/`. The signed-in
+responsive states use these desktop and mobile references:
+
+| State | Desktop | Mobile (390 × 844) |
+|---|---|---|
+| Services | `S4.3-site-services.png` | `S4.3-site-services-mobile.png` |
+| Services empty | `S4.3.1-site-services-empty.png` | `S4.3.1-site-services-empty-mobile.png` |
+| Delete confirmation | `S4.3.2-site-delete-confirm.png` | `S4.3.2-site-delete-confirm-mobile.png` |
+| Device authorization | `S4.4-site-device-authorization.png` | `S4.4-site-device-authorization-mobile.png` |
+
 Same-build musical support: the musical frontend build uses relative asset
 URLs, so one build loads both under podium's `/web/` and under the proxied
 `/p/{service_id}/web/` prefix (design doc §8). `/p/{id}/web` without the
