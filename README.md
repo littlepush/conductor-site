@@ -21,16 +21,14 @@ clients. Its public behavior is defined in [`docs/api.md`](docs/api.md).
   `/web/`.
 - Its own website (home, login, register, services list, device
   authorization confirmation) served straight from the package.
-- Fixed-window rate limits per IP / email / code / account (design doc §6).
-- SQLite storage with a monotonic `schema_version` and single-transaction
-  migrations (design doc §9); unattended upgrades back the file up, verify
-  the upgraded service, and restore the backup when the checks fail (see
-  "Unattended upgrade behavior" below).
+- Fixed-window rate limits per IP / email / code / account.
+- PostgreSQL storage with an explicit schema version and transactional schema
+  initialization.
 
 The authoritative protocol for every endpoint, the database shape and the
-proxy/tunnel wire contract is [docs/api.md](docs/api.md); the podium-side
-management API and connector live in the podium package
-(`podium/docs/api.md` §22, `podium/docs/architecture.md` §11).
+proxy/tunnel wire contract is [docs/api.md](docs/api.md). The Podium management
+API and connector documentation remain in the separate conductor product
+repository under `podium/docs/`.
 
 ## Site pages
 
@@ -54,85 +52,55 @@ URLs, so one build loads both under podium's `/web/` and under the proxied
 trailing slash redirects to `/p/{id}/web/` so the relative asset URLs keep
 resolving inside the service prefix.
 
-## Unattended upgrade behavior (design doc §9)
+## Database startup
 
-At startup the service reads the `schema_version` recorded in the database's
-`meta` table:
+`CONDUCTOR_SERVICE_DATABASE_URL` is required and must be a `postgresql://` or
+`postgres://` connection URL. The selected database must already exist, and
+the service uses its `public` schema. Database names, credentials and TLS
+parameters belong in this URL and must be supplied through the environment.
 
-| Recorded version | What happens |
+Before opening the HTTP listener, the service starts a `READ COMMITTED`
+transaction and takes a PostgreSQL transaction advisory lock. It then handles
+the `public` schema as follows:
+
+| Database state | Startup behavior |
 |---|---|
-| none (fresh file) | The schema is created at the current version; nothing is backed up. |
-| current version | The service starts as it is. |
-| older version | The file is first copied to `conductor-service.db.pre-upgrade` in the same directory, then the pending migrations run inside one transaction. Every version between the recorded one and this program's must be registered in `_MIGRATIONS` (an empty tuple when its changes are pure additions); a claimed-but-unregistered version stops the startup before anything is written. |
-| newer version | The service refuses to start (exit code 1); a newer database must not be opened by an older program. |
+| None of the ten service table names exist | Create all tables and indexes, write `meta('schema_version', '1')`, and commit. |
+| All ten names are ordinary tables and the version is `1` | Use the existing schema. |
+| Any service table is missing, has the wrong object type, or has a missing or unsupported version | Stop before opening the listener. |
+| Connection or schema creation fails | Roll back the transaction and stop. |
 
-A migration failure rolls the whole startup step back: the file keeps its
-old version, no service starts, and the process exits with code 1.
-
-After a real upgrade the service runs automatic checks before its real
-address opens, covering the §9 list. While the checks run, the app answers
-only on a loopback-only listener on an ephemeral port — the configured
-address stays closed — so no outside write can land between the pre-upgrade
-backup and a possible restore:
-
-- the recorded database version matches this program;
-- the stored digest shapes that the account login and the device handshake
-  paths read, and the account / device / service references (including that
-  each service belongs to the same account as its device);
-- the documented unauthenticated answers of the site page, the account
-  APIs, a proxied service path, and a rejected `/connect/v1` handshake;
-- a full account journey through the real public APIs: the checks register
-  a short-lived account, sign in with it, authorize a device, open the
-  tunnel with the fresh device token, answer one proxied HTTP request and
-  one proxied WebSocket exchange from their own end of the tunnel, and then
-  remove everything they created. As a normal client they are subject to
-  the request limits (design doc §6) — an exhausted limit fails the check
-  honestly.
-
-An upgraded startup must either end up serving or restore. When any check
-fails or crashes, or the real service address cannot open after the checks
-passed, the process stops and the service itself restores the pre-upgrade
-database backup over the file: the backup is staged next to the database,
-the database being discarded is checkpointed first (its WAL content merges
-into the main file, so nothing committed is ever lost and no stale WAL can
-replay into the restored file), and the swap is one atomic rename. The
-process then exits with code 3 and prints the handover instruction on
-stderr: the previous program files must be restored before the service
-starts again, after which the old version runs against the restored
-database and podium devices reconnect with their persisted tokens. On
-success the backup file stays in place as the rollback point for a
-downgrade. A startup that finds the database already at its own version
-binds its address straight away; if that bind fails, the database is
-unchanged and the failure is a plain startup error.
-
-The install layout is outside this design (design doc §9), and which
-program consumes exit code 3 on a given host — the process supervisor, the
-installer or the release tooling — is an installation-environment decision
-that is still open. Until that program exists, the exit code, the stderr
-instruction and the restored backup file are the complete handover.
-
-An upgrade never regenerates device tokens or sessions, so no one signs in
-again and every service keeps its id.
+This repository has no SQLite import or file-based migration path. The first
+PostgreSQL deployment starts with an empty database. Existing website sessions,
+account tokens, device authorizations and registered services are not copied
+from the former SQLite database. Users must register or sign in again, iOS
+clients must sign in again, and each Podium must complete device authorization
+again. The new database assigns new device and service IDs.
 
 ## Run locally
 
-```bash
-uv run conductor-service --help
+Install the locked development environment from this repository:
 
-# A throwaway instance for a manual try: give every run its own fresh
-# subdirectory under $HOME/.agents/tmp/ — reusing a directory would carry
-# over its database, accounts and device authorizations.
-run_home=$(mktemp -d "$HOME/.agents/tmp/conductor-service-XXXXXX")
-uv run conductor-service --port 8420 --home "$run_home"
+```bash
+uv sync --locked
+```
+
+Create an empty PostgreSQL database, set its connection URL, and start the
+service:
+
+```bash
+createdb conductor_site
+export CONDUCTOR_SERVICE_DATABASE_URL=postgresql://localhost/conductor_site
+uv run conductor-service --port 8420
 ```
 
 Configuration comes from flags and environment variables (flags win):
 
 | Flag | Environment variable | Default |
 |---|---|---|
+| none | `CONDUCTOR_SERVICE_DATABASE_URL` | Required |
 | `--host` | `CONDUCTOR_SERVICE_HOST` | `127.0.0.1` |
 | `--port` | `CONDUCTOR_SERVICE_PORT` | `8420` |
-| `--home` | `CONDUCTOR_SERVICE_HOME` | `~/.local/share/conductor-service` |
 | `--public-url` | `CONDUCTOR_SERVICE_PUBLIC_URL` | `http://127.0.0.1:<port>` |
 
 `public-url` must be the scheme/host(/port) origin only — no path, query or
@@ -172,12 +140,14 @@ Register the exact callback URI for every enabled client:
 Password-only example (no external provider variables are set):
 
 ```bash
+export CONDUCTOR_SERVICE_DATABASE_URL=postgresql://localhost/conductor_site
 uv run conductor-service
 ```
 
 Private OIDC-only example using placeholder values:
 
 ```bash
+export CONDUCTOR_SERVICE_DATABASE_URL=postgresql://localhost/conductor_site
 export CONDUCTOR_SERVICE_PUBLIC_URL=https://conductor.example
 export CONDUCTOR_SERVICE_OIDC_ENABLED=true
 export CONDUCTOR_SERVICE_OIDC_ISSUER=https://id.example/realms/team
@@ -201,7 +171,39 @@ method already associated with that email.
 ## Test
 
 ```bash
-uv run pytest conductor/tests
+uv sync --locked
+uv run ruff check .
+uv run ruff format --check .
+uv run pytest
+```
+
+## Release
+
+This repository does not publish or deploy itself. The `conductor-shell`
+repository records exact conductor-site and conductor product commits, runs
+their combined checks, builds the site image, and deploys that image by digest.
+Run releases only from a clean `conductor-shell` `main` checkout that matches
+`origin/main`.
+
+The first production release has two explicit commands. Prepare and merge the
+version change first:
+
+```bash
+scripts/release.sh --prepare patch
+```
+
+After the production OIDC settings have been added to the Kubernetes Secret,
+publish the exact prepared version reported by the first command:
+
+```bash
+scripts/release.sh --publish X.Y.Z
+```
+
+For later releases, use a version increment or an explicit version. The script
+prepares the version change and publishes it after the required checks pass:
+
+```bash
+scripts/release.sh patch
 ```
 
 ## API surface

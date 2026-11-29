@@ -2,10 +2,10 @@
 | Item | Content |
 |---|---|
 | Document Status | Finalized; this is the authoritative source for the service API, database, and proxy protocol. |
-| Service Operation and Configuration | [conductor/README.md](../README.md) |
-| Podium Local Management Interface | [podium/docs/api.md §22](../../podium/docs/api.md) (runs on podium, not on this service) |
-| Podium Connector Architecture | [podium/docs/architecture.md §11](../../podium/docs/architecture.md) |
-This document describes all external behaviors of the conductor service: website pages and proxy routing, account APIs, external login, device authorization processes, SQLite data format, request rate limits, the `/connect/v1` outbound tunnel and frame protocol. The login commands, persistence settings, and reconnection behaviors on the podium side are covered by the podium documentation; this document only references them at the protocol interface.
+| Service Operation and Configuration | [README.md](../README.md) |
+| Podium Local Management Interface | `podium/docs/api.md §22` in the separate conductor product repository (runs on podium, not on this service) |
+| Podium Connector Architecture | `podium/docs/architecture.md §11` in the separate conductor product repository |
+This document describes all external behaviors of the conductor service: website pages and proxy routing, account APIs, external login, device authorization processes, PostgreSQL data format, request rate limits, the `/connect/v1` outbound tunnel and frame protocol. The login commands, persistence settings, and reconnection behaviors on the podium side are covered by the podium documentation; this document only references them at the protocol interface.
 ## 1. General Conventions
 ### 1.1 Address and Source
 - The service process binds to only one address (`--host` / `--port`, default `127.0.0.1:8420`);
@@ -173,24 +173,92 @@ Fixed time window: Counting starts as soon as a request arrives (successful requ
 | `device_poll_ip` | IP | 120 times per 10 minutes |
 | `device_approve_user` | Account ID | 10 times per 10 minutes |
 ## 6. Database
-A standalone SQLite file (`<home>/conductor-service.db`, WAL, `synchronous=NORMAL`, foreign keys enabled, busy_timeout 5 seconds). Regular reads and writes and multi-statement transactions each use a separate connection to avoid regular writes falling into someone else's transaction window. UTC time is standardized as `YYYY-MM-DDTHH:MM:SS.sssZ`; primary keys are UUID text; tokens are stored only as SHA-256 hashes.
-The table below corresponds one-to-one with the table creation statements (`_SCHEMA_SQL`, see `conductor/src/conductor_service/db.py`; types, `NOT NULL`, `UNIQUE`, `CHECK`, and foreign key behavior are all based on this):
+The service requires `CONDUCTOR_SERVICE_DATABASE_URL`, using the
+`postgresql://` or `postgres://` URL form, and stores all data in the selected
+database's `public` schema. Each process owns one asyncpg pool with one initial
+connection and at most ten connections. Every borrowed connection uses the
+`public` search path. UTC time is standardized as
+`YYYY-MM-DDTHH:MM:SS.sssZ`; primary keys are UUID text; token and session
+values are stored only as SHA-256 digests.
+
+The table below corresponds one-to-one with the creation statements in
+`src/conductor_service/db.py`. Columns marked with `COLLATE "C"` use
+byte-by-byte PostgreSQL text ordering. All columns are `NOT NULL` except
+`device_codes.user_id`, `services.last_seen_at`, and
+`external_login_requests.nonce`.
+
 | Table | Fields (Full Definition) | Purpose |
 |---|---|---|
-| `meta` | `key TEXT PRIMARY KEY`; `value TEXT NOT NULL` | Metadata (records `schema_version`) |
-| `users` | `id TEXT PRIMARY KEY`; `email TEXT NOT NULL UNIQUE`; `password_salt BLOB NOT NULL`; `password_hash BLOB NOT NULL`; `created_at TEXT NOT NULL` | Accounts |
-| `web_sessions` | `id_hash BLOB PRIMARY KEY`; `user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE`; `created_at TEXT NOT NULL`; `expires_at TEXT NOT NULL` | Web sessions (expire 7 days after issuance) |
-| `app_tokens` | `token_hash BLOB PRIMARY KEY`; `user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE`; `created_at TEXT NOT NULL`; `expires_at TEXT NOT NULL` | iOS tokens (expire 30 days after issuance) |
-| `device_codes` | `code_hash BLOB PRIMARY KEY`; `user_code_hash BLOB NOT NULL UNIQUE`; `device_name TEXT NOT NULL`; `status TEXT NOT NULL CHECK(status IN ('pending','approved','consumed'))`; `user_id TEXT REFERENCES users(id)` (nullable, written when the user approves); `created_at TEXT NOT NULL`; `expires_at TEXT NOT NULL` | Device authorization (expires in 5 minutes; row deleted after approval and consumption) |
-| `devices` | `id TEXT PRIMARY KEY`; `user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE`; `token_hash BLOB NOT NULL UNIQUE`; `name TEXT NOT NULL`; `created_at TEXT NOT NULL` | Podium identity and display name |
-| `services` | `id TEXT PRIMARY KEY`; `device_id TEXT NOT NULL UNIQUE REFERENCES devices(id) ON DELETE CASCADE`; `user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE`; `name TEXT NOT NULL`; `created_at TEXT NOT NULL`; `last_seen_at TEXT` (nullable, NULL if never connected) | One service per podium; online status only determined by active connection |
-| 'rate_limits' | 'Skop Tekst Nott Nuer'; 'subject_hash Blob Nott Nuer'; 'window_started_at Tekster Not Nur'; 'Atemptes Integel Nott Nur'; 'Primari Kay (Skop, subject_hash)' | §5 Fixed window count |
-| 'external_identities' | 'Isul Tekste Not Nur Colette Binari'; 'Subijeket, Tekst, Note, Nuer, Collet, Binari'; 'user_id Tex Nott Nur Refrensis User (Eddie) Endelit Cascade'; 'created_at Tekster Not Nur'; 'Primari Kai (Isul, Subujekt)' | Fixed correspondence between external identity and local account |
-| `external_login_requests` | `state_hash BLOB NOT NULL PRIMARY KEY CHECK(length(state_hash) = 32)`; `browser_hash BLOB NOT NULL CHECK(length(browser_hash) = 32)`; `provider TEXT NOT NULL CHECK(provider IN ('google','github','oidc'))`; `issuer TEXT NOT NULL`; `client_id TEXT NOT NULL`; `verifier TEXT NOT NULL CHECK(length(verifier) = 43)`; `nonce TEXT CHECK(nonce IS NULL OR length(nonce) = 43)`; `next_path TEXT NOT NULL`; `expires_at TEXT NOT NULL` | A one-time external login request valid for 10 minutes; nonce for GitHub is NULL |
-Indexes (same-name indexes in table creation statements): `idx_services_user ON services(user_id, name, id)`, `idx_devices_user ON devices(user_id)`, `idx_web_sessions_user ON web_sessions(user_id)`, `idx_app_tokens_user ON app_tokens(user_id)`, `idx_external_identities_user ON external_identities(user_id)`, `idx_external_login_requests_expires ON external_login_requests(expires_at)`.
-`schema_version` is recorded in the `meta` table as key-value pairs and increases monotonically; upgrade rules (migration executed within a single transaction, backup files before upgrade, refusing to open a higher-version database) are described in [conductor/README.md](../README.md) under 'Unattended upgrade behavior'.
-The current `schema_version` is 2. Version 2 introduces external identities and one-time login requests. When an external login creates an account for the first time, it encodes a 32-byte random number into an invisible random password and saves the hash according to the existing scrypt rules; the original random password is neither displayed nor stored.
-Transaction boundaries: Device code approval consumption, device service creation, external login request consumption, first-time creation of external accounts, and request counting (including expired row cleanup) are all executed within a single transaction; schema creation/migration is also executed within a single transaction (backup files before upgrading). When creating a new external login request, expired requests are deleted.
+| `meta` | `key TEXT COLLATE "C" PRIMARY KEY`; `value TEXT COLLATE "C"` | Metadata; contains `('schema_version', '1')` |
+| `users` | `id TEXT COLLATE "C" PRIMARY KEY`; `email TEXT COLLATE "C" UNIQUE`; `password_salt BYTEA`; `password_hash BYTEA`; `created_at TEXT COLLATE "C"` | Accounts |
+| `web_sessions` | `id_hash BYTEA PRIMARY KEY`; `user_id TEXT COLLATE "C" REFERENCES users(id) ON DELETE CASCADE`; `created_at TEXT COLLATE "C"`; `expires_at TEXT COLLATE "C"` | Website sessions, valid for 7 days after issuance |
+| `app_tokens` | `token_hash BYTEA PRIMARY KEY`; `user_id TEXT COLLATE "C" REFERENCES users(id) ON DELETE CASCADE`; `created_at TEXT COLLATE "C"`; `expires_at TEXT COLLATE "C"` | iOS account tokens, valid for 30 days after issuance |
+| `device_codes` | `code_hash BYTEA PRIMARY KEY`; `user_code_hash BYTEA UNIQUE`; `device_name TEXT COLLATE "C"`; `status TEXT COLLATE "C" CHECK(status IN ('pending','approved','consumed'))`; `user_id TEXT COLLATE "C" REFERENCES users(id)` (nullable); `created_at TEXT COLLATE "C"`; `expires_at TEXT COLLATE "C"` | Device authorization, valid for 5 minutes; `user_id` is written on approval |
+| `devices` | `id TEXT COLLATE "C" PRIMARY KEY`; `user_id TEXT COLLATE "C" REFERENCES users(id) ON DELETE CASCADE`; `token_hash BYTEA UNIQUE`; `name TEXT COLLATE "C"`; `created_at TEXT COLLATE "C"` | Podium identity and display name |
+| `services` | `id TEXT COLLATE "C" PRIMARY KEY`; `device_id TEXT COLLATE "C" UNIQUE REFERENCES devices(id) ON DELETE CASCADE`; `user_id TEXT COLLATE "C" REFERENCES users(id) ON DELETE CASCADE`; `name TEXT COLLATE "C"`; `created_at TEXT COLLATE "C"`; `last_seen_at TEXT COLLATE "C"` (nullable) | One service per Podium; online status comes only from the active connection registry |
+| `rate_limits` | `scope TEXT COLLATE "C"`; `subject_hash BYTEA`; `window_started_at TEXT COLLATE "C"`; `attempts INTEGER`; `PRIMARY KEY(scope, subject_hash)` | §5 fixed-window request count |
+| `external_identities` | `issuer TEXT COLLATE "C"`; `subject TEXT COLLATE "C"`; `user_id TEXT COLLATE "C" REFERENCES users(id) ON DELETE CASCADE`; `created_at TEXT COLLATE "C"`; `PRIMARY KEY(issuer, subject)` | Exact association between an external identity and a local account |
+| `external_login_requests` | `state_hash BYTEA PRIMARY KEY CHECK(length(state_hash) = 32)`; `browser_hash BYTEA CHECK(length(browser_hash) = 32)`; `provider TEXT COLLATE "C" CHECK(provider IN ('google','github','oidc'))`; `issuer TEXT COLLATE "C"`; `client_id TEXT COLLATE "C"`; `verifier TEXT COLLATE "C" CHECK(length(verifier) = 43)`; `nonce TEXT COLLATE "C" CHECK(nonce IS NULL OR length(nonce) = 43)` (nullable); `next_path TEXT COLLATE "C"`; `expires_at TEXT COLLATE "C"` | One-time external login request, valid for 10 minutes; `nonce` is NULL for GitHub |
+
+Indexes: `idx_web_sessions_user ON web_sessions(user_id)`,
+`idx_app_tokens_user ON app_tokens(user_id)`,
+`idx_devices_user ON devices(user_id)`,
+`idx_services_user ON services(user_id, name, id)`,
+`idx_external_identities_user ON external_identities(user_id)`, and
+`idx_external_login_requests_expires ON external_login_requests(expires_at)`.
+
+### 6.1 Schema initialization
+
+The current `schema_version` is `1`. Before the HTTP listener opens, the
+service begins a `READ COMMITTED` transaction, sets the local search path to
+`public`, and takes transaction advisory lock `842001`. It queries
+`pg_catalog.pg_class` and `pg_catalog.pg_namespace` for the ten table names
+listed above.
+
+- If none of the names exist, the service creates every table and index and
+  inserts `meta('schema_version', '1')` in the same transaction.
+- If any name exists, all ten names must exist as ordinary tables and `meta`
+  must contain schema version `1`.
+- A missing table, a name used by another PostgreSQL object type, a missing
+  version row, or an unsupported version stops startup before the listener
+  opens.
+- A connection or initialization failure rolls back the transaction. A later
+  start obtains the lock and checks the schema again.
+
+The database itself must exist before the process starts. The service does not
+read, import, or delete the former SQLite database and has no SQLite migration
+path. An empty PostgreSQL deployment therefore begins without accounts,
+sessions, tokens, device authorizations, devices, or services. Users and
+clients must authenticate and authorize their devices again.
+
+### 6.2 Transaction rules
+
+- Account registration uses the `users.email` unique constraint and
+  `INSERT ... ON CONFLICT(email) DO NOTHING RETURNING id` to determine whether
+  the response is 201 or 409.
+- External account creation runs in one `READ COMMITTED` transaction. It takes
+  a transaction advisory lock for the exact issuer and subject, checks the
+  full values after obtaining the lock, inserts the user only when the email
+  is unused, and then inserts the identity. Any failure rolls back both rows.
+- External login request consumption locks the matching state row with
+  `FOR UPDATE`. An expired request or a request saved for different provider
+  settings is deleted. A browser digest mismatch leaves the request in place.
+  A successful match deletes and returns the request once.
+- Issuing a website session or app token and deleting expired entries of the
+  same type occur in one transaction. Authentication reads require
+  `expires_at` to be later than the current time. Revocation deletes by digest.
+- Device approval locks the matching user-code row with `FOR UPDATE` before
+  changing a pending request to approved. Polling consumes an approved,
+  unexpired device code with `DELETE ... RETURNING`, then creates the device
+  and service in the same transaction. A failed insert rolls back all three
+  changes, so the authorization can be tried again.
+- Device deletion reads its service ID and deletes the device in one
+  transaction. The foreign key deletes the service. The active connection is
+  closed only after the database operation succeeds.
+- Each request-limit update takes transaction advisory lock
+  `(8420, hashtext(scope))`, deletes expired rows for that scope, and inserts or
+  increments the matching counter in one transaction. `RETURNING` determines
+  whether the request remains within the configured limit.
 ## 7. Outbound Tunnel `/connect/v1` (`WS`, Device Token Bearer)
 ### 7.1 Connection Lifecycle
 1. Handshake Authentication: The device token finds the `devices` row, then the device finds the unique `services` row;
@@ -198,7 +266,7 @@ Transaction boundaries: Device code approval consumption, device service creatio
 2. Handshake Sequence: The podium first sends `hello` (reporting the local WebSocket single-message limit, `websocket_max_message_bytes`: a positive integer in bytes or `null` for unlimited), conductor replies with `ready` (carrying `service_id` and `protocol_version: 1`) after verification; only after `ready` does it start accepting proxy requests. `hello` waits for up to 60 seconds; frame violations are rejected with close code 1002.
 3. A new connection for the same service replaces the old connection (the old connection is immediately closed, and any ongoing forwarding is aborted).
 4. Liveness Determination: Both sides send a WebSocket ping every 20 seconds; no valid activity for 60 consecutive seconds is considered offline and cleaned up (the `online` field in the service list changes accordingly). Update `services.last_seen_at` upon connection.
-5. Disconnection Reconnection is handled by the podium (1/2/4/8/16/30 seconds with random jitter; if handshake receives 401, the podium clears local authorization and returns to a logged-out state) — details see [podium/docs/architecture.md §11](../../podium/docs/architecture.md).
+5. Disconnection Reconnection is handled by the podium (1/2/4/8/16/30 seconds with random jitter; if handshake receives 401, the podium clears local authorization and returns to a logged-out state) — details are in `podium/docs/architecture.md §11` in the separate conductor product repository.
 6. When the service is unavailable (offline), the conductor directly responds to new requests with 503, without queuing or replaying requests that may modify state.
 ### 7.2 Frame Format and Limitations
 Each WebSocket message is a binary frame:
