@@ -85,6 +85,8 @@ def test_signed_in_pages_include_mobile_layout_contract() -> None:
     assert "overflow-y: auto" in css
     assert "repeat(auto-fit" in css
     assert 'event.key !== "Tab"' in script
+    assert "onDelete(item, remove)" in script
+    assert "deleteReturnFocus = returnFocus" in script
     assert "deleteReturnFocus.isConnected" in script
     assert "rowsEl.children[nextIndex]" in script
     assert "rowsEl.children[nextIndex] : titleEl" in script

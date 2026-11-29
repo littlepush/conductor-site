@@ -406,7 +406,7 @@ function serviceRow(item, onDelete) {
   remove.innerHTML =
     '<svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">' +
     '<path d="M2 3.5h10M5.5 3.5v-1.5a1 1 0 0 1 1-1h1a1 1 0 0 1 1 1v1.5M3.5 3.5l0.6 8.2a1 1 0 0 0 1 0.9h3.8a1 1 0 0 0 1-0.9l0.6-8.2M5.8 6v4.2M8.2 6v4.2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-  remove.addEventListener("click", () => onDelete(item));
+  remove.addEventListener("click", () => onDelete(item, remove));
   actions.appendChild(remove);
   row.appendChild(actions);
   return row;
@@ -475,9 +475,9 @@ async function initServicesPage() {
   }
   render(list.body.items);
 
-  function openDelete(item) {
+  function openDelete(item, returnFocus) {
     pendingDelete = item;
-    deleteReturnFocus = document.activeElement;
+    deleteReturnFocus = returnFocus;
     deleteError.hidden = true;
     deleteConfirm.disabled = false;
     // S4.3.2: one consequence sentence with the service name in it.
