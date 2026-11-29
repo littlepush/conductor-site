@@ -1,13 +1,13 @@
-"""PostgreSQL schema creation, verification, rollback, and restart tests."""
+"""PostgreSQL schema migration, verification, and restart tests."""
 
 from __future__ import annotations
 
 import socket
+from pathlib import Path
 
 import asyncpg
 import pytest
 
-from conductor_service import db as database_module
 from conductor_service.db import TABLE_NAMES, Database, DatabaseSchemaError
 from conductor_service.store import Store
 
@@ -127,10 +127,10 @@ EXPECTED_CHECK_CONSTRAINTS = {
 
 
 async def _initialized_database(database_url: str) -> Database:
-    """Open one database and create or verify its schema."""
+    """Open one database and verify the schema the fixture migrated."""
     database = Database(database_url)
     await database.connect()
-    await database.init_schema()
+    await database.verify_schema()
     return database
 
 
@@ -185,10 +185,10 @@ async def _assert_external_login_request_rejected(
 
 
 @pytest.mark.asyncio
-async def test_empty_database_creates_exact_schema_and_second_start_is_safe(
+async def test_change_scripts_create_exact_schema_and_second_start_is_safe(
     database_url: str,
 ) -> None:
-    """An empty database receives all fields, indexes, references, and version data."""
+    """The applied change scripts produce all fields, indexes, references, and version data."""
     database = await _initialized_database(database_url)
     try:
         columns = await database.pool.fetch(
@@ -368,44 +368,45 @@ async def test_check_constraints_accept_and_reject_expected_values(
 
 
 @pytest.mark.asyncio
-async def test_schema_creation_failure_rolls_back_every_table(
-    database_url: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A failed statement leaves an empty database ready for a later retry."""
-    original = database_module._SCHEMA_STATEMENTS
-    monkeypatch.setattr(
-        database_module,
-        "_SCHEMA_STATEMENTS",
-        original[:3] + ("CREATE TABLE",) + original[3:],
-    )
+async def test_empty_schema_is_rejected_with_migration_hint(database_url: str) -> None:
+    """A schema without the migrated tables must not start the service."""
+    connection = await asyncpg.connect(database_url)
+    try:
+        await connection.execute("DROP SCHEMA public CASCADE")
+        await connection.execute("CREATE SCHEMA public")
+    finally:
+        await connection.close()
     database = Database(database_url)
     await database.connect()
     try:
-        with pytest.raises(asyncpg.PostgresError):
-            await database.init_schema()
-        names = await database.pool.fetch(
-            """
-            SELECT c.relname
-            FROM pg_catalog.pg_class AS c
-            JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
-            WHERE n.nspname = 'public' AND c.relname = ANY($1::text[])
-            """,
-            sorted(TABLE_NAMES),
-        )
-        assert names == []
+        with pytest.raises(DatabaseSchemaError, match="db-migrate"):
+            await database.verify_schema()
     finally:
         await database.close()
 
-    monkeypatch.setattr(database_module, "_SCHEMA_STATEMENTS", original)
-    retried = await _initialized_database(database_url)
-    await retried.close()
+
+@pytest.mark.asyncio
+async def test_full_schema_baseline_is_accepted(database_url: str) -> None:
+    """The documented full baseline yields a schema the service verifies."""
+    connection = await asyncpg.connect(database_url)
+    try:
+        await connection.execute("DROP SCHEMA public CASCADE")
+        await connection.execute("CREATE SCHEMA public")
+        baseline = Path(__file__).resolve().parent.parent / "database" / "full" / "schema.sql"
+        await connection.execute(baseline.read_text(encoding="utf-8"))
+    finally:
+        await connection.close()
+    database = await _initialized_database(database_url)
+    await database.close()
 
 
 @pytest.mark.asyncio
 async def test_existing_business_table_without_meta_is_rejected(database_url: str) -> None:
-    """A business table without the remaining schema cannot be treated as an empty database."""
+    """A lone business table cannot stand in for the complete migrated schema."""
     connection = await asyncpg.connect(database_url)
     try:
+        await connection.execute("DROP SCHEMA public CASCADE")
+        await connection.execute("CREATE SCHEMA public")
         await connection.execute("CREATE TABLE users(id text)")
     finally:
         await connection.close()
@@ -413,7 +414,7 @@ async def test_existing_business_table_without_meta_is_rejected(database_url: st
     await database.connect()
     try:
         with pytest.raises(DatabaseSchemaError, match="incomplete"):
-            await database.init_schema()
+            await database.verify_schema()
     finally:
         await database.close()
 
@@ -430,7 +431,7 @@ async def test_same_named_view_in_complete_schema_is_rejected(database_url: str)
             " '2000-01-01T00:00:00.000Z'::text AS window_started_at, 1 AS attempts"
         )
         with pytest.raises(DatabaseSchemaError, match="not ordinary tables: rate_limits"):
-            await database.init_schema()
+            await database.verify_schema()
     finally:
         await database.close()
 
@@ -441,7 +442,7 @@ async def test_existing_schema_with_missing_business_table_is_rejected(database_
     database = await _initialized_database(database_url)
     await database.pool.execute("DROP TABLE web_sessions")
     with pytest.raises(DatabaseSchemaError, match="web_sessions"):
-        await database.init_schema()
+        await database.verify_schema()
     await database.close()
 
 
@@ -460,7 +461,7 @@ async def test_missing_or_unknown_schema_version_is_rejected(
     database = await _initialized_database(database_url)
     await database.pool.execute(version_sql)
     with pytest.raises(DatabaseSchemaError, match=message):
-        await database.init_schema()
+        await database.verify_schema()
     await database.close()
 
 

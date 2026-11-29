@@ -181,8 +181,9 @@ connection and at most ten connections. Every borrowed connection uses the
 `YYYY-MM-DDTHH:MM:SS.sssZ`; primary keys are UUID text; token and session
 values are stored only as SHA-256 digests.
 
-The table below corresponds one-to-one with the creation statements in
-`src/conductor_service/db.py`. Columns marked with `COLLATE "C"` use
+The table below corresponds one-to-one with the DDL scripts in
+`database/changes/`, which the release db-migrate job applies; the service
+only verifies the result at startup. Columns marked with `COLLATE "C"` use
 byte-by-byte PostgreSQL text ordering. All columns are `NOT NULL` except
 `device_codes.user_id`, `services.last_seen_at`, and
 `external_login_requests.nonce`.
