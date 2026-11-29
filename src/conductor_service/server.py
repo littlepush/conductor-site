@@ -97,11 +97,11 @@ async def browser_origin_middleware(request: web.Request, handler) -> web.Stream
 
 
 async def _persistence(app: web.Application) -> AsyncIterator[None]:
-    """Connect PostgreSQL, initialize storage objects, and close the pool at shutdown."""
+    """Connect PostgreSQL, verify the migrated schema, and close the pool at shutdown."""
     database = Database(app[KEY_CONFIG].database_url)
     await database.connect()
     try:
-        await database.init_schema()
+        await database.verify_schema()
     except BaseException:
         await database.close()
         raise
