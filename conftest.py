@@ -21,24 +21,6 @@ from conductor_service.server import create_app
 
 PUBLIC_URL = "https://conductor.example"
 TEST_DATABASE_URL_ENV = "CONDUCTOR_SERVICE_TEST_DATABASE_URL"
-DATABASE_SCRIPTS = sorted((Path(__file__).resolve().parent / "database" / "changes").glob("*.sql"))
-
-
-async def _reset_schema_with_scripts(admin_url: str) -> None:
-    """Recreate the public schema and apply every database change script.
-
-    This mirrors the release db-migrate job, which runs the same scripts with
-    psql; the service itself only verifies the result. asyncpg executes the
-    multi-statement script through the simple query protocol.
-    """
-    admin = await asyncpg.connect(admin_url)
-    try:
-        await admin.execute("DROP SCHEMA public CASCADE")
-        await admin.execute("CREATE SCHEMA public")
-        for script in DATABASE_SCRIPTS:
-            await admin.execute(script.read_text(encoding="utf-8"))
-    finally:
-        await admin.close()
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -143,8 +125,13 @@ def postgres_admin_url(pytestconfig: pytest.Config) -> Iterator[str]:
 
 @pytest_asyncio.fixture
 async def database_url(postgres_admin_url: str) -> AsyncIterator[str]:
-    """Give one test a freshly migrated public schema in the dedicated test database."""
-    await _reset_schema_with_scripts(postgres_admin_url)
+    """Give one test a freshly created public schema in the dedicated test database."""
+    admin = await asyncpg.connect(postgres_admin_url)
+    try:
+        await admin.execute("DROP SCHEMA public CASCADE")
+        await admin.execute("CREATE SCHEMA public")
+    finally:
+        await admin.close()
     try:
         yield postgres_admin_url
     finally:

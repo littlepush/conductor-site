@@ -59,18 +59,16 @@ resolving inside the service prefix.
 the service uses its `public` schema. Database names, credentials and TLS
 parameters belong in this URL and must be supplied through the environment.
 
-The schema is applied by DDL scripts, never by the service. The
-`database/changes/` directory holds one atomic script per schema change and
-`database/full/schema.sql` documents the complete baseline; the release
-pipeline's db-migrate job applies the pending scripts with one transaction
-per script before the service is deployed, and each script records itself in
-the `schema_migrations` ledger inside that same transaction. Before opening
-the HTTP listener, the service verifies the `public` schema:
+Before opening the HTTP listener, the service starts a `READ COMMITTED`
+transaction and takes a PostgreSQL transaction advisory lock. It then handles
+the `public` schema as follows:
 
 | Database state | Startup behavior |
 |---|---|
-| All ten service table names are ordinary tables and the version is `1` | Use the existing schema. |
-| The schema is empty, any service table is missing, has the wrong object type, or has a missing or unsupported version | Stop before opening the listener. |
+| None of the ten service table names exist | Create all tables and indexes, write `meta('schema_version', '1')`, and commit. |
+| All ten names are ordinary tables and the version is `1` | Use the existing schema. |
+| Any service table is missing, has the wrong object type, or has a missing or unsupported version | Stop before opening the listener. |
+| Connection or schema creation fails | Roll back the transaction and stop. |
 
 This repository has no SQLite import or file-based migration path. The first
 PostgreSQL deployment starts with an empty database. Existing website sessions,
@@ -87,14 +85,12 @@ Install the locked development environment from this repository:
 uv sync --locked
 ```
 
-Create an empty PostgreSQL database, apply the change scripts once, set the
-connection URL, and start the service:
+Create an empty PostgreSQL database, set its connection URL, and start the
+service:
 
 ```bash
 createdb conductor_site
 export CONDUCTOR_SERVICE_DATABASE_URL=postgresql://localhost/conductor_site
-psql "$CONDUCTOR_SERVICE_DATABASE_URL" -1 -v ON_ERROR_STOP=1 \
-    -f database/changes/*.sql
 uv run conductor-service --port 8420
 ```
 

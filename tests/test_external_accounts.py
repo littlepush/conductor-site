@@ -22,7 +22,7 @@ ISSUER = "https://issuer.example"
 async def _open_store(service_config) -> tuple[Database, Store]:
     db = Database(service_config.database_url)
     await db.connect()
-    await db.verify_schema()
+    await db.init_schema()
     return db, Store(db)
 
 

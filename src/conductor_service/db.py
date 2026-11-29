@@ -1,16 +1,15 @@
-"""PostgreSQL connection pool and schema verification.
+"""PostgreSQL connection pool and schema initialization.
 
-The service uses one asyncpg pool per process. The schema itself is applied
-by the release db-migrate job, which runs the DDL scripts from the
-repository's database/ directory before the service is deployed. The service
-never creates schema objects: startup only verifies that the ten service
-tables exist as ordinary tables and record schema version 1. There is no
+The service uses one asyncpg pool per process. Startup takes a PostgreSQL
+transaction advisory lock before it examines the public schema, so concurrent
+processes either create the complete schema once or observe the committed
+result. This service starts with schema version 1 and intentionally has no
 SQLite migration, backup, or restore path.
 
 Usage example:
     database = Database(database_url)
     await database.connect()
-    await database.verify_schema()
+    await database.init_schema()
     ...
     await database.close()
 """
@@ -20,6 +19,7 @@ from __future__ import annotations
 import asyncpg
 
 SCHEMA_VERSION = "1"
+SCHEMA_LOCK_KEY = 842001
 
 TABLE_NAMES = frozenset(
     {
@@ -36,9 +36,114 @@ TABLE_NAMES = frozenset(
     }
 )
 
+_SCHEMA_STATEMENTS = (
+    """
+    CREATE TABLE meta (
+        key   TEXT COLLATE "C" PRIMARY KEY,
+        value TEXT COLLATE "C" NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE users (
+        id            TEXT COLLATE "C" PRIMARY KEY,
+        email         TEXT COLLATE "C" NOT NULL UNIQUE,
+        password_salt BYTEA NOT NULL,
+        password_hash BYTEA NOT NULL,
+        created_at    TEXT COLLATE "C" NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE web_sessions (
+        id_hash    BYTEA PRIMARY KEY,
+        user_id    TEXT COLLATE "C" NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at TEXT COLLATE "C" NOT NULL,
+        expires_at TEXT COLLATE "C" NOT NULL
+    )
+    """,
+    "CREATE INDEX idx_web_sessions_user ON web_sessions(user_id)",
+    """
+    CREATE TABLE app_tokens (
+        token_hash BYTEA PRIMARY KEY,
+        user_id    TEXT COLLATE "C" NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at TEXT COLLATE "C" NOT NULL,
+        expires_at TEXT COLLATE "C" NOT NULL
+    )
+    """,
+    "CREATE INDEX idx_app_tokens_user ON app_tokens(user_id)",
+    """
+    CREATE TABLE device_codes (
+        code_hash      BYTEA PRIMARY KEY,
+        user_code_hash BYTEA NOT NULL UNIQUE,
+        device_name    TEXT COLLATE "C" NOT NULL,
+        status         TEXT COLLATE "C" NOT NULL
+            CHECK(status IN ('pending', 'approved', 'consumed')),
+        user_id        TEXT COLLATE "C" REFERENCES users(id),
+        created_at     TEXT COLLATE "C" NOT NULL,
+        expires_at     TEXT COLLATE "C" NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE devices (
+        id         TEXT COLLATE "C" PRIMARY KEY,
+        user_id    TEXT COLLATE "C" NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        token_hash BYTEA NOT NULL UNIQUE,
+        name       TEXT COLLATE "C" NOT NULL,
+        created_at TEXT COLLATE "C" NOT NULL
+    )
+    """,
+    "CREATE INDEX idx_devices_user ON devices(user_id)",
+    """
+    CREATE TABLE services (
+        id           TEXT COLLATE "C" PRIMARY KEY,
+        device_id    TEXT COLLATE "C" NOT NULL UNIQUE
+            REFERENCES devices(id) ON DELETE CASCADE,
+        user_id      TEXT COLLATE "C" NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        name         TEXT COLLATE "C" NOT NULL,
+        created_at   TEXT COLLATE "C" NOT NULL,
+        last_seen_at TEXT COLLATE "C"
+    )
+    """,
+    "CREATE INDEX idx_services_user ON services(user_id, name, id)",
+    """
+    CREATE TABLE rate_limits (
+        scope             TEXT COLLATE "C" NOT NULL,
+        subject_hash      BYTEA NOT NULL,
+        window_started_at TEXT COLLATE "C" NOT NULL,
+        attempts          INTEGER NOT NULL,
+        PRIMARY KEY(scope, subject_hash)
+    )
+    """,
+    """
+    CREATE TABLE external_identities (
+        issuer     TEXT COLLATE "C" NOT NULL,
+        subject    TEXT COLLATE "C" NOT NULL,
+        user_id    TEXT COLLATE "C" NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at TEXT COLLATE "C" NOT NULL,
+        PRIMARY KEY(issuer, subject)
+    )
+    """,
+    "CREATE INDEX idx_external_identities_user ON external_identities(user_id)",
+    """
+    CREATE TABLE external_login_requests (
+        state_hash   BYTEA NOT NULL PRIMARY KEY CHECK(length(state_hash) = 32),
+        browser_hash BYTEA NOT NULL CHECK(length(browser_hash) = 32),
+        provider     TEXT COLLATE "C" NOT NULL
+            CHECK(provider IN ('google', 'github', 'oidc')),
+        issuer       TEXT COLLATE "C" NOT NULL,
+        client_id    TEXT COLLATE "C" NOT NULL,
+        verifier     TEXT COLLATE "C" NOT NULL CHECK(length(verifier) = 43),
+        nonce        TEXT COLLATE "C" CHECK(nonce IS NULL OR length(nonce) = 43),
+        next_path    TEXT COLLATE "C" NOT NULL,
+        expires_at   TEXT COLLATE "C" NOT NULL
+    )
+    """,
+    "CREATE INDEX idx_external_login_requests_expires ON external_login_requests(expires_at)",
+    "INSERT INTO meta(key, value) VALUES ('schema_version', '1')",
+)
+
 
 class DatabaseSchemaError(RuntimeError):
-    """The public schema does not contain the verified schema version 1."""
+    """The public schema is not empty and does not match schema version 1."""
 
 
 async def _setup_connection(connection: asyncpg.Connection) -> None:
@@ -71,14 +176,20 @@ class Database:
             setup=_setup_connection,
         )
 
-    async def verify_schema(self) -> None:
-        """Verify the public schema contains all ten tables at version 1.
+    async def init_schema(self) -> None:
+        """Create schema version 1 in an empty public schema or verify an existing one.
 
-        The schema is created by the release db-migrate job from the DDL
-        scripts in the repository's database/ directory; the service refuses
-        to start on an empty or mismatched schema instead of creating one.
+        Any object using one of the ten table names makes this an existing
+        schema. Existing schemas must contain all ten names as ordinary tables
+        and must record version 1. The advisory lock and all checks or creates
+        share one READ COMMITTED transaction.
         """
-        async with self.pool.acquire() as connection:
+        async with (
+            self.pool.acquire() as connection,
+            connection.transaction(isolation="read_committed"),
+        ):
+            await connection.execute("SET LOCAL search_path TO public")
+            await connection.execute("SELECT pg_advisory_xact_lock($1::bigint)", SCHEMA_LOCK_KEY)
             rows = await connection.fetch(
                 """
                     SELECT c.relname, c.relkind::text AS relkind
@@ -90,11 +201,9 @@ class Database:
                 sorted(TABLE_NAMES),
             )
             if not rows:
-                raise DatabaseSchemaError(
-                    "the PostgreSQL public schema is empty; apply the database/"
-                    " change scripts with the release db-migrate job before"
-                    " starting the service"
-                )
+                for statement in _SCHEMA_STATEMENTS:
+                    await connection.execute(statement)
+                return
 
             objects = {row["relname"]: row["relkind"] for row in rows}
             missing = sorted(TABLE_NAMES - objects.keys())
