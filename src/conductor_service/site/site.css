@@ -1310,6 +1310,7 @@ body[data-page="login"] .auth-switch {
   margin-top: 4px;
   font-size: 12px;
   color: var(--err);
+  overflow-wrap: anywhere;
 }
 
 .auth-submit {
@@ -1359,6 +1360,7 @@ body[data-page="login"] .auth-switch {
   text-align: center;
   font-size: 12px;
   color: var(--accent);
+  overflow-wrap: anywhere;
 }
 
 .auth-buttons {
@@ -1366,6 +1368,10 @@ body[data-page="login"] .auth-switch {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.auth-buttons[hidden] {
+  display: none;
 }
 
 @media (max-width: 599px) {
@@ -1430,6 +1436,12 @@ body[data-page="login"] .auth-switch {
   letter-spacing: 2px;
   text-transform: uppercase;
   color: var(--text-primary);
+}
+
+.services-title:focus-visible,
+.service-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
 }
 
 .services-count {
@@ -1553,6 +1565,13 @@ body[data-page="login"] .auth-switch {
   color: var(--err);
 }
 
+.services-loading {
+  margin-top: var(--space-lg);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
 /* empty state (S4.3.1) */
 
 .services-empty {
@@ -1583,6 +1602,10 @@ body[data-page="login"] .auth-switch {
   display: none;
   align-items: center;
   justify-content: center;
+  padding: max(var(--space-md), env(safe-area-inset-top))
+    max(var(--space-md), env(safe-area-inset-right))
+    max(var(--space-md), env(safe-area-inset-bottom))
+    max(var(--space-md), env(safe-area-inset-left));
   z-index: 50; /* modal layer, designs/web/design-tokens.md section 6 */
 }
 
@@ -1592,6 +1615,9 @@ body[data-page="login"] .auth-switch {
 
 .modal-card {
   width: 420px;
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 28px;
   background: var(--bg-elevated);
   border-radius: var(--radius-page);
@@ -1619,6 +1645,7 @@ body[data-page="login"] .auth-switch {
   margin-top: 12px;
   font-size: 12px;
   color: var(--err);
+  overflow-wrap: anywhere;
 }
 
 .modal-actions {
@@ -1632,4 +1659,210 @@ body[data-page="login"] .auth-switch {
   height: 29px;
   padding: 0 16px;
   font-size: 11px;
+}
+
+@media (max-width: 1023px) {
+  body[data-page="services"] .topbar {
+    min-height: 88px;
+    height: auto;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: auto auto;
+    gap: var(--space-xs) var(--space-sm);
+    align-items: center;
+    padding: var(--space-sm) max(var(--space-md), env(safe-area-inset-right))
+      var(--space-sm) max(var(--space-md), env(safe-area-inset-left));
+  }
+
+  body[data-page="services"] .topbar-actions {
+    display: contents;
+  }
+
+  body[data-page="services"] .topbar-email {
+    min-width: 0;
+    grid-column: 1 / -1;
+    grid-row: 2;
+    overflow-wrap: anywhere;
+  }
+
+  body[data-page="services"] .topbar-btn {
+    min-height: var(--space-44);
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  body[data-page="services"] .page-column {
+    min-height: calc(100vh - 88px);
+  }
+
+  .services-body {
+    width: auto;
+    max-width: none;
+    margin: 0;
+    padding: var(--space-32) max(var(--space-md), env(safe-area-inset-right)) 0
+      max(var(--space-md), env(safe-area-inset-left));
+  }
+
+  .services-table {
+    margin-top: var(--space-lg);
+  }
+
+  .services-head {
+    display: none;
+  }
+
+  .service-row {
+    margin-top: var(--space-sm);
+    min-width: 0;
+    height: auto;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-md);
+    padding: var(--space-md);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-panel);
+  }
+
+  .service-name {
+    width: auto;
+    min-width: 0;
+    grid-column: 1 / -1;
+    overflow-wrap: anywhere;
+  }
+
+  .service-status,
+  .service-last {
+    width: auto;
+    min-width: 0;
+  }
+
+  .service-last {
+    text-align: left;
+    overflow-wrap: anywhere;
+  }
+
+  .service-last::before {
+    display: inline-block;
+    margin-right: var(--space-sm);
+    color: var(--text-dim);
+    content: attr(data-label);
+  }
+
+  .service-actions {
+    min-width: 0;
+    grid-column: 1 / -1;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) var(--space-44);
+    gap: var(--space-sm);
+  }
+
+  .service-actions .btn-small,
+  .service-delete {
+    min-height: var(--space-44);
+  }
+
+  .service-delete {
+    width: var(--space-44);
+    align-items: center;
+    justify-content: center;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-panel);
+  }
+
+  .services-empty {
+    padding: var(--space-32) var(--space-md) 80px;
+  }
+
+  .services-empty-title {
+    margin-top: var(--space-md);
+  }
+
+  .services-empty-hint {
+    margin-top: var(--space-xs);
+    font-size: 14px;
+  }
+
+  .modal-card {
+    width: min(420px, 100%);
+    max-width: 100%;
+  }
+
+  .modal-actions .btn {
+    min-height: var(--space-44);
+  }
+}
+
+@media (max-width: 599px) {
+  body[data-page="activate"] .topbar {
+    min-height: 88px;
+    height: auto;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: auto auto;
+    gap: var(--space-xs) var(--space-sm);
+    align-items: center;
+    padding: var(--space-sm) max(var(--space-md), env(safe-area-inset-right))
+      var(--space-sm) max(var(--space-md), env(safe-area-inset-left));
+  }
+
+  body[data-page="activate"] .topbar-actions {
+    display: contents;
+  }
+
+  body[data-page="activate"] .topbar-link {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  body[data-page="activate"] .page-column {
+    min-height: calc(100vh - 88px);
+  }
+
+  .services-body {
+    padding-top: var(--space-lg);
+  }
+
+  .service-row {
+    grid-template-columns: 1fr;
+  }
+
+  .service-last {
+    text-align: left;
+  }
+
+  .service-actions {
+    grid-template-columns: minmax(0, 1fr) var(--space-44);
+  }
+
+  .modal-card {
+    padding: var(--space-md);
+  }
+
+  .modal-actions {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(148px, 100%), 1fr));
+    gap: var(--space-sm);
+  }
+
+  body[data-page="activate"] .auth-wrap {
+    align-items: center;
+    padding: var(--space-lg) max(var(--space-md), env(safe-area-inset-right)) var(--space-md)
+      max(var(--space-md), env(safe-area-inset-left));
+  }
+
+  body[data-page="activate"] .auth-card {
+    width: min(400px, 100%);
+    padding: var(--space-md);
+  }
+
+  body[data-page="activate"] .auth-static-value {
+    min-height: var(--space-44);
+    height: auto;
+    padding-block: var(--space-10);
+    overflow-wrap: anywhere;
+  }
+
+  body[data-page="activate"] .auth-buttons .btn {
+    min-height: var(--space-44);
+  }
 }

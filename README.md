@@ -46,6 +46,16 @@ the account APIs.
 | `/activate?code=...` | Podium device authorization confirmation |
 | `/site/{asset}` | Page assets (css, js, fonts) |
 
+Final site boards are indexed under `designs/web/screens/`. The signed-in
+responsive states use these desktop and mobile references:
+
+| State | Desktop | Mobile (390 × 844) |
+|---|---|---|
+| Services | `S4.3-site-services.png` | `S4.3-site-services-mobile.png` |
+| Services empty | `S4.3.1-site-services-empty.png` | `S4.3.1-site-services-empty-mobile.png` |
+| Delete confirmation | `S4.3.2-site-delete-confirm.png` | `S4.3.2-site-delete-confirm-mobile.png` |
+| Device authorization | `S4.4-site-device-authorization.png` | `S4.4-site-device-authorization-mobile.png` |
+
 Same-build musical support: the musical frontend build uses relative asset
 URLs, so one build loads both under podium's `/web/` and under the proxied
 `/p/{service_id}/web/` prefix (design doc §8). `/p/{id}/web` without the
@@ -59,18 +69,16 @@ resolving inside the service prefix.
 the service uses its `public` schema. Database names, credentials and TLS
 parameters belong in this URL and must be supplied through the environment.
 
-The schema is applied by DDL scripts, never by the service. The
-`database/changes/` directory holds one atomic script per schema change and
-`database/full/schema.sql` documents the complete baseline; the release
-pipeline's db-migrate job applies the pending scripts with one transaction
-per script before the service is deployed, and each script records itself in
-the `schema_migrations` ledger inside that same transaction. Before opening
-the HTTP listener, the service verifies the `public` schema:
+Before opening the HTTP listener, the service starts a `READ COMMITTED`
+transaction and takes a PostgreSQL transaction advisory lock. It then handles
+the `public` schema as follows:
 
 | Database state | Startup behavior |
 |---|---|
-| All ten service table names are ordinary tables and the version is `1` | Use the existing schema. |
-| The schema is empty, any service table is missing, has the wrong object type, or has a missing or unsupported version | Stop before opening the listener. |
+| None of the ten service table names exist | Create all tables and indexes, write `meta('schema_version', '1')`, and commit. |
+| All ten names are ordinary tables and the version is `1` | Use the existing schema. |
+| Any service table is missing, has the wrong object type, or has a missing or unsupported version | Stop before opening the listener. |
+| Connection or schema creation fails | Roll back the transaction and stop. |
 
 This repository has no SQLite import or file-based migration path. The first
 PostgreSQL deployment starts with an empty database. Existing website sessions,
@@ -81,20 +89,21 @@ again. The new database assigns new device and service IDs.
 
 ## Run locally
 
-Install the locked development environment from this repository:
+Run the following commands from the root of this standalone repository. It has
+its own `pyproject.toml` and `uv.lock`; no parent uv workspace or conductor
+product checkout is required. Install the locked development environment:
 
 ```bash
 uv sync --locked
 ```
 
-Create an empty PostgreSQL database, apply the change scripts once, set the
-connection URL, and start the service:
+Create an empty PostgreSQL database, set its connection URL, and start the
+service. The first service start creates the ten tables and records schema
+version `1`; no separate schema command is required:
 
 ```bash
 createdb conductor_site
 export CONDUCTOR_SERVICE_DATABASE_URL=postgresql://localhost/conductor_site
-psql "$CONDUCTOR_SERVICE_DATABASE_URL" -1 -v ON_ERROR_STOP=1 \
-    -f database/changes/*.sql
 uv run conductor-service --port 8420
 ```
 
@@ -187,27 +196,28 @@ This repository does not publish or deploy itself. The `conductor-shell`
 repository records exact conductor-site and conductor product commits, runs
 their combined checks, builds the site image, and deploys that image by digest.
 Run releases only from a clean `conductor-shell` `main` checkout that matches
-`origin/main`.
+`origin/main`. The release script is in that repository, not this one.
 
 The first production release has two explicit commands. Prepare and merge the
 version change first:
 
 ```bash
-scripts/release.sh --prepare patch
+# Run from the conductor-shell repository root.
+./scripts/release.sh --prepare patch
 ```
 
 After the production OIDC settings have been added to the Kubernetes Secret,
 publish the exact prepared version reported by the first command:
 
 ```bash
-scripts/release.sh --publish X.Y.Z
+./scripts/release.sh --publish X.Y.Z
 ```
 
 For later releases, use a version increment or an explicit version. The script
 prepares the version change and publishes it after the required checks pass:
 
 ```bash
-scripts/release.sh patch
+./scripts/release.sh patch
 ```
 
 ## API surface

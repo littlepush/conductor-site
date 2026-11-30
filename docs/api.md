@@ -109,7 +109,53 @@ Supplementary caliber:
 `online` comes from the active connections registry and does not have a boolean column; `last_seen_at` indicates the most recent tunnel connection time, and is `null` if it has never connected.
 - Logging out causes the corresponding session to immediately become invalid; account deletion of a device (via website operation) or the device logging out on its own (podium side, see podium/docs/api.md §22.4) will delete the device row within the same transaction, cascade delete the service row via foreign key, and immediately close the active connection—the list does not retain old services that can no longer connect. Logging in again will establish a new device and new service ID; old services are not transferred to the new account.
 - Account and service ownership are based on the conductor database; IDs reported by podium itself are not considered in the determination.
-### 3.1 External Login API
+### 3.1 Public Site Status
+`GET /api/conductor/status` returns the Site process status and the web sign-in methods enabled on this instance. It does not require authentication and returns the same response when a Cookie or Bearer token is present. Query parameters and request bodies are ignored. A successful response is JSON with `Cache-Control: no-store` and does not create a session or set a Cookie.
+
+The response has the following required fields. None of these fields are `null`.
+
+| Field | Type | Description |
+|---|---|---|
+| `status` | string | Currently always `ok`. It means that the Site process handled this request successfully. It does not report database or external identity provider availability. |
+| `login_methods` | array of objects | Web sign-in methods in password, Google, GitHub, and OIDC order. Password is always present; external providers are present only when enabled. |
+| `login_methods[].id` | string | Stable identifier that is unique within the array. Current values are `password`, `google`, `github`, and `oidc`. |
+| `login_methods[].flow` | string | `password` for the email and password form, or `browser_redirect` for an external provider. |
+| `login_methods[].display_name` | string | Text to display to the user. The password method uses `Email and password`; an OIDC display name contains 1–64 characters and defaults to `SSO`. |
+| `login_methods[].start_path` | string | Same-origin absolute path used to start sign-in. It starts with exactly one slash and has no scheme, host, query, or fragment. |
+
+An instance with OIDC enabled can return:
+
+```json
+{
+  "status": "ok",
+  "login_methods": [
+    {
+      "id": "password",
+      "flow": "password",
+      "display_name": "Email and password",
+      "start_path": "/api/conductor/login"
+    },
+    {
+      "id": "oidc",
+      "flow": "browser_redirect",
+      "display_name": "Team SSO",
+      "start_path": "/api/conductor/auth/oidc/start"
+    }
+  ]
+}
+```
+
+For `flow: "password"`, send a JSON object containing `email:string` and `password:string` to `start_path` with POST. A successful request creates the website session described in §1.3.
+
+For `flow: "browser_redirect"`, send an empty JSON object to `start_path` with a same-origin POST. The optional `next:string` field follows the rules in §3.2. Open the returned `authorization_url` in the same browser session. A successful callback creates a website session. This flow does not issue an iOS account token.
+
+Clients should process methods in response order and ignore unknown response fields. They must ignore methods whose `flow` they do not support or whose `start_path` does not meet the same-origin path constraints above.
+
+An unexpected request handling failure returns HTTP 500 with `{"error":{"code":"internal_error","message":"internal server error"}}`. A connection failure, timeout, non-200 response, or invalid response means that Site status is unknown; it does not mean that the instance has no sign-in methods.
+
+### 3.2 External Login API
+See §3.1 Public Site Status when a client needs to discover every enabled web sign-in method, including password, before sign-in.
+
 The path prefix is `/api/conductor/auth`, and the provider ID only allows `google`, `github`, `oidc`. The three providers are configured separately; all are off by default. All responses carry `Cache-Control: no-store`, and callback redirects also carry `Referrer-Policy: no-referrer`.
 | Method & Endpoint | Input | Success Response | Failure |
 |---|---|---|---|
@@ -176,14 +222,14 @@ Fixed time window: Counting starts as soon as a request arrives (successful requ
 The service requires `CONDUCTOR_SERVICE_DATABASE_URL`, using the
 `postgresql://` or `postgres://` URL form, and stores all data in the selected
 database's `public` schema. Each process owns one asyncpg pool with one initial
-connection and at most ten connections. Every borrowed connection uses the
-`public` search path. UTC time is standardized as
+connection and at most ten connections. New connections run
+`SET search_path TO public`, and transactions use PostgreSQL's default
+`READ COMMITTED` isolation. UTC time is standardized as
 `YYYY-MM-DDTHH:MM:SS.sssZ`; primary keys are UUID text; token and session
 values are stored only as SHA-256 digests.
 
-The table below corresponds one-to-one with the DDL scripts in
-`database/changes/`, which the release db-migrate job applies; the service
-only verifies the result at startup. Columns marked with `COLLATE "C"` use
+The table below corresponds one-to-one with the creation statements in
+`src/conductor_service/db.py`. Columns marked with `COLLATE "C"` use
 byte-by-byte PostgreSQL text ordering. All columns are `NOT NULL` except
 `device_codes.user_id`, `services.last_seen_at`, and
 `external_login_requests.nonce`.
@@ -194,7 +240,7 @@ byte-by-byte PostgreSQL text ordering. All columns are `NOT NULL` except
 | `users` | `id TEXT COLLATE "C" PRIMARY KEY`; `email TEXT COLLATE "C" UNIQUE`; `password_salt BYTEA`; `password_hash BYTEA`; `created_at TEXT COLLATE "C"` | Accounts |
 | `web_sessions` | `id_hash BYTEA PRIMARY KEY`; `user_id TEXT COLLATE "C" REFERENCES users(id) ON DELETE CASCADE`; `created_at TEXT COLLATE "C"`; `expires_at TEXT COLLATE "C"` | Website sessions, valid for 7 days after issuance |
 | `app_tokens` | `token_hash BYTEA PRIMARY KEY`; `user_id TEXT COLLATE "C" REFERENCES users(id) ON DELETE CASCADE`; `created_at TEXT COLLATE "C"`; `expires_at TEXT COLLATE "C"` | iOS account tokens, valid for 30 days after issuance |
-| `device_codes` | `code_hash BYTEA PRIMARY KEY`; `user_code_hash BYTEA UNIQUE`; `device_name TEXT COLLATE "C"`; `status TEXT COLLATE "C" CHECK(status IN ('pending','approved','consumed'))`; `user_id TEXT COLLATE "C" REFERENCES users(id)` (nullable); `created_at TEXT COLLATE "C"`; `expires_at TEXT COLLATE "C"` | Device authorization, valid for 5 minutes; `user_id` is written on approval |
+| `device_codes` | `code_hash BYTEA PRIMARY KEY`; `user_code_hash BYTEA UNIQUE`; `device_name TEXT COLLATE "C"`; `status TEXT COLLATE "C" CHECK(status IN ('pending','approved','consumed'))`; `user_id TEXT COLLATE "C" REFERENCES users(id) ON DELETE NO ACTION` (nullable); `created_at TEXT COLLATE "C"`; `expires_at TEXT COLLATE "C"` | Device authorization, valid for 5 minutes; `user_id` is written on approval |
 | `devices` | `id TEXT COLLATE "C" PRIMARY KEY`; `user_id TEXT COLLATE "C" REFERENCES users(id) ON DELETE CASCADE`; `token_hash BYTEA UNIQUE`; `name TEXT COLLATE "C"`; `created_at TEXT COLLATE "C"` | Podium identity and display name |
 | `services` | `id TEXT COLLATE "C" PRIMARY KEY`; `device_id TEXT COLLATE "C" UNIQUE REFERENCES devices(id) ON DELETE CASCADE`; `user_id TEXT COLLATE "C" REFERENCES users(id) ON DELETE CASCADE`; `name TEXT COLLATE "C"`; `created_at TEXT COLLATE "C"`; `last_seen_at TEXT COLLATE "C"` (nullable) | One service per Podium; online status comes only from the active connection registry |
 | `rate_limits` | `scope TEXT COLLATE "C"`; `subject_hash BYTEA`; `window_started_at TEXT COLLATE "C"`; `attempts INTEGER`; `PRIMARY KEY(scope, subject_hash)` | §5 fixed-window request count |
@@ -212,7 +258,7 @@ Indexes: `idx_web_sessions_user ON web_sessions(user_id)`,
 
 The current `schema_version` is `1`. Before the HTTP listener opens, the
 service begins a `READ COMMITTED` transaction, sets the local search path to
-`public`, and takes transaction advisory lock `842001`. It queries
+`public`, and runs `SELECT pg_advisory_xact_lock(842001::bigint)`. It queries
 `pg_catalog.pg_class` and `pg_catalog.pg_namespace` for the ten table names
 listed above.
 
@@ -238,9 +284,12 @@ clients must authenticate and authorize their devices again.
   `INSERT ... ON CONFLICT(email) DO NOTHING RETURNING id` to determine whether
   the response is 201 or 409.
 - External account creation runs in one `READ COMMITTED` transaction. It takes
-  a transaction advisory lock for the exact issuer and subject, checks the
-  full values after obtaining the lock, inserts the user only when the email
-  is unused, and then inserts the identity. Any failure rolls back both rows.
+  transaction advisory lock
+  `(8421, hashtext(jsonb_build_array($1::text, $2::text)::text))`, with issuer
+  and subject bound in that order. The JSON array preserves the boundary
+  between the two values. After obtaining the lock, the service checks the
+  full issuer and subject, inserts the user only when the email is unused, and
+  then inserts the identity. Any failure rolls back both rows.
 - External login request consumption locks the matching state row with
   `FOR UPDATE`. An expired request or a request saved for different provider
   settings is deleted. A browser digest mismatch leaves the request in place.
@@ -299,7 +348,9 @@ Frame type (the value of `headers` is a string or an array of strings — an arr
 | `request_end` | C→P | None | Empty | End of request body |
 | `response_start` | P→C | `status:int, headers` | Empty | Local machine response status and header |
 | `response_data` | P→C | None | Response body byte (≤1 MiB) | Response block |
-| `response_end` | P→C | None | Empty | Response End | | `ws_open` | C→P | `path, query, headers` | Empty | Client WS has been authenticated; headers only contain 'Sec-WebSocket-Protocol' (not provided as an empty object) | | `ws_ready` | P→C | `status:101, subprotocol:string|null` | Empty | Local handshake completed; Returns only the protocol selected by podium |
+| `response_end` | P→C | None | Empty | Response End |
+| `ws_open` | C→P | `path, query, headers` | Empty | Client WS has been authenticated; headers only contain 'Sec-WebSocket-Protocol' (not provided as an empty object) |
+| `ws_ready` | P→C | `status:101, subprotocol:string|null` | Empty | Local handshake completed; Returns only the protocol selected by podium |
 | `ws_data` | Bidirectional | `opcode:'text'|' binary', direction:'to_podium'|' to_client'` | A complete WS message | Each frame corresponds exactly to one client message |
 | `cancel` | C→P | `reason:'client_disconnected'|'upstream_timeout'` | None | Request canceled / client disconnected |
 | `ws_close` | Bi-directional | `code:int, reason:string` | None | WebSocket closed (close code retained) |

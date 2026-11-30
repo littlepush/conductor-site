@@ -29,10 +29,10 @@
     <main class="page-column">
       <section class="services-body">
         <div class="services-title-row">
-          <span class="services-title">Services</span>
-          <span class="services-count" id="services-count">0</span>
+          <span class="services-title" id="services-title" tabindex="-1">Services</span>
+          <span class="services-count" id="services-count" hidden></span>
         </div>
-        <div class="services-table">
+        <div class="services-table" id="services-table">
           <div class="services-head">
             <span class="service-col-name">Name</span>
             <span class="service-col-status">Status</span>
@@ -41,6 +41,7 @@
           </div>
           <div id="service-rows"></div>
         </div>
+        <div class="services-loading" id="services-loading" role="status">Loading services…</div>
         <div class="services-empty" id="services-empty" hidden>
           <span class="logo-chip" style="width: 40px; height: 40px">
             <svg width="40" height="40" viewBox="0 0 40 40" aria-hidden="true">
@@ -50,12 +51,13 @@
           </span>
           <div class="services-empty-title">No services yet</div>
           <div class="services-empty-hint">
-            Sign in on a podium with the same account.<br />
-            It appears here once it connects.
+            Sign in on a podium with the same account. It appears here once it connects.
           </div>
         </div>
-        <div class="services-note">Services appear here when a podium signs in with your account.</div>
-        <div class="services-error" id="services-error" hidden></div>
+        <div class="services-note" id="services-note" hidden>
+          Services appear here when a podium signs in with your account.
+        </div>
+        <div class="services-error" id="services-error" role="alert" hidden></div>
       </section>
     </main>
     <div class="modal-scrim" id="delete-scrim">

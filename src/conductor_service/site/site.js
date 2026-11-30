@@ -361,6 +361,7 @@ async function initAuthForm(kind) {
 function serviceRow(item, onDelete) {
   const row = document.createElement("div");
   row.className = "service-row";
+  row.tabIndex = -1;
 
   const name = document.createElement("span");
   name.className = "service-name";
@@ -369,6 +370,7 @@ function serviceRow(item, onDelete) {
 
   const status = document.createElement("span");
   status.className = "service-status";
+  status.dataset.label = "Status";
   const dot = document.createElement("span");
   dot.className = `status-dot ${item.online ? "online" : "offline"}`;
   const label = document.createElement("span");
@@ -379,6 +381,7 @@ function serviceRow(item, onDelete) {
 
   const last = document.createElement("span");
   last.className = "service-last";
+  last.dataset.label = "Last seen";
   last.textContent = formatLastSeen(item.last_seen_at);
   row.appendChild(last);
 
@@ -403,7 +406,7 @@ function serviceRow(item, onDelete) {
   remove.innerHTML =
     '<svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">' +
     '<path d="M2 3.5h10M5.5 3.5v-1.5a1 1 0 0 1 1-1h1a1 1 0 0 1 1 1v1.5M3.5 3.5l0.6 8.2a1 1 0 0 0 1 0.9h3.8a1 1 0 0 0 1-0.9l0.6-8.2M5.8 6v4.2M8.2 6v4.2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-  remove.addEventListener("click", () => onDelete(item));
+  remove.addEventListener("click", () => onDelete(item, remove));
   actions.appendChild(remove);
   row.appendChild(actions);
   return row;
@@ -411,14 +414,20 @@ function serviceRow(item, onDelete) {
 
 async function initServicesPage() {
   const rowsEl = document.getElementById("service-rows");
+  const tableEl = document.getElementById("services-table");
+  const loadingEl = document.getElementById("services-loading");
   const emptyEl = document.getElementById("services-empty");
+  const noteEl = document.getElementById("services-note");
+  const titleEl = document.getElementById("services-title");
   const countEl = document.getElementById("services-count");
   const errorEl = document.getElementById("services-error");
   const scrim = document.getElementById("delete-scrim");
   const deleteBody = document.getElementById("delete-body");
   const deleteError = document.getElementById("delete-error");
+  const deleteCancel = document.getElementById("delete-cancel");
   const deleteConfirm = document.getElementById("delete-confirm");
   let pendingDelete = null;
+  let deleteReturnFocus = null;
 
   const me = await api("/api/conductor/me");
   if (me.status !== 200) {
@@ -433,10 +442,24 @@ async function initServicesPage() {
       rowsEl.appendChild(serviceRow(item, openDelete));
     }
     countEl.textContent = String(items.length);
+    countEl.hidden = false;
+    tableEl.hidden = items.length === 0;
     emptyEl.hidden = items.length > 0;
+    noteEl.hidden = items.length === 0;
+    loadingEl.hidden = true;
   }
 
-  const list = await api("/api/conductor/services");
+  let list;
+  try {
+    list = await api("/api/conductor/services");
+  } catch {
+    tableEl.hidden = true;
+    loadingEl.hidden = true;
+    errorEl.textContent =
+      "network · the request could not be sent, check the connection and try again";
+    errorEl.hidden = false;
+    return;
+  }
   if (list.status === 401) {
     // The session expired between the page load and this call (S4.3): jump to
     // /login and come back to this page afterwards.
@@ -444,47 +467,93 @@ async function initServicesPage() {
     return;
   }
   if (list.status !== 200) {
+    tableEl.hidden = true;
+    loadingEl.hidden = true;
     errorEl.textContent = errorText(list.body, "the service list is unavailable");
     errorEl.hidden = false;
     return;
   }
   render(list.body.items);
 
-  function openDelete(item) {
+  function openDelete(item, returnFocus) {
     pendingDelete = item;
+    deleteReturnFocus = returnFocus;
     deleteError.hidden = true;
     deleteConfirm.disabled = false;
     // S4.3.2: one consequence sentence with the service name in it.
     deleteBody.textContent = `Removes ${item.name} and its remote access. The podium on your machine keeps running locally.`;
     scrim.classList.add("modal-open");
+    deleteCancel.focus();
   }
 
-  function closeDelete() {
+  function closeDelete(nextFocus = null) {
     pendingDelete = null;
     scrim.classList.remove("modal-open");
+    const focusTarget =
+      nextFocus instanceof HTMLElement
+        ? nextFocus
+        : deleteReturnFocus instanceof HTMLElement && deleteReturnFocus.isConnected
+        ? deleteReturnFocus
+        : document.getElementById("signout");
+    deleteReturnFocus = null;
+    focusTarget.focus();
   }
 
-  document.getElementById("delete-cancel").addEventListener("click", closeDelete);
+  deleteCancel.addEventListener("click", closeDelete);
   scrim.addEventListener("click", (event) => {
     if (event.target === scrim) closeDelete();
   });
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") closeDelete();
+    if (!scrim.classList.contains("modal-open")) return;
+    if (event.key === "Escape") {
+      closeDelete();
+      return;
+    }
+    if (event.key !== "Tab") return;
+    const focusable = Array.from(
+      scrim.querySelectorAll('button:not([disabled]), [href], [tabindex]:not([tabindex="-1"])'),
+    );
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
   });
 
   deleteConfirm.addEventListener("click", async () => {
     if (!pendingDelete) return;
+    const deletingItem = pendingDelete;
+    const deletingReturnFocus = deleteReturnFocus;
     deleteConfirm.disabled = true;
+    deleteCancel.focus();
     deleteError.hidden = true;
     try {
-      const { status, body } = await api(`/api/conductor/devices/${pendingDelete.device_id}`, {
+      const { status, body } = await api(`/api/conductor/devices/${deletingItem.device_id}`, {
         method: "DELETE",
       });
       if (status === 204) {
-        const items = list.body.items.filter((item) => item.id !== pendingDelete.id);
+        const deletedIndex = list.body.items.findIndex((item) => item.id === deletingItem.id);
+        const items = list.body.items.filter((item) => item.id !== deletingItem.id);
+        const restoreAfterClosedDialog =
+          !scrim.classList.contains("modal-open") && document.activeElement === deletingReturnFocus;
         list.body.items = items;
         render(items);
-        closeDelete();
+        const nextIndex = Math.min(deletedIndex, items.length - 1);
+        const nextFocus = nextIndex >= 0 ? rowsEl.children[nextIndex] : titleEl;
+        if (pendingDelete === deletingItem) {
+          closeDelete(nextFocus);
+        } else if (pendingDelete) {
+          const pendingIndex = items.findIndex((item) => item.id === pendingDelete.id);
+          if (pendingIndex >= 0) {
+            deleteReturnFocus = rowsEl.children[pendingIndex].querySelector(".service-delete");
+          }
+        } else if (restoreAfterClosedDialog) {
+          nextFocus.focus();
+        }
         return;
       }
       if (status === 401) {
@@ -492,11 +561,13 @@ async function initServicesPage() {
         goToLogin();
         return;
       }
+      if (pendingDelete !== deletingItem) return;
       deleteConfirm.disabled = false;
       deleteError.textContent = errorText(body, "the service could not be removed");
       deleteError.hidden = false;
     } catch {
       // No answer at all: the retry must stay possible in this modal.
+      if (pendingDelete !== deletingItem) return;
       deleteConfirm.disabled = false;
       deleteError.textContent =
         "network · the request could not be sent, check the connection and try again";

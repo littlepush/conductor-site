@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from typing import TypeVar
 
 import asyncpg
@@ -71,11 +72,66 @@ def _stores(clients: tuple[TestClient, TestClient]) -> tuple[Store, Store]:
     return clients[0].app[KEY_STORE], clients[1].app[KEY_STORE]
 
 
+def _synchronize_user_inserts(monkeypatch: pytest.MonkeyPatch) -> set[int]:
+    """Wait after both user inserts have acquired and queried their connections."""
+    original_fetchval = asyncpg.Pool.fetchval
+    ready = asyncio.Barrier(2)
+    backend_pids: set[int] = set()
+
+    async def fetchval_after_database_entry(
+        pool: asyncpg.Pool,
+        query: str,
+        *args: object,
+        column: int = 0,
+        timeout: float | None = None,
+    ) -> object:
+        if not query.startswith("INSERT INTO users"):
+            return await original_fetchval(pool, query, *args, column=column, timeout=timeout)
+        async with pool.acquire() as connection:
+            backend_pid = await connection.fetchval("SELECT pg_backend_pid()")
+            assert isinstance(backend_pid, int)
+            backend_pids.add(backend_pid)
+            await ready.wait()
+            return await connection.fetchval(query, *args, column=column, timeout=timeout)
+
+    monkeypatch.setattr(asyncpg.Pool, "fetchval", fetchval_after_database_entry)
+    return backend_pids
+
+
+def _synchronize_next_store_transactions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> set[int]:
+    """Wait after the next two store transactions have queried their connections."""
+    original_transaction = Store._transaction
+    ready = asyncio.Barrier(2)
+    backend_pids: set[int] = set()
+    remaining = 2
+
+    @asynccontextmanager
+    async def transaction_after_database_entry(
+        store: Store,
+    ) -> AsyncIterator[asyncpg.Connection]:
+        nonlocal remaining
+        async with original_transaction(store) as connection:
+            if remaining > 0:
+                remaining -= 1
+                backend_pid = await connection.fetchval("SELECT pg_backend_pid()")
+                assert isinstance(backend_pid, int)
+                backend_pids.add(backend_pid)
+                await ready.wait()
+            yield connection
+
+    monkeypatch.setattr(Store, "_transaction", transaction_after_database_entry)
+    return backend_pids
+
+
 @pytest.mark.asyncio
 async def test_same_email_registration_creates_one_user(
     concurrent_clients: tuple[TestClient, TestClient],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Concurrent registrations return one success and one conflict for one email."""
+    backend_pids = _synchronize_user_inserts(monkeypatch)
 
     async def register(client: TestClient) -> tuple[int, dict]:
         response = await client.post(
@@ -91,6 +147,7 @@ async def test_same_email_registration_creates_one_user(
     )
 
     assert sorted(status for status, _body in results) == [201, 409]
+    assert len(backend_pids) == 2
     conflict = next(body for status, body in results if status == 409)
     assert conflict["error"]["code"] == "conflict"
     counts = (
@@ -107,9 +164,11 @@ async def test_same_email_registration_creates_one_user(
 @pytest.mark.asyncio
 async def test_same_external_identity_creates_one_user(
     concurrent_clients: tuple[TestClient, TestClient],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Concurrent requests for one external identity return one local account."""
     first_store, second_store = _stores(concurrent_clients)
+    backend_pids = _synchronize_next_store_transactions(monkeypatch)
     user_ids = (new_uuid(), new_uuid())
     created_at = now_ts()
 
@@ -131,6 +190,7 @@ async def test_same_external_identity_creates_one_user(
 
     assert {result.status for result in results} == {"created", "existing"}
     assert len({result.user_id for result in results}) == 1
+    assert len(backend_pids) == 2
     counts = (
         await concurrent_clients[0]
         .app[KEY_DB]
@@ -333,6 +393,7 @@ async def test_rate_limit_boundary_allows_exact_limit(
         response = await first.post("/api/conductor/register", data="not-json")
         assert response.status == 400
         await response.read()
+    backend_pids = _synchronize_next_store_transactions(monkeypatch)
 
     async def register(client: TestClient, email: str) -> tuple[int, int | None]:
         response = await client.post(
@@ -350,6 +411,7 @@ async def test_rate_limit_boundary_allows_exact_limit(
     )
 
     assert sorted(status for status, _retry_after in results) == [201, 429]
+    assert len(backend_pids) == 2
     retry_after = next(value for status, value in results if status == 429)
     assert retry_after == 3600 - fixed_epoch % 3600
     attempts = await first.app[KEY_DB].pool.fetchval(

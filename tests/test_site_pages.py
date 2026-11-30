@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from aiohttp.test_utils import TestClient
 
@@ -45,6 +47,68 @@ async def test_site_assets_are_served(client: TestClient) -> None:
         response = await client.get(f"/site/{tail}")
         assert response.status == 200, tail
         assert response.content_type == content_type, tail
+
+
+def test_signed_in_pages_include_mobile_layout_contract() -> None:
+    """Services and authorization keep their mobile controls usable without horizontal overflow."""
+    site_directory = Path(__file__).parents[1] / "src" / "conductor_service" / "site"
+    services = (site_directory / "services.html").read_text()
+    activate = (site_directory / "activate.html").read_text()
+    css = (site_directory / "site.css").read_text()
+    script = (site_directory / "site.js").read_text()
+
+    assert 'id="services-loading" role="status"' in services
+    assert 'id="services-error" role="alert"' in services
+    assert 'id="services-count" hidden' in services
+    assert 'id="services-title" tabindex="-1"' in services
+    assert 'id="services-note" hidden' in services
+    assert "<br" not in services
+    assert 'name="viewport" content="width=device-width, initial-scale=1.0"' in activate
+    assert "@media (max-width: 1023px)" in css
+    assert 'body[data-page="services"] .topbar' in css
+    assert "min-height: var(--space-44)" in css
+    assert "overflow-wrap: anywhere" in css
+    assert "--space-sm: 12px;" in css
+    assert ".service-row {\n  margin-top: 7px;" in css
+    narrow_css = css.rsplit("@media (max-width: 1023px)", 1)[1]
+    narrow_service_rule = narrow_css.split(".service-row {", 1)[1].split("}", 1)[0]
+    assert "margin-top: var(--space-sm);" in narrow_service_rule
+    assert "grid-template-columns: minmax(0, 1fr);" in narrow_service_rule
+    last_seen_label_rule = narrow_css.split(".service-last::before {", 1)[1].split("}", 1)[0]
+    assert "display: inline-block;" in last_seen_label_rule
+    assert "margin-right: var(--space-sm);" in last_seen_label_rule
+    for selector in (".field-error", ".auth-success", ".modal-error"):
+        rule = css.split(f"{selector} {{", 1)[1].split("}", 1)[0]
+        assert "overflow-wrap: anywhere;" in rule
+    assert "overflow-x: hidden" not in css
+    assert "max-height: calc(100dvh - 32px)" in css
+    assert "overflow-y: auto" in css
+    assert "repeat(auto-fit" in css
+    assert 'event.key !== "Tab"' in script
+    assert "onDelete(item, remove)" in script
+    assert "deleteReturnFocus = returnFocus" in script
+    assert "deleteReturnFocus.isConnected" in script
+    assert "rowsEl.children[nextIndex]" in script
+    assert "rowsEl.children[nextIndex] : titleEl" in script
+
+
+def test_signed_in_mobile_boards_are_indexed() -> None:
+    """Every signed-in mobile board is committed at the documented viewport size."""
+    repository = Path(__file__).parents[1]
+    readme = (repository / "README.md").read_text()
+    screens = repository / "designs" / "web" / "screens"
+
+    for name in (
+        "S4.3-site-services-mobile.png",
+        "S4.3.1-site-services-empty-mobile.png",
+        "S4.3.2-site-delete-confirm-mobile.png",
+        "S4.4-site-device-authorization-mobile.png",
+    ):
+        assert name in readme
+        header = (screens / name).read_bytes()[:24]
+        assert header[:8] == b"\x89PNG\r\n\x1a\n"
+        assert int.from_bytes(header[16:20], "big") == 390
+        assert int.from_bytes(header[20:24], "big") == 844
 
 
 @pytest.mark.asyncio
