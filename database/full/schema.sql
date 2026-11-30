@@ -1,4 +1,4 @@
--- Complete conductor_site schema (service schema version 1).
+-- Complete conductor_site schema (service schema version 2).
 -- This file documents the full baseline after every applied change script.
 -- The release db-migrate job applies database/changes/; the service verifies
 -- the resulting schema at startup and never creates schema objects itself.
@@ -92,20 +92,42 @@ CREATE TABLE external_identities (
 CREATE INDEX idx_external_identities_user ON external_identities(user_id);
 
 CREATE TABLE external_login_requests (
-    state_hash   BYTEA NOT NULL PRIMARY KEY CHECK(length(state_hash) = 32),
-    browser_hash BYTEA NOT NULL CHECK(length(browser_hash) = 32),
-    provider     TEXT COLLATE "C" NOT NULL
+    state_hash         BYTEA NOT NULL PRIMARY KEY CHECK(length(state_hash) = 32),
+    browser_hash       BYTEA NOT NULL CHECK(length(browser_hash) = 32),
+    provider           TEXT COLLATE "C" NOT NULL
         CHECK(provider IN ('google', 'github', 'oidc')),
-    issuer       TEXT COLLATE "C" NOT NULL,
-    client_id    TEXT COLLATE "C" NOT NULL,
-    verifier     TEXT COLLATE "C" NOT NULL CHECK(length(verifier) = 43),
-    nonce        TEXT COLLATE "C" CHECK(nonce IS NULL OR length(nonce) = 43),
-    next_path    TEXT COLLATE "C" NOT NULL,
-    expires_at   TEXT COLLATE "C" NOT NULL
+    issuer             TEXT COLLATE "C" NOT NULL,
+    client_id          TEXT COLLATE "C" NOT NULL,
+    verifier           TEXT COLLATE "C" NOT NULL CHECK(length(verifier) = 43),
+    nonce              TEXT COLLATE "C" CHECK(nonce IS NULL OR length(nonce) = 43),
+    next_path          TEXT COLLATE "C" NOT NULL,
+    app_state          TEXT COLLATE "C",
+    app_code_challenge TEXT COLLATE "C",
+    expires_at         TEXT COLLATE "C" NOT NULL,
+    CONSTRAINT external_login_requests_app_fields_check CHECK(
+        (app_state IS NULL AND app_code_challenge IS NULL)
+        OR (
+            app_state IS NOT NULL
+            AND app_code_challenge IS NOT NULL
+            AND app_state ~ '^[A-Za-z0-9_-]{43}$'
+            AND app_code_challenge ~ '^[A-Za-z0-9_-]{43}$'
+        )
+    )
 );
 
 CREATE INDEX idx_external_login_requests_expires ON external_login_requests(expires_at);
 
-INSERT INTO meta(key, value) VALUES ('schema_version', '1');
+CREATE TABLE app_login_codes (
+    code_hash      BYTEA PRIMARY KEY CHECK(length(code_hash) = 32),
+    user_id        TEXT COLLATE "C" NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    code_challenge TEXT COLLATE "C" NOT NULL
+        CHECK(code_challenge ~ '^[A-Za-z0-9_-]{43}$'),
+    expires_at     TEXT COLLATE "C" NOT NULL
+);
+
+CREATE INDEX idx_app_login_codes_expires ON app_login_codes(expires_at);
+
+INSERT INTO meta(key, value) VALUES ('schema_version', '2');
 
 INSERT INTO schema_migrations(name) VALUES ('20261129_0001_initial_schema.sql');
+INSERT INTO schema_migrations(name) VALUES ('20261201_0002_app_login_codes.sql');

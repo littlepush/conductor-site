@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import socket
+from pathlib import Path
 
 import asyncpg
 import pytest
@@ -10,6 +11,8 @@ import pytest
 from conductor_service import db as database_module
 from conductor_service.db import TABLE_NAMES, Database, DatabaseSchemaError
 from conductor_service.store import Store
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 
 EXPECTED_COLUMNS = {
     "meta": (("key", "text", False), ("value", "text", False)),
@@ -77,6 +80,14 @@ EXPECTED_COLUMNS = {
         ("verifier", "text", False),
         ("nonce", "text", True),
         ("next_path", "text", False),
+        ("app_state", "text", True),
+        ("app_code_challenge", "text", True),
+        ("expires_at", "text", False),
+    ),
+    "app_login_codes": (
+        ("code_hash", "bytea", False),
+        ("user_id", "text", False),
+        ("code_challenge", "text", False),
         ("expires_at", "text", False),
     ),
 }
@@ -102,6 +113,8 @@ EXPECTED_INDEXES = {
     "idx_external_identities_user": (("user_id",), False),
     "external_login_requests_pkey": (("state_hash",), True),
     "idx_external_login_requests_expires": (("expires_at",), False),
+    "app_login_codes_pkey": (("code_hash",), True),
+    "idx_app_login_codes_expires": (("expires_at",), False),
 }
 
 EXPECTED_FOREIGN_KEYS = {
@@ -114,6 +127,9 @@ EXPECTED_FOREIGN_KEYS = {
     "external_identities_user_id_fkey": (
         "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE"
     ),
+    "app_login_codes_user_id_fkey": (
+        "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE"
+    ),
 }
 
 EXPECTED_CHECK_CONSTRAINTS = {
@@ -123,6 +139,9 @@ EXPECTED_CHECK_CONSTRAINTS = {
     "external_login_requests_provider_check",
     "external_login_requests_verifier_check",
     "external_login_requests_nonce_check",
+    "external_login_requests_app_fields_check",
+    "app_login_codes_code_hash_check",
+    "app_login_codes_code_challenge_check",
 }
 
 
@@ -143,11 +162,14 @@ async def _insert_external_login_request(
     provider: str = "google",
     verifier: str = "v" * 43,
     nonce: str | None = None,
+    app_state: str | None = None,
+    app_code_challenge: str | None = None,
 ) -> None:
     await database.pool.execute(
         "INSERT INTO external_login_requests("
         "state_hash, browser_hash, provider, issuer, client_id, verifier, nonce,"
-        " next_path, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        " next_path, app_state, app_code_challenge, expires_at)"
+        " VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
         state_hash if state_hash is not None else bytes([marker]) * 32,
         browser_hash,
         provider,
@@ -156,6 +178,8 @@ async def _insert_external_login_request(
         verifier,
         nonce,
         "/",
+        app_state,
+        app_code_challenge,
         "2027-01-02T03:04:05.000Z",
     )
 
@@ -170,6 +194,8 @@ async def _assert_external_login_request_rejected(
     provider: str = "google",
     verifier: str = "v" * 43,
     nonce: str | None = None,
+    app_state: str | None = None,
+    app_code_challenge: str | None = None,
 ) -> None:
     with pytest.raises(asyncpg.CheckViolationError) as error:
         await _insert_external_login_request(
@@ -180,6 +206,8 @@ async def _assert_external_login_request_rejected(
             provider=provider,
             verifier=verifier,
             nonce=nonce,
+            app_state=app_state,
+            app_code_challenge=app_code_challenge,
         )
     assert error.value.constraint_name == constraint_name
 
@@ -259,13 +287,41 @@ async def test_empty_database_creates_exact_schema_and_second_start_is_safe(
         assert {row["conname"] for row in check_constraints} == EXPECTED_CHECK_CONSTRAINTS
         assert (
             await database.pool.fetchval("SELECT value FROM meta WHERE key = 'schema_version'")
-            == "1"
+            == "2"
         )
     finally:
         await database.close()
 
     reopened = await _initialized_database(database_url)
     await reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_change_scripts_upgrade_version_one_schema(database_url: str) -> None:
+    """The recorded SQL changes produce the structure accepted by version 2."""
+    initial = REPOSITORY_ROOT / "database/changes/20261129_0001_initial_schema.sql"
+    app_login_codes = REPOSITORY_ROOT / "database/changes/20261201_0002_app_login_codes.sql"
+    connection = await asyncpg.connect(database_url)
+    try:
+        await connection.execute(initial.read_text(encoding="utf-8"))
+        await connection.execute(app_login_codes.read_text(encoding="utf-8"))
+    finally:
+        await connection.close()
+
+    database = Database(database_url)
+    await database.connect()
+    try:
+        await database.init_schema()
+        assert (
+            await database.pool.fetchval("SELECT value FROM meta WHERE key = 'schema_version'")
+            == "2"
+        )
+        assert await database.pool.fetchval("SELECT to_regclass('public.app_login_codes')") == (
+            "app_login_codes"
+        )
+        assert await database.pool.fetchval("SELECT COUNT(*) FROM schema_migrations") == 2
+    finally:
+        await database.close()
 
 
 @pytest.mark.asyncio
@@ -363,6 +419,66 @@ async def test_check_constraints_accept_and_reject_expected_values(
             38,
             nonce="n" * 44,
         )
+        await _insert_external_login_request(
+            database,
+            39,
+            app_state="s" * 43,
+            app_code_challenge="c" * 43,
+        )
+        await _assert_external_login_request_rejected(
+            database,
+            "external_login_requests_app_fields_check",
+            40,
+            app_state="s" * 43,
+        )
+        await _assert_external_login_request_rejected(
+            database,
+            "external_login_requests_app_fields_check",
+            41,
+            app_code_challenge="c" * 43,
+        )
+        await _assert_external_login_request_rejected(
+            database,
+            "external_login_requests_app_fields_check",
+            42,
+            app_state="+" * 43,
+            app_code_challenge="c" * 43,
+        )
+        await _assert_external_login_request_rejected(
+            database,
+            "external_login_requests_app_fields_check",
+            43,
+            app_state="s" * 43,
+            app_code_challenge="=" * 43,
+        )
+
+        await database.pool.execute(
+            "INSERT INTO users(id, email, password_salt, password_hash, created_at)"
+            " VALUES ('app-user', 'app@example.com', '\\x01', '\\x02',"
+            " '2026-01-02T03:04:05.000Z')"
+        )
+        await database.pool.execute(
+            "INSERT INTO app_login_codes(code_hash, user_id, code_challenge, expires_at)"
+            " VALUES ($1, 'app-user', $2, '2027-01-02T03:04:05.000Z')",
+            b"a" * 32,
+            "c" * 43,
+        )
+        with pytest.raises(asyncpg.CheckViolationError) as code_hash_error:
+            await database.pool.execute(
+                "INSERT INTO app_login_codes(code_hash, user_id, code_challenge, expires_at)"
+                " VALUES ($1, 'app-user', $2, '2027-01-02T03:04:05.000Z')",
+                b"b" * 31,
+                "d" * 43,
+            )
+        assert code_hash_error.value.constraint_name == "app_login_codes_code_hash_check"
+        with pytest.raises(asyncpg.CheckViolationError) as challenge_error:
+            await database.pool.execute(
+                "INSERT INTO app_login_codes(code_hash, user_id, code_challenge, expires_at)"
+                " VALUES ($1, 'app-user', $2, '2027-01-02T03:04:05.000Z')",
+                b"b" * 32,
+                "+" * 43,
+            )
+        assert challenge_error.value.constraint_name == "app_login_codes_code_challenge_check"
     finally:
         await database.close()
 

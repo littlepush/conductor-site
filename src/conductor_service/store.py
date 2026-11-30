@@ -43,6 +43,16 @@ class ExternalLoginRequest:
     verifier: str
     nonce: str | None
     next_path: str
+    app_state: str | None
+    app_code_challenge: str | None
+
+
+@dataclass(frozen=True)
+class AppLoginExchange:
+    """The account returned after consuming an App login code."""
+
+    user_id: str
+    email: str
 
 
 class Store:
@@ -166,6 +176,8 @@ class Store:
         next_path: str,
         now: str,
         expires_at: str,
+        app_state: str | None = None,
+        app_code_challenge: str | None = None,
     ) -> None:
         """Store one authorization request after deleting expired requests."""
         async with self._transaction() as transaction:
@@ -175,7 +187,8 @@ class Store:
             await transaction.execute(
                 "INSERT INTO external_login_requests("
                 "state_hash, browser_hash, provider, issuer, client_id, verifier, nonce,"
-                " next_path, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                " next_path, app_state, app_code_challenge, expires_at)"
+                " VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
                 state_hash,
                 browser_hash,
                 provider,
@@ -184,6 +197,8 @@ class Store:
                 verifier,
                 nonce,
                 next_path,
+                app_state,
+                app_code_challenge,
                 expires_at,
             )
 
@@ -201,7 +216,8 @@ class Store:
         async with self._transaction() as transaction:
             row = await transaction.fetchrow(
                 "SELECT browser_hash, provider, issuer, client_id, verifier, nonce,"
-                " next_path, expires_at FROM external_login_requests"
+                " next_path, app_state, app_code_challenge, expires_at"
+                " FROM external_login_requests"
                 " WHERE state_hash = $1 FOR UPDATE",
                 state_hash,
             )
@@ -229,7 +245,68 @@ class Store:
                 verifier=row["verifier"],
                 nonce=row["nonce"],
                 next_path=row["next_path"],
+                app_state=row["app_state"],
+                app_code_challenge=row["app_code_challenge"],
             )
+
+    # ---- App login codes ----
+
+    async def create_app_login_code(
+        self,
+        *,
+        code_hash: bytes,
+        user_id: str,
+        code_challenge: str,
+        now: str,
+        expires_at: str,
+    ) -> None:
+        """Store one App login code after deleting expired codes."""
+        async with self._transaction() as transaction:
+            await transaction.execute("DELETE FROM app_login_codes WHERE expires_at <= $1", now)
+            await transaction.execute(
+                "INSERT INTO app_login_codes(code_hash, user_id, code_challenge, expires_at)"
+                " VALUES ($1, $2, $3, $4)",
+                code_hash,
+                user_id,
+                code_challenge,
+                expires_at,
+            )
+
+    async def exchange_app_login_code(
+        self,
+        *,
+        code_hash: bytes,
+        code_challenge: str,
+        token_hash: bytes,
+        now: str,
+        token_expires_at: str,
+    ) -> AppLoginExchange | None:
+        """Consume one matching code and create its App token atomically."""
+        async with self._transaction() as transaction:
+            user = await transaction.fetchrow(
+                "WITH consumed AS ("
+                " DELETE FROM app_login_codes"
+                " WHERE code_hash = $1 AND code_challenge = $2 AND expires_at > $3"
+                " RETURNING user_id"
+                ")"
+                " SELECT users.id, users.email FROM consumed"
+                " JOIN users ON users.id = consumed.user_id",
+                code_hash,
+                code_challenge,
+                now,
+            )
+            if user is None:
+                return None
+            await transaction.execute("DELETE FROM app_tokens WHERE expires_at <= $1", now)
+            await transaction.execute(
+                "INSERT INTO app_tokens(token_hash, user_id, created_at, expires_at)"
+                " VALUES ($1, $2, $3, $4)",
+                token_hash,
+                user["id"],
+                now,
+                token_expires_at,
+            )
+            return AppLoginExchange(user_id=user["id"], email=user["email"])
 
     # ---- web sessions ----
 

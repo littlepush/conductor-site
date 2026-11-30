@@ -3,7 +3,7 @@
 The service uses one asyncpg pool per process. Startup takes a PostgreSQL
 transaction advisory lock before it examines the public schema, so concurrent
 processes either create the complete schema once or observe the committed
-result. This service starts with schema version 1 and intentionally has no
+result. This service uses schema version 2 and intentionally has no
 SQLite migration, backup, or restore path.
 
 Usage example:
@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import asyncpg
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 SCHEMA_LOCK_KEY = 842001
 
 TABLE_NAMES = frozenset(
@@ -33,6 +33,7 @@ TABLE_NAMES = frozenset(
         "rate_limits",
         "external_identities",
         "external_login_requests",
+        "app_login_codes",
     }
 )
 
@@ -125,25 +126,46 @@ _SCHEMA_STATEMENTS = (
     "CREATE INDEX idx_external_identities_user ON external_identities(user_id)",
     """
     CREATE TABLE external_login_requests (
-        state_hash   BYTEA NOT NULL PRIMARY KEY CHECK(length(state_hash) = 32),
-        browser_hash BYTEA NOT NULL CHECK(length(browser_hash) = 32),
-        provider     TEXT COLLATE "C" NOT NULL
+        state_hash         BYTEA NOT NULL PRIMARY KEY CHECK(length(state_hash) = 32),
+        browser_hash       BYTEA NOT NULL CHECK(length(browser_hash) = 32),
+        provider           TEXT COLLATE "C" NOT NULL
             CHECK(provider IN ('google', 'github', 'oidc')),
-        issuer       TEXT COLLATE "C" NOT NULL,
-        client_id    TEXT COLLATE "C" NOT NULL,
-        verifier     TEXT COLLATE "C" NOT NULL CHECK(length(verifier) = 43),
-        nonce        TEXT COLLATE "C" CHECK(nonce IS NULL OR length(nonce) = 43),
-        next_path    TEXT COLLATE "C" NOT NULL,
-        expires_at   TEXT COLLATE "C" NOT NULL
+        issuer             TEXT COLLATE "C" NOT NULL,
+        client_id          TEXT COLLATE "C" NOT NULL,
+        verifier           TEXT COLLATE "C" NOT NULL CHECK(length(verifier) = 43),
+        nonce              TEXT COLLATE "C" CHECK(nonce IS NULL OR length(nonce) = 43),
+        next_path          TEXT COLLATE "C" NOT NULL,
+        app_state          TEXT COLLATE "C",
+        app_code_challenge TEXT COLLATE "C",
+        expires_at         TEXT COLLATE "C" NOT NULL,
+        CONSTRAINT external_login_requests_app_fields_check CHECK(
+            (app_state IS NULL AND app_code_challenge IS NULL)
+            OR (
+                app_state IS NOT NULL
+                AND app_code_challenge IS NOT NULL
+                AND app_state ~ '^[A-Za-z0-9_-]{43}$'
+                AND app_code_challenge ~ '^[A-Za-z0-9_-]{43}$'
+            )
+        )
     )
     """,
     "CREATE INDEX idx_external_login_requests_expires ON external_login_requests(expires_at)",
-    "INSERT INTO meta(key, value) VALUES ('schema_version', '1')",
+    """
+    CREATE TABLE app_login_codes (
+        code_hash      BYTEA PRIMARY KEY CHECK(length(code_hash) = 32),
+        user_id        TEXT COLLATE "C" NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        code_challenge TEXT COLLATE "C" NOT NULL
+            CHECK(code_challenge ~ '^[A-Za-z0-9_-]{43}$'),
+        expires_at     TEXT COLLATE "C" NOT NULL
+    )
+    """,
+    "CREATE INDEX idx_app_login_codes_expires ON app_login_codes(expires_at)",
+    "INSERT INTO meta(key, value) VALUES ('schema_version', '2')",
 )
 
 
 class DatabaseSchemaError(RuntimeError):
-    """The public schema is not empty and does not match schema version 1."""
+    """The public schema is not empty and does not match schema version 2."""
 
 
 async def _setup_connection(connection: asyncpg.Connection) -> None:
@@ -177,11 +199,11 @@ class Database:
         )
 
     async def init_schema(self) -> None:
-        """Create schema version 1 in an empty public schema or verify an existing one.
+        """Create schema version 2 in an empty public schema or verify an existing one.
 
-        Any object using one of the ten table names makes this an existing
-        schema. Existing schemas must contain all ten names as ordinary tables
-        and must record version 1. The advisory lock and all checks or creates
+        Any object using one of the eleven table names makes this an existing
+        schema. Existing schemas must contain all eleven names as ordinary tables
+        and must record version 2. The advisory lock and all checks or creates
         share one READ COMMITTED transaction.
         """
         async with (

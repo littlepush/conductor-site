@@ -261,6 +261,8 @@ async def test_external_login_request_is_consumed_once(service_config) -> None:
             next_path="/services",
             now="2026-01-01T00:00:00.000Z",
             expires_at="2026-01-01T00:10:00.000Z",
+            app_state="s" * 43,
+            app_code_challenge="c" * 43,
         )
 
         consumed = await store.consume_external_login_request(
@@ -275,6 +277,8 @@ async def test_external_login_request_is_consumed_once(service_config) -> None:
         assert consumed.verifier == "v" * 43
         assert consumed.nonce == "n" * 43
         assert consumed.next_path == "/services"
+        assert consumed.app_state == "s" * 43
+        assert consumed.app_code_challenge == "c" * 43
         assert (
             await store.consume_external_login_request(
                 state_hash=b"s" * 32,
