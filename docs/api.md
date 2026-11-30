@@ -216,7 +216,7 @@ The custom OIDC discovery URL is `<issuer without trailing slash>/.well-known/op
 Upon the first successful login, search for the local account based on the verified `(issuer, subject)`. If there is an existing mapping, retain the original local email. If there is no mapping, the provider must supply a verified email that passes the existing email format check; the server will create `users` and `external_identities` in a single transaction. If the email already belongs to another local account, the server does not automatically link the two accounts, but returns `account_exists`, and the user must log in using the existing method for that email.
 
 A successful website request issues a website session. A successful App request creates a random one-time code that expires after 60 seconds, stores only its SHA-256 digest, clears the temporary binding cookie, and redirects with 303 to `cc.impush.conductor.cmajor:/signin?state=<App state>&code=<code>`. It does not create a website session. The App then submits the code and its verifier to `/api/conductor/app-tokens/exchange`. A successful exchange returns the same 30-day account-token response as password token issuance.
-A failed identification request will return 303 to `/login?error=<code>&next=<saved-path>`. The login page only displays the fixed English text according to the table below, and unknown error codes do not display the text provided by the URL:
+A failed website authentication request returns 303 to `/login?error=<code>&next=<saved-path>`. The login page only displays the fixed English text according to the table below, and unknown error codes do not display the text provided by the URL:
 | error | Sign-in Page Copy |
 |---|---|
 | `cancelled` | `Sign-in was cancelled.` |
