@@ -3,7 +3,13 @@ workflow:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
 
+# Both shared templates are pinned to one reviewed shell commit; template
+# changes land in pushlab/conductor-shell first and update this ref in a
+# separate reviewed change.
 include:
   - project: pushlab/conductor-shell
-    ref: 4114e6e7f4271860a3ffd340f2c8c332277874dd
+    ref: c422fdd2fee73f4d0f01326b3dfa7c908acebfe1
     file: /ci/site.yml
+  - project: pushlab/conductor-shell
+    ref: c422fdd2fee73f4d0f01326b3dfa7c908acebfe1
+    file: /ci/candidate-combination.yml
