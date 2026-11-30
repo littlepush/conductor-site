@@ -1104,6 +1104,36 @@ body[data-page="login"] .auth-switch {
   color: var(--text-secondary);
 }
 
+body[data-page="app-login"] .page-column {
+  min-height: calc(100vh - 82px);
+}
+
+body[data-page="app-login"] .auth-wrap {
+  padding: 112px var(--space-md) var(--space-32);
+}
+
+body[data-page="app-login"] .auth-card {
+  width: min(440px, calc(100vw - 32px));
+  border: 1px solid var(--border-subtle);
+  box-shadow: 0 18px 34px color-mix(in srgb, var(--text-primary) 10%, transparent);
+}
+
+body[data-page="app-login"] .auth-title {
+  font-family: var(--font-body);
+  font-size: 24px;
+  line-height: 1.3;
+  letter-spacing: -0.4px;
+}
+
+.app-login-copy {
+  margin: 0;
+  color: var(--text-secondary);
+}
+
+#app-login-error {
+  margin-top: var(--space-sm);
+}
+
 .external-provider-buttons {
   display: grid;
   gap: var(--space-10);
