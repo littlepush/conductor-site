@@ -9,13 +9,18 @@ import re
 import pytest
 from aiohttp.test_utils import TestClient
 
-from conductor_service.keys import KEY_DB
+from conductor_service.external_providers import pkce_challenge
+from conductor_service.keys import KEY_DB, KEY_STORE
+from conductor_service.security import sha256_digest
 from helpers import (
     PASSWORD,
     TIMESTAMP_RE,
     bearer_headers,
     register_user,
 )
+
+APP_CODE = "A" * 43
+APP_CODE_VERIFIER = "g" * 43
 
 
 @pytest.mark.asyncio
@@ -49,6 +54,51 @@ async def test_exchange_rejects_bad_credentials(client: TestClient) -> None:
     assert await wrong.json() == await unknown.json()
     malformed = await client.post("/api/conductor/app-tokens", json={"email": "user@example.com"})
     assert malformed.status == 400
+
+
+@pytest.mark.asyncio
+async def test_exchange_login_code_validates_shape_and_preserves_code_after_wrong_verifier(
+    client: TestClient,
+) -> None:
+    """Malformed fields are 400; a wrong verifier is 401 and does not consume the code."""
+    await register_user(client, email="external@example.com")
+    user_id = await client.app[KEY_DB].pool.fetchval(
+        "SELECT id FROM users WHERE email = 'external@example.com'"
+    )
+    await client.app[KEY_STORE].create_app_login_code(
+        code_hash=sha256_digest(APP_CODE),
+        user_id=user_id,
+        code_challenge=pkce_challenge(APP_CODE_VERIFIER),
+        now="2026-12-01T00:00:00.000Z",
+        expires_at="2999-12-01T00:01:00.000Z",
+    )
+
+    malformed = await client.post(
+        "/api/conductor/app-tokens/exchange",
+        json={"code": "B" * 43, "code_verifier": APP_CODE_VERIFIER},
+    )
+    assert malformed.status == 400
+    assert malformed.headers["Cache-Control"] == "no-store"
+    wrong_content_type = await client.post(
+        "/api/conductor/app-tokens/exchange",
+        data=f'{{"code":"{APP_CODE}","code_verifier":"{APP_CODE_VERIFIER}"}}',
+        headers={"Content-Type": "text/plain"},
+    )
+    assert wrong_content_type.status == 400
+
+    wrong = await client.post(
+        "/api/conductor/app-tokens/exchange",
+        json={"code": APP_CODE, "code_verifier": "Q" * 43},
+    )
+    assert wrong.status == 401
+    assert wrong.headers["Cache-Control"] == "no-store"
+
+    accepted = await client.post(
+        "/api/conductor/app-tokens/exchange",
+        json={"code": APP_CODE, "code_verifier": APP_CODE_VERIFIER},
+    )
+    assert accepted.status == 201
+    assert (await accepted.json())["user"]["email"] == "external@example.com"
 
 
 @pytest.mark.asyncio

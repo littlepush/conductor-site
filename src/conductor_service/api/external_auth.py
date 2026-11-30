@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from dataclasses import dataclass
 from urllib.parse import urlencode
 
 from aiohttp import web
@@ -28,6 +29,8 @@ from conductor_service.ids import format_epoch, new_uuid, now_epoch, now_ts
 from conductor_service.keys import KEY_CONFIG, KEY_RATE_LIMITER, KEY_STORE
 from conductor_service.security import (
     hash_password,
+    is_urlsafe_token_32,
+    new_app_login_code,
     new_external_account_password,
     new_external_login_token,
     sha256_digest,
@@ -36,8 +39,19 @@ from conductor_service.security import (
 EXTERNAL_AUTH_PREFIX = "/api/conductor/auth"
 
 _LOGIN_REQUEST_SECONDS = 600
+_APP_LOGIN_CODE_SECONDS = 60
+_APP_CALLBACK_URL = "cc.impush.conductor.cmajor:/signin"
 _STATE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{43}$")
 _ACTIVATION_PATH_PATTERN = re.compile(r"^/activate\?code=[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{8}$")
+
+
+@dataclass(frozen=True)
+class _StartRequest:
+    """The validated website or App authorization start values."""
+
+    next_path: str
+    app_state: str | None = None
+    app_code_challenge: str | None = None
 
 
 def enabled_provider_public_info(config: Config) -> list[dict[str, str]]:
@@ -65,14 +79,15 @@ async def handle_start(request: web.Request) -> web.Response:
     origin = request.headers.get("Origin")
     if origin is None or not same_origin(origin, config.public_url):
         return _no_store(forbidden("external sign-in must start from the conductor site"))
-    body = await _start_body(request)
-    if body is None:
-        return _no_store(bad_request("request must be a JSON object with an optional next string"))
+    start_request = await _start_body(request)
+    if start_request is None:
+        return _no_store(
+            bad_request("request must contain either optional next or an App state and challenge")
+        )
     allowed, retry_after = await request.app[KEY_RATE_LIMITER].check("login_ip", peer_ip(request))
     if not allowed:
         return _no_store(too_many_requests(retry_after))
 
-    next_path = _next_path(body.get("next"))
     state = new_external_login_token()
     browser_binding = new_external_login_token()
     verifier = new_external_login_token()
@@ -95,9 +110,11 @@ async def handle_start(request: web.Request) -> web.Response:
         client_id=provider.client_id,
         verifier=verifier,
         nonce=nonce,
-        next_path=next_path,
+        next_path=start_request.next_path,
         now=format_epoch(now),
         expires_at=format_epoch(now + _LOGIN_REQUEST_SECONDS),
+        app_state=start_request.app_state,
+        app_code_challenge=start_request.app_code_challenge,
     )
     response = web.json_response({"authorization_url": authorization_url})
     response.set_cookie(
@@ -148,10 +165,10 @@ async def handle_callback(request: web.Request) -> web.Response:
     ):
         malformed = True
     if malformed:
-        return _finish_callback_redirect(cookie_name, "provider_error", login_request.next_path)
+        return _finish_callback_redirect(cookie_name, "provider_error", login_request)
     if provider_error is not None:
         error_code = "cancelled" if provider_error == "access_denied" else "provider_error"
-        return _finish_callback_redirect(cookie_name, error_code, login_request.next_path)
+        return _finish_callback_redirect(cookie_name, error_code, login_request)
 
     assert code is not None
     try:
@@ -161,7 +178,7 @@ async def handle_callback(request: web.Request) -> web.Response:
             nonce=login_request.nonce,
         )
     except ExternalProviderError:
-        return _finish_callback_redirect(cookie_name, "provider_error", login_request.next_path)
+        return _finish_callback_redirect(cookie_name, "provider_error", login_request)
 
     store = request.app[KEY_STORE]
     user = await store.get_user_by_external_identity(identity.issuer, identity.subject)
@@ -169,9 +186,9 @@ async def handle_callback(request: web.Request) -> web.Response:
         try:
             email = await provider.verified_email(identity)
         except ExternalProviderError:
-            return _finish_callback_redirect(cookie_name, "provider_error", login_request.next_path)
+            return _finish_callback_redirect(cookie_name, "provider_error", login_request)
         if email is None:
-            return _finish_callback_redirect(cookie_name, "email_required", login_request.next_path)
+            return _finish_callback_redirect(cookie_name, "email_required", login_request)
         password = new_external_account_password()
         salt, digest = await asyncio.to_thread(hash_password, password)
         result = await store.find_or_create_external_user(
@@ -184,12 +201,29 @@ async def handle_callback(request: web.Request) -> web.Response:
             created_at=now_ts(),
         )
         if result.status == "account_exists":
-            return _finish_callback_redirect(cookie_name, "account_exists", login_request.next_path)
+            return _finish_callback_redirect(cookie_name, "account_exists", login_request)
         user_id = result.user_id
     else:
         user_id = user["id"]
     if user_id is None:
-        return _finish_callback_redirect(cookie_name, "provider_error", login_request.next_path)
+        return _finish_callback_redirect(cookie_name, "provider_error", login_request)
+
+    if login_request.app_state is not None:
+        assert login_request.app_code_challenge is not None
+        code = new_app_login_code()
+        now = now_epoch()
+        await store.create_app_login_code(
+            code_hash=sha256_digest(code),
+            user_id=user_id,
+            code_challenge=login_request.app_code_challenge,
+            now=format_epoch(now),
+            expires_at=format_epoch(now + _APP_LOGIN_CODE_SECONDS),
+        )
+        return _app_callback_redirect(
+            cookie_name,
+            {"state": login_request.app_state, "code": code},
+        )
+
     response = web.Response(status=303, headers={"Location": login_request.next_path})
     _clear_login_cookie(response, cookie_name)
     await issue_web_session(request, user_id, response)
@@ -209,7 +243,7 @@ def _request_provider(request: web.Request) -> ExternalProvider | None:
     return configured_provider(request.app[KEY_CONFIG], request.match_info["provider"])
 
 
-async def _start_body(request: web.Request) -> dict[str, str] | None:
+async def _start_body(request: web.Request) -> _StartRequest | None:
     if request.content_type != "application/json":
         return None
     try:
@@ -223,11 +257,26 @@ async def _start_body(request: web.Request) -> dict[str, str] | None:
         )
     except Exception:
         return None
-    if not isinstance(body, dict) or any(key != "next" for key in body):
+    if not isinstance(body, dict):
+        return None
+
+    if set(body) == {"app"}:
+        app = body["app"]
+        if not isinstance(app, dict) or set(app) != {"state", "code_challenge"}:
+            return None
+        if not all(is_urlsafe_token_32(app.get(field)) for field in ("state", "code_challenge")):
+            return None
+        return _StartRequest(
+            next_path="/services",
+            app_state=app["state"],
+            app_code_challenge=app["code_challenge"],
+        )
+
+    if any(key != "next" for key in body):
         return None
     if "next" in body and not isinstance(body["next"], str):
         return None
-    return body
+    return _StartRequest(next_path=_next_path(body.get("next")))
 
 
 def _next_path(value: str | None) -> str:
@@ -272,10 +321,27 @@ def _login_redirect(error_code: str, next_path: str | None = None) -> web.Respon
     return _no_store(response)
 
 
-def _finish_callback_redirect(cookie_name: str, error_code: str, next_path: str) -> web.Response:
-    response = _login_redirect(error_code, next_path)
+def _finish_callback_redirect(cookie_name: str, error_code: str, login_request) -> web.Response:
+    if login_request.app_state is not None:
+        return _app_callback_redirect(
+            cookie_name,
+            {"state": login_request.app_state, "error": error_code},
+        )
+    response = _login_redirect(error_code, login_request.next_path)
     _clear_login_cookie(response, cookie_name)
     return response
+
+
+def _app_callback_redirect(cookie_name: str, query: dict[str, str]) -> web.Response:
+    response = web.Response(
+        status=303,
+        headers={
+            "Location": f"{_APP_CALLBACK_URL}?{urlencode(query)}",
+            "Referrer-Policy": "no-referrer",
+        },
+    )
+    _clear_login_cookie(response, cookie_name)
+    return _no_store(response)
 
 
 def _no_store(response: web.Response) -> web.Response:

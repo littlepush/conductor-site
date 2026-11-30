@@ -8,9 +8,10 @@ clients. Its public behavior is defined in [`docs/api.md`](docs/api.md).
 
 - Account registration and password login with scrypt-hashed passwords, plus
   optional Google, GitHub and private OIDC browser sign-in. All successful
-  methods issue the same browser session cookie (`conductor_session`,
+  website methods issue the same browser session cookie (`conductor_session`,
   HttpOnly / Secure / SameSite=Lax).
-- iOS app tokens (bearer, 30-day fixed expiry) and their revocation.
+- iOS app tokens (bearer, 30-day fixed expiry) issued by password or external
+  sign-in, plus their revocation.
 - Podium device authorization: device codes, user codes, browser approval,
   one-time polling that creates the device and its single service.
 - Service listing per account (online status from live connections) and
@@ -42,6 +43,7 @@ the account APIs.
 |---|---|
 | `/` | Product home (intro + sign-in / register entries) |
 | `/login`, `/register` | Account pages; login lists enabled external providers and both pages honor `?next=` |
+| `/app-login/{provider}` | C Major external sign-in confirmation page |
 | `/services` | Signed-in service list (session checked by the page; 401 jumps to `/login?next=`) |
 | `/activate?code=...` | Podium device authorization confirmation |
 | `/site/{asset}` | Page assets (css, js, fonts) |
@@ -75,17 +77,23 @@ the `public` schema as follows:
 
 | Database state | Startup behavior |
 |---|---|
-| None of the ten service table names exist | Create all tables and indexes, write `meta('schema_version', '1')`, and commit. |
-| All ten names are ordinary tables and the version is `1` | Use the existing schema. |
+| None of the eleven service table names exist | Create all tables and indexes, write `meta('schema_version', '2')`, and commit. |
+| All eleven names are ordinary tables and the version is `2` | Use the existing schema. |
 | Any service table is missing, has the wrong object type, or has a missing or unsupported version | Stop before opening the listener. |
 | Connection or schema creation fails | Roll back the transaction and stop. |
 
-This repository has no SQLite import or file-based migration path. The first
-PostgreSQL deployment starts with an empty database. Existing website sessions,
-account tokens, device authorizations and registered services are not copied
-from the former SQLite database. Users must register or sign in again, iOS
-clients must sign in again, and each Podium must complete device authorization
-again. The new database assigns new device and service IDs.
+The release database migration job applies the ordered SQL files under
+`database/changes/` before starting the new service version. In particular,
+`20261201_0002_app_login_codes.sql` upgrades schema version 1 to version 2 by
+adding the App request fields, the one-time-code table, and its expiry index.
+The service verifies an existing schema but does not modify it during startup.
+
+This repository has no SQLite import path. The first PostgreSQL deployment
+starts with an empty database. Existing website sessions, account tokens,
+device authorizations and registered services are not copied from the former
+SQLite database. Users must register or sign in again, iOS clients must sign
+in again, and each Podium must complete device authorization again. The new
+database assigns new device and service IDs.
 
 ## Run locally
 
@@ -98,8 +106,8 @@ uv sync --locked
 ```
 
 Create an empty PostgreSQL database, set its connection URL, and start the
-service. The first service start creates the ten tables and records schema
-version `1`; no separate schema command is required:
+service. The first service start creates the eleven tables and records schema
+version `2`; no separate schema command is required:
 
 ```bash
 createdb conductor_site
@@ -181,6 +189,14 @@ provider's stable issuer and subject identifier. An existing local account with
 the same email is never linked automatically; the user must use the sign-in
 method already associated with that email.
 
+C Major can use any enabled external provider through
+`/app-login/{provider}`. The confirmation page starts the same provider login,
+then returns a 60-second one-time code to the fixed C Major callback. The app
+exchanges that code and its PKCE verifier at
+`POST /api/conductor/app-tokens/exchange` for the same 30-day account-token
+type used by password sign-in. The code is single-use and is stored only as a
+SHA-256 digest.
+
 ## Test
 
 ```bash
@@ -225,11 +241,11 @@ prepares the version change and publishes it after the required checks pass:
 The authoritative contract is [docs/api.md](docs/api.md) (the design
 document §4–§7). The endpoint groups in brief:
 
-- site pages `/`, `/login`, `/register`, `/services`, `/activate?code=...`
-  and their `/site/{asset}` files;
+- site pages `/`, `/login`, `/register`, `/app-login/{provider}`, `/services`,
+  `/activate?code=...` and their `/site/{asset}` files;
 - account APIs under `/api/conductor/*`: `POST /register`, `POST /login`,
   `POST /logout`, `GET /me`, `GET /services`, `POST /app-tokens`,
-  `DELETE /app-tokens/current`, `POST /device-codes`,
+  `POST /app-tokens/exchange`, `DELETE /app-tokens/current`, `POST /device-codes`,
   `GET /device-codes/{user_code}`, `POST /device-codes/approve`,
   `POST /device-codes/poll`, `DELETE /devices/{device_id}`;
 - external browser sign-in under `/api/conductor/auth/*`: `GET /providers`,

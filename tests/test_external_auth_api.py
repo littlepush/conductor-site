@@ -17,9 +17,16 @@ from conductor_service.external_providers import (
     ExternalProviderError,
     GitHubProvider,
     OIDCProvider,
+    pkce_challenge,
 )
+from conductor_service.keys import KEY_DB
+from conductor_service.security import is_urlsafe_token_32
 from conductor_service.server import create_app
-from helpers import PUBLIC_URL, cookie_headers, session_cookie
+from helpers import PUBLIC_URL, bearer_headers, cookie_headers, register_user, session_cookie
+
+APP_STATE = "A" * 43
+APP_CODE_VERIFIER = "g" * 43
+APP_CODE_CHALLENGE = pkce_challenge(APP_CODE_VERIFIER)
 
 
 @pytest_asyncio.fixture
@@ -64,6 +71,19 @@ async def _start_google(client: TestClient):
     state = parse_qs(urlsplit(body["authorization_url"]).query)["state"][0]
     cookie_name = f"__Host-conductor_login_{state}"
     return state, cookie_name, response.cookies[cookie_name].value
+
+
+async def _start_app(client: TestClient, provider_id: str = "github"):
+    response = await client.post(
+        f"/api/conductor/auth/{provider_id}/start",
+        json={"app": {"state": APP_STATE, "code_challenge": APP_CODE_CHALLENGE}},
+        headers={"Origin": PUBLIC_URL},
+    )
+    assert response.status == 200
+    body = await response.json()
+    state = parse_qs(urlsplit(body["authorization_url"]).query)["state"][0]
+    cookie_name = f"__Host-conductor_login_{state}"
+    return response, state, cookie_name, response.cookies[cookie_name].value
 
 
 @pytest.mark.asyncio
@@ -118,6 +138,230 @@ async def test_start_returns_pkce_url_and_bound_cookie(external_client: TestClie
     assert "max-age=600" in raw_cookie
     assert "path=/" in raw_cookie
     assert response.headers["Cache-Control"] == "no-store"
+
+
+@pytest.mark.asyncio
+async def test_app_login_page_confirms_enabled_provider_without_starting(
+    external_client: TestClient,
+) -> None:
+    """The confirmation GET validates App values, names the provider, and has no DB write."""
+    response = await external_client.get(
+        f"/app-login/oidc?state={APP_STATE}&code_challenge={APP_CODE_CHALLENGE}"
+    )
+    body = await response.text()
+
+    assert response.status == 200
+    assert "Continue to C Major with Team SSO" in body
+    assert f'data-app-state="{APP_STATE}"' in body
+    assert f'data-code-challenge="{APP_CODE_CHALLENGE}"' in body
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.headers["Referrer-Policy"] == "no-referrer"
+    assert response.headers["X-Frame-Options"] == "DENY"
+    assert response.headers["Content-Security-Policy"] == "frame-ancestors 'none'"
+    assert (
+        await external_client.app[KEY_DB].pool.fetchval(
+            "SELECT COUNT(*) FROM external_login_requests"
+        )
+        == 0
+    )
+
+
+@pytest.mark.asyncio
+async def test_app_login_page_rejects_disabled_provider_and_invalid_query(
+    client: TestClient, external_client: TestClient
+) -> None:
+    """Disabled providers are 404 and missing, repeated, extra, or malformed values are 400."""
+    disabled = await client.get(
+        f"/app-login/google?state={APP_STATE}&code_challenge={APP_CODE_CHALLENGE}"
+    )
+    assert disabled.status == 404
+    assert disabled.headers["Cache-Control"] == "no-store"
+
+    paths = [
+        f"/app-login/github?state={APP_STATE}",
+        f"/app-login/github?state={APP_STATE}&state={APP_STATE}"
+        f"&code_challenge={APP_CODE_CHALLENGE}",
+        f"/app-login/github?state={APP_STATE}&code_challenge={APP_CODE_CHALLENGE}&extra=x",
+        f"/app-login/github?state={'B' * 43}&code_challenge={APP_CODE_CHALLENGE}",
+    ]
+    for path in paths:
+        response = await external_client.get(path)
+        assert response.status == 400
+        assert response.headers["Cache-Control"] == "no-store"
+
+
+@pytest.mark.asyncio
+async def test_app_start_shape_is_supported_for_every_external_provider(
+    external_client: TestClient, monkeypatch
+) -> None:
+    """Google, GitHub, and custom OIDC starts persist the App state and challenge."""
+
+    async def authorization_url(self, *, state, challenge, nonce):
+        return f"https://identity.example/authorize?{urlencode({'state': state})}"
+
+    monkeypatch.setattr(OIDCProvider, "authorization_url", authorization_url)
+    for provider_id in ("google", "github", "oidc"):
+        await _start_app(external_client, provider_id)
+
+    rows = await external_client.app[KEY_DB].pool.fetch(
+        "SELECT provider, next_path, app_state, app_code_challenge"
+        " FROM external_login_requests ORDER BY provider"
+    )
+    assert [row["provider"] for row in rows] == ["github", "google", "oidc"]
+    assert all(row["next_path"] == "/services" for row in rows)
+    assert all(row["app_state"] == APP_STATE for row in rows)
+    assert all(row["app_code_challenge"] == APP_CODE_CHALLENGE for row in rows)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"app": {"state": APP_STATE}},
+        {"app": {"state": APP_STATE, "code_challenge": APP_CODE_CHALLENGE, "extra": "x"}},
+        {"app": {"state": "B" * 43, "code_challenge": APP_CODE_CHALLENGE}},
+        {"next": "/services", "app": {"state": APP_STATE, "code_challenge": APP_CODE_CHALLENGE}},
+    ],
+)
+async def test_app_start_rejects_invalid_shapes(external_client: TestClient, payload: dict) -> None:
+    """App start accepts exactly one App object with two canonical 32-byte values."""
+    response = await external_client.post(
+        "/api/conductor/auth/github/start", json=payload, headers={"Origin": PUBLIC_URL}
+    )
+    assert response.status == 400
+    assert response.headers["Cache-Control"] == "no-store"
+
+
+@pytest.mark.asyncio
+async def test_app_callback_issues_one_time_code_and_exchange_returns_account_token(
+    external_client: TestClient, monkeypatch
+) -> None:
+    """A verified App request returns a code that can mint exactly one account token."""
+
+    async def exchange_identity(self, *, code, verifier, nonce):
+        return ExternalIdentity(
+            issuer="https://github.com", subject="app-subject", email="app@example.com"
+        )
+
+    monkeypatch.setattr(GitHubProvider, "exchange_identity", exchange_identity)
+    _, state, cookie_name, cookie_value = await _start_app(external_client)
+    callback = await external_client.get(
+        f"/api/conductor/auth/github/callback?state={state}&code=provider-code",
+        headers={"Cookie": f"{cookie_name}={cookie_value}"},
+        allow_redirects=False,
+    )
+
+    location = urlsplit(callback.headers["Location"])
+    result = parse_qs(location.query)
+    assert callback.status == 303
+    assert location.scheme == "cc.impush.conductor.cmajor"
+    assert location.netloc == ""
+    assert location.path == "/signin"
+    assert result["state"] == [APP_STATE]
+    code = result["code"][0]
+    assert is_urlsafe_token_32(code)
+    assert session_cookie(callback) is None
+    assert callback.headers["Referrer-Policy"] == "no-referrer"
+    assert callback.headers["Cache-Control"] == "no-store"
+
+    exchanged = await external_client.post(
+        "/api/conductor/app-tokens/exchange",
+        json={"code": code, "code_verifier": APP_CODE_VERIFIER},
+    )
+    assert exchanged.status == 201
+    assert exchanged.headers["Cache-Control"] == "no-store"
+    grant = await exchanged.json()
+    assert grant["user"]["email"] == "app@example.com"
+    assert (
+        await external_client.get("/api/conductor/me", headers=bearer_headers(grant["token"]))
+    ).status == 200
+
+    replay = await external_client.post(
+        "/api/conductor/app-tokens/exchange",
+        json={"code": code, "code_verifier": APP_CODE_VERIFIER},
+    )
+    assert replay.status == 401
+
+
+@pytest.mark.asyncio
+async def test_app_callback_returns_fixed_errors_for_provider_failure_and_email_conflict(
+    external_client: TestClient, monkeypatch
+) -> None:
+    """Provider rejection and a conflicting email return only App state and a fixed error."""
+
+    _, state, cookie_name, cookie_value = await _start_app(external_client)
+    cancelled = await external_client.get(
+        f"/api/conductor/auth/github/callback?state={state}&error=access_denied",
+        headers={"Cookie": f"{cookie_name}={cookie_value}"},
+        allow_redirects=False,
+    )
+    assert parse_qs(urlsplit(cancelled.headers["Location"]).query) == {
+        "state": [APP_STATE],
+        "error": ["cancelled"],
+    }
+
+    async def provider_failure(self, *, code, verifier, nonce):
+        raise ExternalProviderError("provider rejected the code")
+
+    monkeypatch.setattr(GitHubProvider, "exchange_identity", provider_failure)
+    _, state, cookie_name, cookie_value = await _start_app(external_client)
+    failed = await external_client.get(
+        f"/api/conductor/auth/github/callback?state={state}&code=provider-code",
+        headers={"Cookie": f"{cookie_name}={cookie_value}"},
+        allow_redirects=False,
+    )
+    assert parse_qs(urlsplit(failed.headers["Location"]).query) == {
+        "state": [APP_STATE],
+        "error": ["provider_error"],
+    }
+
+    await register_user(external_client, email="existing@example.com")
+
+    async def conflicting_identity(self, *, code, verifier, nonce):
+        return ExternalIdentity(
+            issuer="https://github.com", subject="new-subject", email="existing@example.com"
+        )
+
+    monkeypatch.setattr(GitHubProvider, "exchange_identity", conflicting_identity)
+    _, state, cookie_name, cookie_value = await _start_app(external_client)
+    conflict = await external_client.get(
+        f"/api/conductor/auth/github/callback?state={state}&code=provider-code",
+        headers={"Cookie": f"{cookie_name}={cookie_value}"},
+        allow_redirects=False,
+    )
+    assert parse_qs(urlsplit(conflict.headers["Location"]).query) == {
+        "state": [APP_STATE],
+        "error": ["account_exists"],
+    }
+
+
+@pytest.mark.asyncio
+async def test_unbound_app_callback_uses_site_expiry_and_preserves_valid_request(
+    external_client: TestClient, monkeypatch
+) -> None:
+    """A wrong browser binding gets the Site expiry page and cannot consume the request."""
+
+    async def exchange_identity(self, *, code, verifier, nonce):
+        return ExternalIdentity(
+            issuer="https://github.com", subject="bound-app", email="bound-app@example.com"
+        )
+
+    monkeypatch.setattr(GitHubProvider, "exchange_identity", exchange_identity)
+    _, state, cookie_name, cookie_value = await _start_app(external_client)
+    path = f"/api/conductor/auth/github/callback?state={state}&code=provider-code"
+    wrong = await external_client.get(
+        path,
+        headers={"Cookie": f"{cookie_name}=wrong-binding"},
+        allow_redirects=False,
+    )
+    assert wrong.headers["Location"] == "/login?error=expired"
+
+    correct = await external_client.get(
+        path,
+        headers={"Cookie": f"{cookie_name}={cookie_value}"},
+        allow_redirects=False,
+    )
+    assert urlsplit(correct.headers["Location"]).scheme == "cc.impush.conductor.cmajor"
 
 
 @pytest.mark.asyncio

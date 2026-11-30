@@ -82,6 +82,21 @@ def _urlsafe_token(nbytes: int) -> str:
     return base64.urlsafe_b64encode(secrets.token_bytes(nbytes)).rstrip(b"=").decode("ascii")
 
 
+def is_urlsafe_token_32(value: str) -> bool:
+    """Whether value is the canonical unpadded base64url form of 32 bytes."""
+    if not isinstance(value, str) or len(value) != 43:
+        return False
+    try:
+        decoded = base64.b64decode(value + "=", altchars=b"-_", validate=True)
+    except (ValueError, base64.binascii.Error):
+        return False
+    return len(decoded) == _TOKEN_BYTES and _urlsafe_encode(decoded) == value
+
+
+def _urlsafe_encode(value: bytes) -> str:
+    return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
+
+
 def new_web_session_token() -> str:
     """A browser session credential (stored as SHA-256 digest, 7-day expiry)."""
     return _urlsafe_token(_TOKEN_BYTES)
@@ -94,6 +109,11 @@ def new_external_account_password() -> str:
 
 def new_external_login_token() -> str:
     """A 32-byte URL-safe value for external login state, binding, PKCE or nonce."""
+    return _urlsafe_token(_TOKEN_BYTES)
+
+
+def new_app_login_code() -> str:
+    """A one-time App login code returned through the fixed App callback."""
     return _urlsafe_token(_TOKEN_BYTES)
 
 

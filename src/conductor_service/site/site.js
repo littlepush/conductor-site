@@ -356,6 +356,44 @@ async function initAuthForm(kind) {
   });
 }
 
+async function initAppLogin() {
+  const button = document.getElementById("app-login-continue");
+  const error = document.getElementById("app-login-error");
+  const providerId = document.body.dataset.providerId;
+  const state = document.body.dataset.appState;
+  const codeChallenge = document.body.dataset.codeChallenge;
+
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    error.hidden = true;
+    error.textContent = "";
+    try {
+      const result = await postJson(`/api/conductor/auth/${providerId}/start`, {
+        app: { state, code_challenge: codeChallenge },
+      });
+      if (
+        result.status === 200 &&
+        result.body &&
+        typeof result.body.authorization_url === "string" &&
+        result.body.authorization_url.length > 0
+      ) {
+        window.location.assign(result.body.authorization_url);
+        return;
+      }
+      button.disabled = false;
+      const suffix = result.status === 429
+        ? ` (retry in ${retryAfterSeconds(result.headers)}s)`
+        : "";
+      error.textContent = errorText(result.body, "Sign-in could not be started.") + suffix;
+      error.hidden = false;
+    } catch {
+      button.disabled = false;
+      error.textContent = "Sign-in could not be started. Check the connection and try again.";
+      error.hidden = false;
+    }
+  });
+}
+
 /* ---- services (S4.3 / S4.3.1 / S4.3.2) ---- */
 
 function serviceRow(item, onDelete) {
@@ -704,6 +742,7 @@ document.addEventListener("DOMContentLoaded", () => {
     initAuthForm("login");
   }
   if (page === "register") initAuthForm("register");
+  if (page === "app-login") initAppLogin();
   if (page === "services") initServicesPage();
   if (page === "activate") initActivatePage();
 });

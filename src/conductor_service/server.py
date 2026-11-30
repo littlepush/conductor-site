@@ -1,7 +1,7 @@
 """Assemble and run the aiohttp application.
 
 The persistence context connects to PostgreSQL and initializes or verifies
-schema version 1 before the listener opens. The request middlewares preserve
+schema version 2 before the listener opens. The request middlewares preserve
 the documented JSON error, proxy path, and browser Origin behavior.
 
 Usage examples:
