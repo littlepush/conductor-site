@@ -33,6 +33,22 @@ proxy/tunnel wire contract is [docs/api.md](docs/api.md). The Podium management
 API and connector documentation remain in the separate conductor product
 repository under `podium/docs/`.
 
+## Access roles and credentials
+
+Site serves three kinds of access without sharing one bearer credential across
+their different purposes:
+
+| Accessor | Sign-in result | Service access |
+|---|---|---|
+| Website browser | A seven-day website session cookie after password, Google, GitHub, or configured OIDC sign-in | The same cookie can open services owned by the signed-in account. Browser WebSockets and modifying requests must also satisfy the same-origin checks. |
+| Podium | A 30-day PAT after browser approval of a five-minute device code | The PAT registers this Podium and receives a reverse token. Only the reverse token can open `/connect/v1`; replacing it keeps the same device and service IDs. |
+| Native client, including C Major | A 30-day PAT after password or external App sign-in | The PAT lists services and requests a one-hour client token for one selected service. Only that client token is accepted by the bearer-authenticated proxy. |
+
+Revoking a PAT immediately removes its client tokens and closes the HTTP and
+WebSocket flows that use them. Deleting a Podium device also removes its
+service and client tokens, closes their active flows, and disconnects the
+reverse tunnel.
+
 ## Site pages
 
 The service serves its own website straight from the package
