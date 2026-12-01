@@ -10,6 +10,7 @@ import pytest
 from aiohttp import WSMsgType
 from aiohttp.test_utils import TestClient
 
+from conductor_service.access import ClientFlowGate
 from conductor_service.keys import KEY_DB
 from conductor_service.proxy.tunnel import KEY_TUNNELS, TunnelSession
 from conductor_service.security import sha256_digest
@@ -26,6 +27,27 @@ from helpers import (
 from proxy_fakes import FakeTunnelClient, ProxyEnv
 
 pytestmark = pytest.mark.asyncio
+
+
+def pause_first_client_flow_send(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[asyncio.Event, asyncio.Event]:
+    """Pause the first guarded send before it acquires the validity lock."""
+    original_run = ClientFlowGate.run
+    send_waiting = asyncio.Event()
+    allow_send = asyncio.Event()
+    first_call = True
+
+    async def paused_run(self, operation):
+        nonlocal first_call
+        if first_call:
+            first_call = False
+            send_waiting.set()
+            await allow_send.wait()
+        return await original_run(self, operation)
+
+    monkeypatch.setattr(ClientFlowGate, "run", paused_run)
+    return send_waiting, allow_send
 
 
 async def test_reverse_token_registration_is_repeatable_and_replaces_the_old_token(
@@ -216,10 +238,99 @@ async def test_pat_revocation_closes_its_http_and_websocket_flows_only(
         await env.aclose()
 
 
+async def test_pat_revocation_before_http_start_prevents_forwarding(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = await ProxyEnv.create(client, with_bridge=False)
+    try:
+        status, issued = await create_client_token(client, env.pat, env.service_id)
+        assert status == 201
+        send_waiting, allow_send = pause_first_client_flow_send(monkeypatch)
+        pending = asyncio.create_task(
+            client.get(env.url("/api/echo"), headers=bearer_headers(issued["client_token"]))
+        )
+        await asyncio.wait_for(send_waiting.wait(), 5)
+        revoked = await client.delete(
+            "/api/conductor/app-tokens/current", headers=bearer_headers(env.pat)
+        )
+        assert revoked.status == 204
+        allow_send.set()
+        response = await asyncio.wait_for(pending, 5)
+        assert response.status == 401
+        with pytest.raises(TimeoutError):
+            await env.tunnel.receive_until("request_start", timeout=0.2)
+    finally:
+        await env.aclose()
+
+
+async def test_pat_revocation_before_ws_open_prevents_forwarding(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = await ProxyEnv.create(client, with_bridge=False)
+    try:
+        status, issued = await create_client_token(client, env.pat, env.service_id)
+        assert status == 201
+        send_waiting, allow_send = pause_first_client_flow_send(monkeypatch)
+        pending = asyncio.create_task(
+            client.ws_connect(env.url("/ws/client"), headers=bearer_headers(issued["client_token"]))
+        )
+        await asyncio.wait_for(send_waiting.wait(), 5)
+        revoked = await client.delete(
+            "/api/conductor/app-tokens/current", headers=bearer_headers(env.pat)
+        )
+        assert revoked.status == 204
+        allow_send.set()
+        with pytest.raises(aiohttp.WSServerHandshakeError) as rejected:
+            await asyncio.wait_for(pending, 5)
+        assert rejected.value.status == 401
+        with pytest.raises(TimeoutError):
+            await env.tunnel.receive_until("ws_open", timeout=0.2)
+    finally:
+        await env.aclose()
+
+
+async def test_pat_revocation_while_ws_data_waits_still_closes_with_1008(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_run = ClientFlowGate.run
+    data_waiting = asyncio.Event()
+    allow_data = asyncio.Event()
+    call_count = 0
+
+    async def pause_second_run(self, operation):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 2:
+            data_waiting.set()
+            await allow_data.wait()
+        return await original_run(self, operation)
+
+    monkeypatch.setattr(ClientFlowGate, "run", pause_second_run)
+    env = await ProxyEnv.create(client)
+    try:
+        status, issued = await create_client_token(client, env.pat, env.service_id)
+        assert status == 201
+        ws = await client.ws_connect(
+            env.url("/ws/client"), headers=bearer_headers(issued["client_token"])
+        )
+        await ws.send_str("must-not-forward")
+        await asyncio.wait_for(data_waiting.wait(), 5)
+        revoked = await client.delete(
+            "/api/conductor/app-tokens/current", headers=bearer_headers(env.pat)
+        )
+        assert revoked.status == 204
+        close = await asyncio.wait_for(ws.receive(), 5)
+        assert close.type == WSMsgType.CLOSE
+        assert ws.close_code == 1008
+    finally:
+        allow_data.set()
+        await env.aclose()
+
+
 async def test_client_token_expiry_closes_websocket_with_policy_code(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("conductor_service.api.service_tokens.CLIENT_TOKEN_SECONDS", 1)
+    monkeypatch.setattr("conductor_service.api.service_tokens.CLIENT_TOKEN_SECONDS", 3)
     env = await ProxyEnv.create(client)
     try:
         status, issued = await create_client_token(client, env.pat, env.service_id)
@@ -227,7 +338,7 @@ async def test_client_token_expiry_closes_websocket_with_policy_code(
         ws = await client.ws_connect(
             env.url("/ws/terminal"), headers=bearer_headers(issued["client_token"])
         )
-        assert (await asyncio.wait_for(ws.receive(), 3)).type == WSMsgType.CLOSE
+        assert (await asyncio.wait_for(ws.receive(), 5)).type == WSMsgType.CLOSE
         assert ws.close_code == 1008
         assert env.service_id in client.app[KEY_TUNNELS]
     finally:

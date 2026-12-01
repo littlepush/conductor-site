@@ -13,6 +13,30 @@ from aiohttp import web
 CloseFlow = Callable[[], Awaitable[None]]
 
 
+class ClientFlowGate:
+    """Serialize client-token invalidation with frames sent for one proxy flow."""
+
+    def __init__(self) -> None:
+        self._active = True
+        self._lock = asyncio.Lock()
+
+    async def run(self, operation: CloseFlow) -> bool:
+        """Run an operation while valid; return False after invalidation."""
+        async with self._lock:
+            if not self._active:
+                return False
+            await operation()
+            return True
+
+    async def invalidate(self, close: CloseFlow) -> None:
+        """Prevent later operations, then close the active flow exactly once."""
+        async with self._lock:
+            if not self._active:
+                return
+            self._active = False
+        await close()
+
+
 class DeviceLocks:
     """Serialize reverse-token replacement, deletion, and final tunnel registration."""
 
