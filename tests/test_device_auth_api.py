@@ -1,6 +1,6 @@
 """Device authorization API tests (design doc §4, §5, §6): code pair creation, the
 confirmation-page info read, approval state transitions, one-time polling with
-device + service creation, and the codes' 5-minute expiry.
+personal access token creation, and the codes' 5-minute expiry.
 """
 
 from __future__ import annotations
@@ -11,12 +11,13 @@ import re
 import pytest
 from aiohttp.test_utils import TestClient
 
-from conductor_service.keys import KEY_DB, KEY_STORE
+from conductor_service.keys import KEY_DB
 from conductor_service.security import sha256_digest
 from helpers import (
     PUBLIC_URL,
     TIMESTAMP_RE,
     approve_device,
+    bearer_headers,
     cookie_headers,
     cookie_origin_headers,
     poll_device,
@@ -28,8 +29,12 @@ from helpers import (
 @pytest.mark.asyncio
 async def test_create_device_code_returns_contract_fields(client: TestClient) -> None:
     """201 carries device_code, an 8-character user_code, the activate URL, expiry and interval."""
-    status, body = await start_device_authorization(client, device_name="Study MacBook")
-    assert status == 201
+    response = await client.post(
+        "/api/conductor/device-codes", json={"device_name": "Study MacBook"}
+    )
+    assert response.status == 201
+    assert response.headers["Cache-Control"] == "no-store"
+    body = await response.json()
     assert body["device_code"]
     assert re.match(r"^[A-Z2-9]{8}$", body["user_code"])
     assert body["verification_url"] == f"{PUBLIC_URL}/activate?code={body['user_code']}"
@@ -99,7 +104,7 @@ async def test_approve_transitions_and_errors(client: TestClient) -> None:
 
 @pytest.mark.asyncio
 async def test_poll_returns_pending_then_one_time_approved(client: TestClient) -> None:
-    """Podium sees pending, then one approved payload with device and service ids; the code is gone."""
+    """Podium sees pending, then one approved payload containing only its account token."""
     cookie = (await register_user(client))[2]
     _, created = await start_device_authorization(client, device_name="Studio iMac")
     pending_status, pending = await poll_device(client, created["device_code"])
@@ -111,13 +116,25 @@ async def test_poll_returns_pending_then_one_time_approved(client: TestClient) -
     # The poll window allows one request per code per 3 seconds (design doc §6);
     # wait it out the way the real podium poller does.
     await asyncio.sleep(3.05)
-    poll_status, payload = await poll_device(client, created["device_code"])
-    assert poll_status == 200
+    response = await client.post(
+        "/api/conductor/device-codes/poll", json={"device_code": created["device_code"]}
+    )
+    assert response.status == 200
+    assert response.headers["Cache-Control"] == "no-store"
+    payload = await response.json()
+    assert set(payload) == {"status", "token", "expires_at", "user"}
     assert payload["status"] == "approved"
-    assert payload["account_email"] == "user@example.com"
-    assert re.match(r"^[0-9a-fA-F-]{36}$", payload["device_id"])
-    assert re.match(r"^[0-9a-fA-F-]{36}$", payload["service_id"])
-    assert payload["device_token"]
+    assert re.match(r"^[A-Za-z0-9_-]{43}$", payload["token"])
+    assert re.match(TIMESTAMP_RE, payload["expires_at"])
+    assert payload["user"]["email"] == "user@example.com"
+    assert re.match(r"^[0-9a-fA-F-]{36}$", payload["user"]["id"])
+    assert payload["expires_at"] > created["expires_at"]
+    assert payload["token"] != created["device_code"]
+    assert payload["token"] != created["user_code"]
+
+    me = await client.get("/api/conductor/me", headers=bearer_headers(payload["token"]))
+    assert me.status == 200
+    assert (await me.json())["user"] == payload["user"]
 
     # One-time consumption: the code row is deleted, so the next poll (after the
     # 3-second poll window) finds nothing and answers 404.
@@ -126,11 +143,12 @@ async def test_poll_returns_pending_then_one_time_approved(client: TestClient) -
     assert replay_status == 404
     assert replay["error"]["code"] == "not_found"
 
-    me = await client.get("/api/conductor/me", headers=cookie_headers(cookie))
-    user_id = (await me.json())["user"]["id"]
-    rows = await client.app[KEY_STORE].list_services_for_user(user_id)
-    assert len(rows) == 1
-    assert rows[0]["name"] == "Studio iMac"
+    counts = await client.app[KEY_DB].pool.fetchrow(
+        "SELECT (SELECT COUNT(*) FROM app_tokens) AS tokens,"
+        " (SELECT COUNT(*) FROM devices) AS devices,"
+        " (SELECT COUNT(*) FROM services) AS services"
+    )
+    assert dict(counts) == {"tokens": 1, "devices": 0, "services": 0}
 
 
 @pytest.mark.asyncio
@@ -164,16 +182,16 @@ async def test_expired_device_code_is_gone(client: TestClient) -> None:
 
 
 @pytest.mark.asyncio
-async def test_device_and_service_rows_hold_digests_only(client: TestClient) -> None:
-    """After approval only digests are stored; the device token raw value never lands in the database."""
+async def test_poll_stores_only_the_account_token_digest(client: TestClient) -> None:
+    """The raw account token is returned once while only its digest is stored."""
     cookie = (await register_user(client))[2]
     _, created = await start_device_authorization(client)
     await approve_device(client, cookie, created["user_code"])
     _, payload = await poll_device(client, created["device_code"])
-    token_hash = await client.app[KEY_DB].pool.fetchval("SELECT token_hash FROM devices")
+    token_hash = await client.app[KEY_DB].pool.fetchval("SELECT token_hash FROM app_tokens")
     code_count = await client.app[KEY_DB].pool.fetchval("SELECT COUNT(*) FROM device_codes")
-    assert token_hash == sha256_digest(payload["device_token"])
-    assert payload["device_token"].encode("utf-8") != token_hash
+    assert token_hash == sha256_digest(payload["token"])
+    assert payload["token"].encode("utf-8") != token_hash
     assert code_count == 0  # consumed rows are deleted, not kept
 
 

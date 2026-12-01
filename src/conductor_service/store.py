@@ -14,17 +14,6 @@ from conductor_service.db import Database
 
 
 @dataclass(frozen=True)
-class ConsumedDevice:
-    """The outcome of a one-time device authorization consumption."""
-
-    user_id: str
-    account_email: str
-    device_name: str
-    device_id: str
-    service_id: str
-
-
-@dataclass(frozen=True)
 class ExternalAccountResult:
     """The local-account result for one verified external identity."""
 
@@ -442,54 +431,34 @@ class Store:
         self,
         code_hash: bytes,
         now: str,
-        device_id: str,
-        device_token_hash: bytes,
-        service_id: str,
-        created_at: str,
-    ) -> ConsumedDevice | None:
-        """Consume one approved code and create its device and service atomically."""
+        token_hash: bytes,
+        token_expires_at: str,
+    ) -> AppLoginExchange | None:
+        """Consume one approved device code and create its app token atomically."""
         async with self._transaction() as transaction:
-            code_row = await transaction.fetchrow(
-                "DELETE FROM device_codes"
+            user = await transaction.fetchrow(
+                "WITH consumed AS ("
+                " DELETE FROM device_codes"
                 " WHERE code_hash = $1 AND status = 'approved' AND expires_at > $2"
-                " RETURNING device_name, user_id",
+                " RETURNING user_id"
+                ")"
+                " SELECT users.id, users.email FROM consumed"
+                " JOIN users ON users.id = consumed.user_id",
                 code_hash,
                 now,
             )
-            if code_row is None or code_row["user_id"] is None:
+            if user is None:
                 return None
-            user_row = await transaction.fetchrow(
-                "SELECT email FROM users WHERE id = $1", code_row["user_id"]
-            )
-            if user_row is None:
-                raise RuntimeError("approved device code references a missing user")
-            user_id = code_row["user_id"]
-            device_name = code_row["device_name"]
+            await transaction.execute("DELETE FROM app_tokens WHERE expires_at <= $1", now)
             await transaction.execute(
-                "INSERT INTO devices(id, user_id, token_hash, name, created_at)"
-                " VALUES ($1, $2, $3, $4, $5)",
-                device_id,
-                user_id,
-                device_token_hash,
-                device_name,
-                created_at,
+                "INSERT INTO app_tokens(token_hash, user_id, created_at, expires_at)"
+                " VALUES ($1, $2, $3, $4)",
+                token_hash,
+                user["id"],
+                now,
+                token_expires_at,
             )
-            await transaction.execute(
-                "INSERT INTO services(id, device_id, user_id, name, created_at, last_seen_at)"
-                " VALUES ($1, $2, $3, $4, $5, NULL)",
-                service_id,
-                device_id,
-                user_id,
-                device_name,
-                created_at,
-            )
-            return ConsumedDevice(
-                user_id=user_id,
-                account_email=user_row["email"],
-                device_name=device_name,
-                device_id=device_id,
-                service_id=service_id,
-            )
+            return AppLoginExchange(user_id=user["id"], email=user["email"])
 
     # ---- devices and services ----
 
