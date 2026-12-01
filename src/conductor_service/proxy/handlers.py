@@ -70,6 +70,7 @@ REQUEST_CHUNK_BYTES = 1024 * 1024
 # Frame headroom over the announced WebSocket message limit (header + JSON),
 # mirroring what the podium connector dials the tunnel with.
 WS_MESSAGE_HEADROOM_BYTES = 64 * 1024
+CANCEL_FRAME_TIMEOUT_SECONDS = 1.0
 
 SERVICE_PREFIX = "/p/"
 
@@ -224,6 +225,23 @@ def _abort_client_response(request: web.Request) -> None:
             transport.abort()
 
 
+def _schedule_cancel_frame(session: TunnelSession, flow_id: str) -> None:
+    """Ask Podium to stop a flow without delaying credential invalidation."""
+
+    async def send() -> None:
+        try:
+            await asyncio.wait_for(
+                session.send_cancel_frame(flow_id, "client_disconnected"),
+                CANCEL_FRAME_TIMEOUT_SECONDS,
+            )
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+
+    asyncio.create_task(send())
+
+
 # ---- the /connect/v1 tunnel endpoint -----------------------------------------
 
 
@@ -364,6 +382,8 @@ async def handle_proxy_other(request: web.Request) -> web.Response:
 
 async def _proxy_http(request: web.Request, frame_path: str) -> web.StreamResponse:
     """Forward one HTTP exchange over the service's tunnel (design doc §7.2)."""
+    handler_task = asyncio.current_task()
+    assert handler_task is not None
     service, grant, error = await _resolve_service(request)
     if error is not None:
         return error
@@ -384,13 +404,15 @@ async def _proxy_http(request: web.Request, frame_path: str) -> web.StreamRespon
     if grant is not None:
 
         async def close_for_invalid_token() -> None:
-            if flow.finished:
-                return
-            flow.mark_dead()
+            response_complete = flow.finished
+            if not response_complete:
+                flow.mark_dead()
             session.retire_flow(flow)
-            if forwarding_started:
-                with contextlib.suppress(Exception):
-                    await session.send_cancel_frame(flow.flow_id, "client_disconnected")
+            if forwarding_started and not response_complete:
+                _schedule_cancel_frame(session, flow.flow_id)
+            if flow.response_started:
+                _abort_client_response(request)
+                handler_task.cancel()
 
         async def invalidate_flow() -> None:
             assert gate is not None
@@ -671,8 +693,7 @@ async def _proxy_ws(request: web.Request, local_path: str) -> web.StreamResponse
             if flow.client_ws is not None and flow.client_ws.prepared:
                 handler_task.cancel()
             if forwarding_started:
-                with contextlib.suppress(Exception):
-                    await session.send_cancel_frame(flow.flow_id, "client_disconnected")
+                _schedule_cancel_frame(session, flow.flow_id)
 
         async def invalidate_flow() -> None:
             assert gate is not None
@@ -793,6 +814,11 @@ async def _proxy_ws(request: web.Request, local_path: str) -> web.StreamResponse
                 if gate is None:
                     await send_ws_data()
                 elif not await gate.run(send_ws_data):
+                    if revoked_event.is_set():
+                        with contextlib.suppress(Exception):
+                            await client_ws.close(
+                                code=1008, message=b"client token expired or revoked"
+                            )
                     break
             elif msg.type == web.WSMsgType.CLOSE:
                 # A real close frame: its code travels to the podium (§7.2

@@ -18,22 +18,42 @@ class ClientFlowGate:
 
     def __init__(self) -> None:
         self._active = True
-        self._lock = asyncio.Lock()
+        self._state_lock = asyncio.Lock()
+        self._operation_lock = asyncio.Lock()
+        self._operation: asyncio.Task[object] | None = None
 
     async def run(self, operation: CloseFlow) -> bool:
         """Run an operation while valid; return False after invalidation."""
-        async with self._lock:
-            if not self._active:
-                return False
-            await operation()
-            return True
+        async with self._operation_lock:
+            async with self._state_lock:
+                if not self._active:
+                    return False
+                task = asyncio.current_task()
+                assert task is not None
+                self._operation = task
+            try:
+                await operation()
+                return True
+            except asyncio.CancelledError:
+                async with self._state_lock:
+                    invalidated = not self._active
+                if invalidated:
+                    return False
+                raise
+            finally:
+                async with self._state_lock:
+                    if self._operation is task:
+                        self._operation = None
 
     async def invalidate(self, close: CloseFlow) -> None:
         """Prevent later operations, then close the active flow exactly once."""
-        async with self._lock:
+        async with self._state_lock:
             if not self._active:
                 return
             self._active = False
+            operation = self._operation
+            if operation is not None:
+                operation.cancel()
         await close()
 
 

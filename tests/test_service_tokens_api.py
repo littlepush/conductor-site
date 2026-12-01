@@ -7,7 +7,7 @@ import secrets
 
 import aiohttp
 import pytest
-from aiohttp import WSMsgType
+from aiohttp import WSMsgType, web
 from aiohttp.test_utils import TestClient
 
 from conductor_service.access import ClientFlowGate
@@ -324,6 +324,138 @@ async def test_pat_revocation_while_ws_data_waits_still_closes_with_1008(
         assert ws.close_code == 1008
     finally:
         allow_data.set()
+        await env.aclose()
+
+
+async def test_pat_revocation_cancels_a_blocked_http_tunnel_send(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = await ProxyEnv.create(client, with_bridge=False)
+    send_blocked = asyncio.Event()
+    allow_send = asyncio.Event()
+    original_send_frame = TunnelSession.send_frame
+
+    async def blocked_send_frame(self, header, data=b""):
+        if header["type"] == "request_start":
+            send_blocked.set()
+            await allow_send.wait()
+        await original_send_frame(self, header, data)
+
+    monkeypatch.setattr(TunnelSession, "send_frame", blocked_send_frame)
+    try:
+        status, issued = await create_client_token(client, env.pat, env.service_id)
+        assert status == 201
+        pending = asyncio.create_task(
+            client.get(env.url("/api/echo"), headers=bearer_headers(issued["client_token"]))
+        )
+        await asyncio.wait_for(send_blocked.wait(), 5)
+
+        revoked = await asyncio.wait_for(
+            client.delete("/api/conductor/app-tokens/current", headers=bearer_headers(env.pat)),
+            1,
+        )
+        assert revoked.status == 204
+        assert (await asyncio.wait_for(pending, 5)).status == 401
+        with pytest.raises(TimeoutError):
+            await env.tunnel.receive_until("request_start", timeout=0.2)
+    finally:
+        allow_send.set()
+        await env.aclose()
+
+
+async def test_pat_revocation_cancels_a_blocked_websocket_tunnel_send(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = await ProxyEnv.create(client)
+    send_blocked = asyncio.Event()
+    allow_send = asyncio.Event()
+    original_send_frame = TunnelSession.send_frame
+    try:
+        status, issued = await create_client_token(client, env.pat, env.service_id)
+        assert status == 201
+        ws = await client.ws_connect(
+            env.url("/ws/client"), headers=bearer_headers(issued["client_token"])
+        )
+
+        async def blocked_send_frame(self, header, data=b""):
+            if header["type"] == "ws_data":
+                send_blocked.set()
+                await allow_send.wait()
+            await original_send_frame(self, header, data)
+
+        monkeypatch.setattr(TunnelSession, "send_frame", blocked_send_frame)
+        await ws.send_str("must-not-forward")
+        await asyncio.wait_for(send_blocked.wait(), 5)
+
+        revoked = await asyncio.wait_for(
+            client.delete("/api/conductor/app-tokens/current", headers=bearer_headers(env.pat)),
+            1,
+        )
+        assert revoked.status == 204
+        close = await asyncio.wait_for(ws.receive(), 5)
+        assert close.type == WSMsgType.CLOSE
+        assert ws.close_code == 1008
+    finally:
+        allow_send.set()
+        await env.aclose()
+
+
+async def test_pat_revocation_cuts_a_finished_http_response_still_writing(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = await ProxyEnv.create(client, with_bridge=False)
+    write_blocked = asyncio.Event()
+    allow_write = asyncio.Event()
+    payload = b"queued-response-data"
+    original_write = web.StreamResponse.write
+
+    async def blocked_write(self, data):
+        if data == payload:
+            write_blocked.set()
+            await allow_write.wait()
+        return await original_write(self, data)
+
+    monkeypatch.setattr(web.StreamResponse, "write", blocked_write)
+    try:
+        status, issued = await create_client_token(client, env.pat, env.service_id)
+        assert status == 201
+        pending = asyncio.create_task(
+            client.get(env.url("/api/echo"), headers=bearer_headers(issued["client_token"]))
+        )
+        request_start, _data = await env.tunnel.receive_until("request_start")
+        await env.tunnel.receive_until("request_end")
+        flow_id = request_start["id"]
+        await env.tunnel.send_frame(
+            {
+                "v": 1,
+                "id": flow_id,
+                "type": "response_start",
+                "status": 200,
+                "headers": {"Content-Type": "application/octet-stream"},
+            }
+        )
+        response = await asyncio.wait_for(pending, 5)
+        assert response.status == 200
+        await env.tunnel.send_frame({"v": 1, "id": flow_id, "type": "response_data"}, payload)
+        await asyncio.wait_for(write_blocked.wait(), 5)
+        await env.tunnel.send_frame({"v": 1, "id": flow_id, "type": "response_end"})
+        for _ in range(100):
+            if client.app[KEY_TUNNELS][env.service_id].in_flight == 0:
+                break
+            await asyncio.sleep(0.01)
+        assert client.app[KEY_TUNNELS][env.service_id].in_flight == 0
+
+        revoked = await asyncio.wait_for(
+            client.delete("/api/conductor/app-tokens/current", headers=bearer_headers(env.pat)),
+            1,
+        )
+        assert revoked.status == 204
+        with pytest.raises(
+            (aiohttp.ClientPayloadError, aiohttp.ServerDisconnectedError, ConnectionError)
+        ):
+            await response.read()
+    finally:
+        allow_write.set()
         await env.aclose()
 
 
