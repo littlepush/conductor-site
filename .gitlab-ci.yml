@@ -13,3 +13,16 @@ include:
   - project: pushlab/conductor-shell
     ref: 417a31e9da36b57044f61c7f85fa489a6f508314
     file: /ci/candidate-combination.yml
+
+# Keyword override of the shared template job: a release merge request
+# carries no product change, so the combination preflight adds no signal
+# there, and the shell delivery later re-runs the full combination on the
+# recorded pins. Local keywords merge over the included job definition.
+candidate-combination:
+  variables:
+    # This delivery changes the site registration flow together with the
+    # connector, so the combination runs on the shell branch that records
+    # both candidate commits. Restore the main baseline after the pins land.
+    CANDIDATE_SHELL_REF: feat/stand-podium-site-login
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
