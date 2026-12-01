@@ -5,8 +5,8 @@ user opens ``verification_url`` in a signed-in browser, the confirmation page
 reads the device name via the user code (``device_info_ip``), approving moves
 the code from pending to approved (``device_approve_user``), and podium polls
 by device code (``device_poll_code`` / ``device_poll_ip``). The first
-approved poll consumes the code and creates the device and its one service
-in a single transaction; the raw device token exists only in that response.
+approved poll consumes the code and creates a personal access token in one
+transaction; the raw token exists only in that response.
 
 Usage examples (HTTP):
     POST /api/conductor/device-codes            {"device_name": "..."} -> 201
@@ -20,6 +20,7 @@ from __future__ import annotations
 from aiohttp import web
 
 from conductor_service.api.common import current_web_user, peer_ip
+from conductor_service.api.tokens import APP_TOKEN_DAYS
 from conductor_service.errors import (
     bad_request,
     conflict,
@@ -28,11 +29,11 @@ from conductor_service.errors import (
     too_many_requests,
     unauthorized,
 )
-from conductor_service.ids import format_epoch, new_uuid, now_epoch, now_ts
+from conductor_service.ids import SECONDS_PER_DAY, format_epoch, now_epoch, now_ts
 from conductor_service.keys import KEY_CONFIG, KEY_RATE_LIMITER, KEY_STORE
 from conductor_service.security import (
+    new_app_token,
     new_device_code,
-    new_device_token,
     new_user_code,
     sha256_digest,
 )
@@ -67,7 +68,7 @@ async def handle_create_device_code(request: web.Request) -> web.Response:
         expires_at=expires_at,
     )
     config = request.app[KEY_CONFIG]
-    return web.json_response(
+    response = web.json_response(
         {
             "device_code": device_code,
             "user_code": user_code,
@@ -77,6 +78,8 @@ async def handle_create_device_code(request: web.Request) -> web.Response:
         },
         status=201,
     )
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 async def handle_device_code_info(request: web.Request) -> web.Response:
@@ -139,28 +142,26 @@ async def handle_poll_device_code(request: web.Request) -> web.Response:
         return not_found(_POLL_UNKNOWN_MESSAGE)
     if code["status"] != "approved":
         return web.json_response({"status": "pending"}, status=200)
-    device_id = new_uuid()
-    service_id = new_uuid()
-    device_token = new_device_token()
+    token = new_app_token()
+    expires_at = format_epoch(now_epoch() + APP_TOKEN_DAYS * SECONDS_PER_DAY)
     consumed = await store.consume_device_code(
         code_hash=sha256_digest(device_code),
         now=now,
-        device_id=device_id,
-        device_token_hash=sha256_digest(device_token),
-        service_id=service_id,
-        created_at=now_ts(),
+        token_hash=sha256_digest(token),
+        token_expires_at=expires_at,
     )
     if consumed is None:
         # The code expired or lost its approved state between the read and
         # the transaction; the authorization has to be started again.
         return not_found(_POLL_UNKNOWN_MESSAGE)
-    return web.json_response(
+    response = web.json_response(
         {
             "status": "approved",
-            "account_email": consumed.account_email,
-            "device_id": consumed.device_id,
-            "service_id": consumed.service_id,
-            "device_token": device_token,
+            "token": token,
+            "expires_at": expires_at,
+            "user": {"id": consumed.user_id, "email": consumed.email},
         },
         status=200,
     )
+    response.headers["Cache-Control"] = "no-store"
+    return response

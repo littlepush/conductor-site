@@ -10,13 +10,15 @@ clients. Its public behavior is defined in [`docs/api.md`](docs/api.md).
   optional Google, GitHub and private OIDC browser sign-in. All successful
   website methods issue the same browser session cookie (`conductor_session`,
   HttpOnly / Secure / SameSite=Lax).
-- iOS app tokens (bearer, 30-day fixed expiry) issued by password or external
-  sign-in, plus their revocation.
+- Personal access tokens (bearer, 30-day fixed expiry) issued by password,
+  external sign-in, or approved Podium device login, plus their revocation.
 - Podium device authorization: device codes, user codes, browser approval,
-  one-time polling that creates the device and its single service.
+  and one-time polling that signs the Podium in without registering a service.
+- Service-specific credentials: repeatable Podium registration issues a
+  reverse token, while native clients receive one-hour client tokens.
 - Service listing per account (online status from live connections) and
   device removal with immediate connection teardown.
-- The outbound podium connection endpoint (`/connect/v1`, device-token
+- The outbound podium connection endpoint (`/connect/v1`, reverse-token
   authenticated) and the HTTP / WebSocket service proxy under
   `/p/{service_id}/...`, serving the same musical build as podium's local
   `/web/`.
@@ -30,6 +32,22 @@ The authoritative protocol for every endpoint, the database shape and the
 proxy/tunnel wire contract is [docs/api.md](docs/api.md). The Podium management
 API and connector documentation remain in the separate conductor product
 repository under `podium/docs/`.
+
+## Access roles and credentials
+
+Site serves three kinds of access without sharing one bearer credential across
+their different purposes:
+
+| Accessor | Sign-in result | Service access |
+|---|---|---|
+| Website browser | A seven-day website session cookie after password, Google, GitHub, or configured OIDC sign-in | The same cookie can open services owned by the signed-in account. Browser WebSockets and modifying requests must also satisfy the same-origin checks. |
+| Podium | A 30-day PAT after browser approval of a five-minute device code | The PAT registers this Podium and receives a reverse token. Only the reverse token can open `/connect/v1`; replacing it keeps the same device and service IDs. |
+| Native client, including C Major | A 30-day PAT after password or external App sign-in | The PAT lists services and requests a one-hour client token for one selected service. Only that client token is accepted by the bearer-authenticated proxy. |
+
+Revoking a PAT immediately removes its client tokens and closes the HTTP and
+WebSocket flows that use them. Deleting a Podium device also removes its
+service and client tokens, closes their active flows, and disconnects the
+reverse tunnel.
 
 ## Site pages
 
@@ -77,8 +95,8 @@ the `public` schema as follows:
 
 | Database state | Startup behavior |
 |---|---|
-| None of the eleven service table names exist | Create all tables and indexes, write `meta('schema_version', '2')`, and commit. |
-| All eleven names are ordinary tables and the version is `2` | Use the existing schema. |
+| None of the twelve service table names exist | Create all tables and indexes, write `meta('schema_version', '3')`, and commit. |
+| All twelve names are ordinary tables and the version is `3` | Use the existing schema. |
 | Any service table is missing, has the wrong object type, or has a missing or unsupported version | Stop before opening the listener. |
 | Connection or schema creation fails | Roll back the transaction and stop. |
 
@@ -86,10 +104,12 @@ The release database migration job applies the ordered SQL files under
 `database/changes/` before starting the new service version. In particular,
 `20261201_0002_app_login_codes.sql` upgrades schema version 1 to version 2 by
 adding the App request fields, the one-time-code table, and its expiry index.
+`20261201_0003_service_tokens.sql` upgrades version 2 to version 3 by adding
+registration-key digests and the service-specific client-token table.
 The service verifies an existing schema but does not modify it during startup.
 
 This repository has no SQLite import path. The first PostgreSQL deployment
-starts with an empty database. Existing website sessions, account tokens,
+starts with an empty database. Existing website sessions, personal access tokens,
 device authorizations and registered services are not copied from the former
 SQLite database. Users must register or sign in again, iOS clients must sign
 in again, and each Podium must complete device authorization again. The new
@@ -106,8 +126,8 @@ uv sync --locked
 ```
 
 Create an empty PostgreSQL database, set its connection URL, and start the
-service. The first service start creates the eleven tables and records schema
-version `2`; no separate schema command is required:
+service. The first service start creates the twelve tables and records schema
+version `3`; no separate schema command is required:
 
 ```bash
 createdb conductor_site
@@ -247,7 +267,8 @@ document §4–§7). The endpoint groups in brief:
   `POST /logout`, `GET /me`, `GET /services`, `POST /app-tokens`,
   `POST /app-tokens/exchange`, `DELETE /app-tokens/current`, `POST /device-codes`,
   `GET /device-codes/{user_code}`, `POST /device-codes/approve`,
-  `POST /device-codes/poll`, `DELETE /devices/{device_id}`;
+  `POST /device-codes/poll`, `POST /reverse-tokens`,
+  `POST /services/{service_id}/client-tokens`, `DELETE /devices/{device_id}`;
 - external browser sign-in under `/api/conductor/auth/*`: `GET /providers`,
   `POST /{provider}/start`, `GET /{provider}/callback`;
 - the proxied service paths `/p/{service_id}/web/`, `/p/{service_id}/api/...`,

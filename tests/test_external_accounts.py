@@ -1,4 +1,4 @@
-"""External identity account tests for the schema version 2 transaction."""
+"""External identity account tests for the current schema transaction."""
 
 from __future__ import annotations
 

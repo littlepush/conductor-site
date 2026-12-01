@@ -207,7 +207,7 @@ async def test_same_device_code_is_consumed_once(
     concurrent_clients: tuple[TestClient, TestClient],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Concurrent HTTP polls return one device token from one approved code."""
+    """Concurrent HTTP polls return one account token from one approved code."""
     first, second = concurrent_clients
     first_store, _second_store = _stores(concurrent_clients)
     user_id = new_uuid()
@@ -263,15 +263,17 @@ async def test_same_device_code_is_consumed_once(
     issued = [body for status, body in results if status == 200]
     assert len(issued) == 1
     assert issued[0]["status"] == "approved"
-    assert issued[0]["device_token"]
+    assert issued[0]["token"]
+    assert issued[0]["user"] == {"id": user_id, "email": "device-owner@example.com"}
     rejected = next(body for status, body in results if status == 404)
     assert rejected["error"]["code"] == "not_found"
     counts = await first.app[KEY_DB].pool.fetchrow(
         "SELECT (SELECT COUNT(*) FROM device_codes) AS codes,"
+        " (SELECT COUNT(*) FROM app_tokens) AS tokens,"
         " (SELECT COUNT(*) FROM devices) AS devices,"
         " (SELECT COUNT(*) FROM services) AS services"
     )
-    assert dict(counts) == {"codes": 0, "devices": 1, "services": 1}
+    assert dict(counts) == {"codes": 0, "tokens": 1, "devices": 0, "services": 0}
 
 
 @pytest.mark.asyncio
@@ -421,10 +423,10 @@ async def test_rate_limit_boundary_allows_exact_limit(
 
 
 @pytest.mark.asyncio
-async def test_service_insert_failure_rolls_back_device_and_code(
+async def test_account_token_insert_failure_keeps_the_device_code(
     concurrent_clients: tuple[TestClient, TestClient],
 ) -> None:
-    """A service insert failure keeps its code and removes its attempted device."""
+    """An account token insert failure keeps the approved device code."""
     store, _other_store = _stores(concurrent_clients)
     user_id = new_uuid()
     created_at = now_ts()
@@ -453,10 +455,8 @@ async def test_service_insert_failure_rolls_back_device_and_code(
     consumed = await store.consume_device_code(
         code_hash=first_code_hash,
         now=created_at,
-        device_id="existing-device",
-        device_token_hash=sha256_digest("existing-token"),
-        service_id="existing-service",
-        created_at=created_at,
+        token_hash=sha256_digest("existing-token"),
+        token_expires_at="2999-12-01T00:00:00.000Z",
     )
     assert consumed is not None
 
@@ -465,10 +465,8 @@ async def test_service_insert_failure_rolls_back_device_and_code(
         await store.consume_device_code(
             code_hash=second_code_hash,
             now=created_at,
-            device_id="rolled-back-device",
-            device_token_hash=sha256_digest("rolled-back-token"),
-            service_id="existing-service",
-            created_at=created_at,
+            token_hash=sha256_digest("existing-token"),
+            token_expires_at="2999-12-01T00:00:00.000Z",
         )
 
     database = concurrent_clients[0].app[KEY_DB].pool
@@ -477,11 +475,9 @@ async def test_service_insert_failure_rolls_back_device_and_code(
     )
     assert code is not None
     assert dict(code) == {"status": "approved", "user_id": user_id}
-    assert (
-        await database.fetchval("SELECT COUNT(*) FROM devices WHERE id = 'rolled-back-device'") == 0
-    )
     counts = await database.fetchrow(
-        "SELECT (SELECT COUNT(*) FROM devices) AS devices,"
+        "SELECT (SELECT COUNT(*) FROM app_tokens) AS tokens,"
+        " (SELECT COUNT(*) FROM devices) AS devices,"
         " (SELECT COUNT(*) FROM services) AS services"
     )
-    assert dict(counts) == {"devices": 1, "services": 1}
+    assert dict(counts) == {"tokens": 1, "devices": 0, "services": 0}

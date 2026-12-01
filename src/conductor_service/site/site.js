@@ -647,7 +647,9 @@ async function initServicesPage() {
 /* ---- device authorization (S4.4) ---- */
 
 async function initActivatePage() {
+  const accountEmail = document.getElementById("account-email");
   const deviceName = document.getElementById("device-name");
+  const userCodeValue = document.getElementById("user-code");
   const deviceError = document.getElementById("device-error");
   const buttons = document.getElementById("approve-buttons");
   const success = document.getElementById("approve-success");
@@ -666,7 +668,9 @@ async function initActivatePage() {
 
   const userCode = new URLSearchParams(window.location.search).get("code");
   const showFatal = (message) => {
+    accountEmail.textContent = "—";
     deviceName.textContent = "—";
+    userCodeValue.textContent = "—";
     deviceError.textContent = message;
     deviceError.hidden = false;
     buttons.replaceChildren(document.getElementById("cancel").cloneNode(true));
@@ -683,6 +687,8 @@ async function initActivatePage() {
     goToLogin();
     return;
   }
+  accountEmail.textContent = me.body.user.email;
+  userCodeValue.textContent = userCode;
 
   const info = await api(`/api/conductor/device-codes/${encodeURIComponent(userCode)}`);
   if (info.status === 401) {
@@ -705,7 +711,7 @@ async function initActivatePage() {
         user_code: userCode,
       });
       if (status === 204) {
-        success.textContent = "Device authorized. You can close this page.";
+        success.textContent = "Podium can now finish signing in. You can close this page.";
         success.hidden = false;
         buttons.hidden = true;
         return;

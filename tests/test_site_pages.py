@@ -12,7 +12,7 @@ PAGE_EXPECTS = {
     "/login": "Sign in",
     "/register": "Create account",
     "/services": "Services",
-    "/activate": "Authorize device",
+    "/activate": "Sign in Podium",
 }
 
 
@@ -64,6 +64,10 @@ def test_signed_in_pages_include_mobile_layout_contract() -> None:
     assert 'id="services-note" hidden' in services
     assert "<br" not in services
     assert 'name="viewport" content="width=device-width, initial-scale=1.0"' in activate
+    assert 'id="account-email"' in activate
+    assert 'id="device-name"' in activate
+    assert 'id="user-code"' in activate
+    assert "Allow this Podium to sign in as you" in activate
     assert "@media (max-width: 1023px)" in css
     assert 'body[data-page="services"] .topbar' in css
     assert "min-height: var(--space-44)" in css

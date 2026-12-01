@@ -1,12 +1,12 @@
 """The client-facing proxy entry points (design doc §4, §7).
 
-`/connect/v1` authenticates a podium device token, performs the hello/ready
+`/connect/v1` authenticates a podium reverse token, performs the hello/ready
 handshake, registers the tunnel in presence and the tunnel registry, and
 pumps frames until the connection ends (a replacement connection for the
 same service closes the previous one).
 
 The `/p/{service_id}/...` routes answer the signed-in account (session
-cookie or iOS bearer token) and forward exactly the paths of §4:
+Cookie or service-specific client token) and forward exactly the paths of §4:
 
 - `/p/{id}` redirects to `/p/{id}/web/`; unknown or foreign services answer
   404 everywhere else so one account cannot discover another's services;
@@ -31,16 +31,19 @@ import asyncio
 import contextlib
 import logging
 import time
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 import asyncpg
 from aiohttp import web
 
+from conductor_service.access import KEY_CLIENT_FLOWS, KEY_DEVICE_LOCKS, ClientFlowGate
 from conductor_service.api.common import (
     SESSION_COOKIE_NAME,
-    bearer_device,
-    current_web_or_bearer_user,
+    bearer_reverse_device,
+    bearer_token,
+    current_web_user,
 )
 from conductor_service.config import same_origin
 from conductor_service.errors import error_response, forbidden, not_found, unauthorized
@@ -58,6 +61,7 @@ from conductor_service.proxy.protocol import (
     validate_local_http_path,
 )
 from conductor_service.proxy.tunnel import KEY_TUNNELS, TunnelSession
+from conductor_service.security import sha256_digest
 
 logger = logging.getLogger(__name__)
 
@@ -66,12 +70,23 @@ REQUEST_CHUNK_BYTES = 1024 * 1024
 # Frame headroom over the announced WebSocket message limit (header + JSON),
 # mirroring what the podium connector dials the tunnel with.
 WS_MESSAGE_HEADROOM_BYTES = 64 * 1024
+CANCEL_FRAME_TIMEOUT_SECONDS = 1.0
 
 SERVICE_PREFIX = "/p/"
 
 
 class LocationRewriteError(Exception):
     """The upstream Location cannot be expressed under the service prefix (§7.2: 502)."""
+
+
+@dataclass(frozen=True)
+class ClientGrant:
+    """The validated client token attached to one proxy request."""
+
+    token_hash: bytes
+    pat_hash: bytes
+    service_id: str
+    expires_at: str
 
 
 # ---- route registration ------------------------------------------------------
@@ -98,20 +113,51 @@ def register_proxy_routes(app: web.Application) -> None:
 
 async def _resolve_service(
     request: web.Request,
-) -> tuple[asyncpg.Record | None, web.Response | None]:
+) -> tuple[asyncpg.Record | None, ClientGrant | None, web.Response | None]:
     """The signed-in account's own service row, or the error response to return.
 
     Authentication comes first (401 without credentials); a service that
     does not exist or belongs to another account answers 404, so accounts
     cannot probe each other's service ids (design doc §4).
     """
-    user = await current_web_or_bearer_user(request)
+    store = request.app[KEY_STORE]
+    requested_service_id = request.match_info["service_id"]
+    if "Authorization" in request.headers:
+        raw_token = bearer_token(request)
+        if raw_token is None:
+            return None, None, _proxy_unauthorized()
+        token_hash = sha256_digest(raw_token)
+        credential = await store.get_client_token(token_hash, now_ts())
+        if credential is None:
+            return None, None, _proxy_unauthorized()
+        if credential["service_id"] != requested_service_id:
+            return None, None, not_found("service not found")
+        service = await store.get_service(requested_service_id)
+        if service is None:
+            return None, None, not_found("service not found")
+        return (
+            service,
+            ClientGrant(
+                token_hash=token_hash,
+                pat_hash=bytes(credential["pat_hash"]),
+                service_id=credential["service_id"],
+                expires_at=credential["expires_at"],
+            ),
+            None,
+        )
+    user = await current_web_user(request)
     if user is None:
-        return None, unauthorized()
-    service = await request.app[KEY_STORE].get_service(request.match_info["service_id"])
+        return None, None, unauthorized()
+    service = await store.get_service(requested_service_id)
     if service is None or service["user_id"] != user["id"]:
-        return None, not_found("service not found")
-    return service, None
+        return None, None, not_found("service not found")
+    return service, None, None
+
+
+def _proxy_unauthorized() -> web.Response:
+    response = unauthorized("a valid client token is required")
+    response.headers["WWW-Authenticate"] = 'Bearer realm="conductor-proxy"'
+    return response
 
 
 def _tunnel_for(request: web.Request, service_id: str) -> TunnelSession | None:
@@ -122,7 +168,7 @@ def _tunnel_for(request: web.Request, service_id: str) -> TunnelSession | None:
 def _ws_origin_allowed(request: web.Request) -> bool:
     """§4: a browser WebSocket handshake (session cookie) must originate from the site."""
     if not request.cookies.get(SESSION_COOKIE_NAME):
-        return True  # iOS and other native clients authenticate with a bearer token
+        return True  # native clients authenticate with a client token
     origin = request.headers.get("Origin")
     return origin is not None and same_origin(origin, request.app[KEY_CONFIG].public_url)
 
@@ -179,14 +225,32 @@ def _abort_client_response(request: web.Request) -> None:
             transport.abort()
 
 
+def _schedule_cancel_frame(session: TunnelSession, flow_id: str) -> None:
+    """Ask Podium to stop a flow without delaying credential invalidation."""
+
+    async def send() -> None:
+        try:
+            await asyncio.wait_for(
+                session.send_cancel_frame(flow_id, "client_disconnected"),
+                CANCEL_FRAME_TIMEOUT_SECONDS,
+            )
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+
+    asyncio.create_task(send())
+
+
 # ---- the /connect/v1 tunnel endpoint -----------------------------------------
 
 
 async def handle_connect(request: web.Request) -> web.StreamResponse:
-    """WS /connect/v1: the podium's outbound tunnel with device-token auth (§7.1)."""
-    device = await bearer_device(request)
+    """WS /connect/v1: the podium's outbound tunnel with reverse-token auth (§7.1)."""
+    raw_token = bearer_token(request)
+    device = await bearer_reverse_device(request)
     if device is None:
-        return unauthorized("a valid device token is required")
+        return unauthorized("a valid reverse token is required")
     store = request.app[KEY_STORE]
     service = await store.get_service_by_device(device["id"])
     if service is None:
@@ -214,14 +278,28 @@ async def handle_connect(request: web.Request) -> web.StreamResponse:
         return ws
     session.websocket_max_message_bytes = announced
 
-    replaced = request.app[KEY_PRESENCE].mark_online(service_id, ws)
-    request.app[KEY_TUNNELS][service_id] = session
-    await store.touch_service_last_seen(service_id, now_ts())
-    if replaced is not None and not replaced.closed:
-        # §7.1: a new connection for the same service replaces the old one;
-        # the old session's cleanup aborts its in-flight requests.
-        with contextlib.suppress(Exception):
-            await replaced.close()
+    async with request.app[KEY_DEVICE_LOCKS].hold(device["id"]):
+        current = await store.get_device_by_token_hash(sha256_digest(raw_token or ""))
+        current_service = (
+            await store.get_service_by_device(device["id"]) if current is not None else None
+        )
+        if (
+            current is None
+            or current["id"] != device["id"]
+            or current_service is None
+            or current_service["id"] != service_id
+        ):
+            with contextlib.suppress(Exception):
+                await ws.close(code=1008, message=b"reverse token revoked")
+            return ws
+        replaced = request.app[KEY_PRESENCE].mark_online(service_id, ws)
+        request.app[KEY_TUNNELS][service_id] = session
+        await store.touch_service_last_seen(service_id, now_ts())
+        if replaced is not None and not replaced.closed:
+            # §7.1: a new connection for the same service replaces the old one;
+            # the old session's cleanup aborts its in-flight requests.
+            with contextlib.suppress(Exception):
+                await replaced.close()
     logger.info("service %s connected through the tunnel", service_id)
     try:
         await session.run()
@@ -244,7 +322,7 @@ async def handle_service_root(request: web.Request) -> web.Response:
     unknown or foreign service answers 404 (design doc §4), so the entry
     point cannot probe service ids either.
     """
-    service, error = await _resolve_service(request)
+    service, _grant, error = await _resolve_service(request)
     if error is not None:
         return error
     raise web.HTTPFound(f"{SERVICE_PREFIX}{service['id']}/web/")
@@ -258,7 +336,7 @@ async def handle_service_web_root(request: web.Request) -> web.Response:
     (the assets would resolve one level too high); it redirects like the
     documented entry point instead (design doc §4).
     """
-    service, error = await _resolve_service(request)
+    service, _grant, error = await _resolve_service(request)
     if error is not None:
         return error
     raise web.HTTPFound(f"{SERVICE_PREFIX}{service['id']}/web/")
@@ -304,7 +382,9 @@ async def handle_proxy_other(request: web.Request) -> web.Response:
 
 async def _proxy_http(request: web.Request, frame_path: str) -> web.StreamResponse:
     """Forward one HTTP exchange over the service's tunnel (design doc §7.2)."""
-    service, error = await _resolve_service(request)
+    handler_task = asyncio.current_task()
+    assert handler_task is not None
+    service, grant, error = await _resolve_service(request)
     if error is not None:
         return error
     service_id = service["id"]
@@ -318,7 +398,39 @@ async def _proxy_http(request: web.Request, frame_path: str) -> web.StreamRespon
 
     query = strip_token_query(request.query_string)
     flow = session.open_http_flow()
-    try:
+    gate = ClientFlowGate() if grant is not None else None
+    forwarding_started = False
+    registry_id: int | None = None
+    if grant is not None:
+
+        async def close_for_invalid_token() -> None:
+            response_complete = flow.finished
+            if not response_complete:
+                flow.mark_dead()
+            session.retire_flow(flow)
+            if forwarding_started and not response_complete:
+                _schedule_cancel_frame(session, flow.flow_id)
+            if flow.response_started:
+                _abort_client_response(request)
+                handler_task.cancel()
+
+        async def invalidate_flow() -> None:
+            assert gate is not None
+            await gate.invalidate(close_for_invalid_token)
+
+        registry_id = await request.app[KEY_CLIENT_FLOWS].register(
+            token_hash=grant.token_hash,
+            pat_hash=grant.pat_hash,
+            service_id=grant.service_id,
+            expires_at=grant.expires_at,
+            close=invalidate_flow,
+        )
+        if not await request.app[KEY_STORE].client_token_is_valid(grant.token_hash, now_ts()):
+            await request.app[KEY_CLIENT_FLOWS].disconnect_token(grant.token_hash)
+            return _proxy_unauthorized()
+
+    async def send_request_start() -> None:
+        nonlocal forwarding_started
         await session.send_frame(
             {
                 "v": PROTOCOL_VERSION,
@@ -330,16 +442,27 @@ async def _proxy_http(request: web.Request, frame_path: str) -> web.StreamRespon
                 "headers": _request_start_headers(request),
             }
         )
+        forwarding_started = True
+
+    try:
+        if gate is None:
+            await send_request_start()
+        elif not await gate.run(send_request_start):
+            return _proxy_unauthorized()
     except Exception:
         # The tunnel died between the presence check and the first frame.
         session.retire_flow(flow)
+        if registry_id is not None:
+            await request.app[KEY_CLIENT_FLOWS].unregister(registry_id)
         return error_response(503, "service_offline", "the service connection was lost")
     # Started only after request_start is out: the podium rejects body
     # frames for an id it has not seen yet.
-    producer = asyncio.create_task(_pump_request_body(request, session, flow))
+    producer = asyncio.create_task(_pump_request_body(request, session, flow, gate))
     try:
         return await _consume_response(request, session, flow, service_id)
     finally:
+        if registry_id is not None:
+            await request.app[KEY_CLIENT_FLOWS].unregister(registry_id)
         producer.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await producer
@@ -350,7 +473,12 @@ async def _proxy_http(request: web.Request, frame_path: str) -> web.StreamRespon
                 await session.send_cancel(flow, "client_disconnected")
 
 
-async def _pump_request_body(request: web.Request, session: TunnelSession, flow: Any) -> None:
+async def _pump_request_body(
+    request: web.Request,
+    session: TunnelSession,
+    flow: Any,
+    gate: ClientFlowGate | None,
+) -> None:
     """Stream the client request body as request_data frames, then request_end (§7.2).
 
     The request-body stage timer (§7.2: 120 s without a new chunk) is armed
@@ -371,13 +499,30 @@ async def _pump_request_body(request: web.Request, session: TunnelSession, flow:
                 break
             if flow.finished:
                 return  # the response already came back; no need to upload more
-            await session.send_frame(
-                {"v": PROTOCOL_VERSION, "id": flow.flow_id, "type": "request_data"}, chunk
-            )
+
+            async def send_data(data: bytes = chunk) -> None:
+                await session.send_frame(
+                    {"v": PROTOCOL_VERSION, "id": flow.flow_id, "type": "request_data"},
+                    data,
+                )
+
+            if gate is None:
+                await send_data()
+            elif not await gate.run(send_data):
+                return
             stage_deadline = time.monotonic() + tunnel_module.STAGE_TIMEOUT_SECONDS
         if flow.finished:
             return
-        await session.send_frame({"v": PROTOCOL_VERSION, "id": flow.flow_id, "type": "request_end"})
+
+        async def send_end() -> None:
+            await session.send_frame(
+                {"v": PROTOCOL_VERSION, "id": flow.flow_id, "type": "request_end"}
+            )
+
+        if gate is None:
+            await send_end()
+        elif not await gate.run(send_end):
+            return
         flow.deadline = (
             time.monotonic() + tunnel_module.STAGE_TIMEOUT_SECONDS
         )  # arm the response_start wait
@@ -513,7 +658,9 @@ async def _consume_response(
 
 async def _proxy_ws(request: web.Request, local_path: str) -> web.StreamResponse:
     """Forward a client WebSocket over the service's tunnel (design doc §7.2)."""
-    service, error = await _resolve_service(request)
+    handler_task = asyncio.current_task()
+    assert handler_task is not None
+    service, grant, error = await _resolve_service(request)
     if error is not None:
         return error
     service_id = service["id"]
@@ -530,7 +677,41 @@ async def _proxy_ws(request: web.Request, local_path: str) -> web.StreamResponse
     announced = session.websocket_max_message_bytes
     offered = request.headers.getall("Sec-WebSocket-Protocol", [])
     flow = session.open_ws_flow()
-    try:
+    gate = ClientFlowGate() if grant is not None else None
+    forwarding_started = False
+    revoked_event = asyncio.Event()
+    registry_id: int | None = None
+    if grant is not None:
+
+        async def close_for_invalid_token() -> None:
+            if flow.finished:
+                return
+            flow.finished = True
+            flow.resolve_failed("client_token_invalid", "client token expired or revoked")
+            session.retire_flow(flow)
+            revoked_event.set()
+            if flow.client_ws is not None and flow.client_ws.prepared:
+                handler_task.cancel()
+            if forwarding_started:
+                _schedule_cancel_frame(session, flow.flow_id)
+
+        async def invalidate_flow() -> None:
+            assert gate is not None
+            await gate.invalidate(close_for_invalid_token)
+
+        registry_id = await request.app[KEY_CLIENT_FLOWS].register(
+            token_hash=grant.token_hash,
+            pat_hash=grant.pat_hash,
+            service_id=grant.service_id,
+            expires_at=grant.expires_at,
+            close=invalidate_flow,
+        )
+        if not await request.app[KEY_STORE].client_token_is_valid(grant.token_hash, now_ts()):
+            await request.app[KEY_CLIENT_FLOWS].disconnect_token(grant.token_hash)
+            return _proxy_unauthorized()
+
+    async def send_ws_open() -> None:
+        nonlocal forwarding_started
         await session.send_frame(
             {
                 "v": PROTOCOL_VERSION,
@@ -542,8 +723,17 @@ async def _proxy_ws(request: web.Request, local_path: str) -> web.StreamResponse
                 "headers": {"Sec-WebSocket-Protocol": offered} if offered else {},
             }
         )
+        forwarding_started = True
+
+    try:
+        if gate is None:
+            await send_ws_open()
+        elif not await gate.run(send_ws_open):
+            return _proxy_unauthorized()
     except Exception:
         session.retire_flow(flow)
+        if registry_id is not None:
+            await request.app[KEY_CLIENT_FLOWS].unregister(registry_id)
         return error_response(503, "service_offline", "the service connection was lost")
     try:
         outcome = await flow.wait_handshake()
@@ -551,13 +741,21 @@ async def _proxy_ws(request: web.Request, local_path: str) -> web.StreamResponse
         # §7.2: 20 s after ws_open without ws_ready the handshake answers 504.
         with contextlib.suppress(Exception):
             await session.send_cancel(flow, "upstream_timeout")
+        if registry_id is not None:
+            await request.app[KEY_CLIENT_FLOWS].unregister(registry_id)
         return error_response(
             504,
             "upstream_timeout",
             "the service did not complete the websocket handshake in time",
         )
     if outcome[0] == "failed":
+        if outcome[1] == "client_token_invalid":
+            if registry_id is not None:
+                await request.app[KEY_CLIENT_FLOWS].unregister(registry_id)
+            return _proxy_unauthorized()
         status, code, message = frame_error_response(outcome[1], outcome[2])
+        if registry_id is not None:
+            await request.app[KEY_CLIENT_FLOWS].unregister(registry_id)
         return error_response(status, code, message)
     subprotocol = outcome[1]
     if subprotocol is not None and subprotocol not in _offered_protocols(offered):
@@ -572,10 +770,14 @@ async def _proxy_ws(request: web.Request, local_path: str) -> web.StreamResponse
         max_msg_size=(announced + WS_MESSAGE_HEADROOM_BYTES) if announced is not None else 0,
         protocols=(subprotocol,) if subprotocol else (),
     )
-    await client_ws.prepare(request)
     flow.client_ws = client_ws
-    flow.handshake_done = True
     try:
+        if revoked_event.is_set():
+            raise asyncio.CancelledError
+        await client_ws.prepare(request)
+        flow.handshake_done = True
+        if revoked_event.is_set():
+            raise asyncio.CancelledError
         # receive() instead of `async for`: aiohttp's iterator swallows the
         # CLOSE message (StopAsyncIteration), which would hide the close
         # code the client used (§7.2 keeps close codes).
@@ -594,39 +796,71 @@ async def _proxy_ws(request: web.Request, local_path: str) -> web.StreamResponse
                     break
                 if flow.finished:
                     break
-                await session.send_frame(
-                    {
-                        "v": PROTOCOL_VERSION,
-                        "id": flow.flow_id,
-                        "type": "ws_data",
-                        "opcode": "text" if msg.type == web.WSMsgType.TEXT else "binary",
-                        "direction": "to_podium",
-                    },
-                    payload,
-                )
+
+                opcode = "text" if msg.type == web.WSMsgType.TEXT else "binary"
+
+                async def send_ws_data(data: bytes = payload, message_opcode: str = opcode) -> None:
+                    await session.send_frame(
+                        {
+                            "v": PROTOCOL_VERSION,
+                            "id": flow.flow_id,
+                            "type": "ws_data",
+                            "opcode": message_opcode,
+                            "direction": "to_podium",
+                        },
+                        data,
+                    )
+
+                if gate is None:
+                    await send_ws_data()
+                elif not await gate.run(send_ws_data):
+                    if revoked_event.is_set():
+                        with contextlib.suppress(Exception):
+                            await client_ws.close(
+                                code=1008, message=b"client token expired or revoked"
+                            )
+                    break
             elif msg.type == web.WSMsgType.CLOSE:
                 # A real close frame: its code travels to the podium (§7.2
                 # keeps close codes). Codes without meaning on the wire
                 # (none given / abnormal) and flows the podium already
                 # ended fall back to cancel; abrupt drops use cancel too.
                 if isinstance(msg.data, int) and msg.data not in (1005, 1006) and not flow.finished:
-                    with contextlib.suppress(Exception):
+
+                    async def send_ws_close(
+                        code: int = msg.data, reason: str = msg.extra or ""
+                    ) -> None:
                         await session.send_frame(
                             {
                                 "v": PROTOCOL_VERSION,
                                 "id": flow.flow_id,
                                 "type": "ws_close",
-                                "code": msg.data,
-                                "reason": msg.extra or "",
+                                "code": code,
+                                "reason": reason,
                             }
                         )
-                        flow.finished = True
-                        session.retire_flow(flow)
+
+                    with contextlib.suppress(Exception):
+                        sent = (
+                            await send_ws_close() if gate is None else await gate.run(send_ws_close)
+                        )
+                        if sent is not False:
+                            flow.finished = True
+                            session.retire_flow(flow)
                 break
             elif msg.type in (web.WSMsgType.CLOSING, web.WSMsgType.CLOSED, web.WSMsgType.ERROR):
                 break
             # PING/PONG are answered or swallowed by aiohttp (autoping).
+    except asyncio.CancelledError:
+        if not revoked_event.is_set():
+            raise
+        if not client_ws.prepared:
+            return _proxy_unauthorized()
+        with contextlib.suppress(Exception):
+            await client_ws.close(code=1008, message=b"client token expired or revoked")
     finally:
+        if registry_id is not None:
+            await request.app[KEY_CLIENT_FLOWS].unregister(registry_id)
         if not flow.finished:
             with contextlib.suppress(Exception):
                 await session.send_cancel(flow, "client_disconnected")

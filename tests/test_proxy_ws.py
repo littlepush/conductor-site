@@ -14,7 +14,13 @@ import pytest
 from aiohttp import WSMsgType, WSServerHandshakeError
 from aiohttp.test_utils import TestClient
 
-from helpers import PUBLIC_URL, bearer_headers, cookie_headers, register_user
+from helpers import (
+    PUBLIC_URL,
+    bearer_headers,
+    cookie_headers,
+    create_client_token,
+    register_user,
+)
 from proxy_fakes import ProxyEnv
 
 pytestmark = pytest.mark.asyncio
@@ -96,8 +102,12 @@ async def test_ws_browser_handshake_requires_site_origin(client: TestClient) -> 
             "/api/conductor/app-tokens",
             json={"email": "user@example.com", "password": "correct-horse-battery"},
         )
-        token = (await response.json())["token"]
-        ws2 = await client.ws_connect(env.url("/ws/terminal"), headers=bearer_headers(token))
+        pat = (await response.json())["token"]
+        issue_status, issue_body = await create_client_token(client, pat, env.service_id)
+        assert issue_status == 201
+        ws2 = await client.ws_connect(
+            env.url("/ws/terminal"), headers=bearer_headers(issue_body["client_token"])
+        )
         await ws2.send_str("ho")
         assert (await ws2.receive()).data == "echo:ho"
         await ws2.close()
@@ -212,6 +222,27 @@ async def test_client_initiated_close_code_propagates(client: TestClient) -> Non
                 break
             await asyncio.sleep(0.02)
         assert env.podium.ws_close_codes and env.podium.ws_close_codes[-1] == 4400
+    finally:
+        await env.aclose()
+
+
+async def test_client_token_close_code_propagates(client: TestClient) -> None:
+    """A service client token keeps the close code while its flow is registered."""
+    env = await ProxyEnv.create(client)
+    try:
+        issue_status, issue_body = await create_client_token(client, env.pat, env.service_id)
+        assert issue_status == 201
+        ws = await client.ws_connect(
+            env.url("/ws/client"), headers=bearer_headers(issue_body["client_token"])
+        )
+        await ws.send_str("keep")
+        assert (await ws.receive()).data == "echo:keep"
+        await ws.close(code=4401, message=b"client token done")
+        for _ in range(100):
+            if env.podium.ws_close_codes:
+                break
+            await asyncio.sleep(0.02)
+        assert env.podium.ws_close_codes and env.podium.ws_close_codes[-1] == 4401
     finally:
         await env.aclose()
 

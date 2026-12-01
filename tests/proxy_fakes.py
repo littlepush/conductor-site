@@ -39,7 +39,8 @@ from conductor_service.proxy.protocol import (
     decode_frame,
     encode_frame,
 )
-from helpers import register_user, run_device_authorization
+from conductor_service.proxy.tunnel import KEY_TUNNELS
+from helpers import authorize_and_register_reverse, register_user
 
 # Frame size one request_data / response_data frame carries at most (§7.2).
 BRIDGE_CHUNK_BYTES = 1024 * 1024
@@ -141,13 +142,13 @@ class FakeTunnelClient:
     def __init__(
         self,
         client: TestClient,
-        device_token: str,
+        reverse_token: str,
         *,
         max_message_bytes: int | None = None,
         ping_interval: float | None = 20.0,
     ) -> None:
         self._client = client
-        self._device_token = device_token
+        self._reverse_token = reverse_token
         self.max_message_bytes = max_message_bytes
         self.ping_interval = ping_interval
         self.service_id: str | None = None
@@ -157,7 +158,7 @@ class FakeTunnelClient:
     async def connect(self, *, hello_max: int | None | object = "same") -> str:
         """Dial the tunnel, send hello and wait for ready; returns the service id."""
         hello_value = self.max_message_bytes if hello_max == "same" else hello_max
-        headers = {"Authorization": f"Bearer {self._device_token}"}
+        headers = {"Authorization": f"Bearer {self._reverse_token}"}
         self.ws = await self._client.ws_connect("/connect/v1", headers=headers, autoping=True)
         await self.send_frame(
             {
@@ -560,7 +561,8 @@ class ProxyEnv:
         podium: FakeLocalPodium,
         bridge: LocalBridge | None,
         service_id: str,
-        device_token: str,
+        reverse_token: str,
+        pat: str,
     ) -> None:
         self.client = client
         self.cookie = cookie
@@ -568,7 +570,8 @@ class ProxyEnv:
         self.podium = podium
         self.bridge = bridge
         self.service_id = service_id
-        self.device_token = device_token
+        self.reverse_token = reverse_token
+        self.pat = pat
 
     @classmethod
     async def create(
@@ -583,21 +586,36 @@ class ProxyEnv:
         """Register an account, authorize a device and open the tunnel."""
         _status, _body, cookie = await register_user(client)
         assert cookie is not None
-        payload = await run_device_authorization(client, cookie)
+        payload = await authorize_and_register_reverse(client, cookie)
         podium = FakeLocalPodium(subprotocols=podium_subprotocols)
         await podium.start()
         tunnel = FakeTunnelClient(
             client,
-            payload["device_token"],
+            payload["reverse_token"],
             max_message_bytes=max_message_bytes,
             ping_interval=ping_interval,
         )
         service_id = await tunnel.connect()
+        for _ in range(100):
+            if service_id in client.server.app[KEY_TUNNELS]:
+                break
+            await asyncio.sleep(0.01)
+        else:
+            raise AssertionError("the tunnel was not registered after its ready response")
         bridge = None
         if with_bridge:
             bridge = LocalBridge(tunnel, podium)
             bridge.serve()
-        return cls(client, cookie, tunnel, podium, bridge, service_id, payload["device_token"])
+        return cls(
+            client,
+            cookie,
+            tunnel,
+            podium,
+            bridge,
+            service_id,
+            payload["reverse_token"],
+            payload["pat"],
+        )
 
     def url(self, tail: str) -> str:
         """A proxied path for this service (browser form)."""

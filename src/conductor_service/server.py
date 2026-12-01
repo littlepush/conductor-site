@@ -1,7 +1,7 @@
 """Assemble and run the aiohttp application.
 
 The persistence context connects to PostgreSQL and initializes or verifies
-schema version 2 before the listener opens. The request middlewares preserve
+schema version 3 before the listener opens. The request middlewares preserve
 the documented JSON error, proxy path, and browser Origin behavior.
 
 Usage examples:
@@ -17,6 +17,12 @@ from collections.abc import AsyncIterator
 
 from aiohttp import web
 
+from conductor_service.access import (
+    KEY_CLIENT_FLOWS,
+    KEY_DEVICE_LOCKS,
+    ClientFlowRegistry,
+    DeviceLocks,
+)
 from conductor_service.api import register_api_routes
 from conductor_service.config import Config, same_origin
 from conductor_service.db import Database
@@ -112,6 +118,7 @@ async def _persistence(app: web.Application) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        await app[KEY_CLIENT_FLOWS].close()
         await database.close()
 
 
@@ -127,6 +134,8 @@ def create_app(config: Config, presence: ServicePresence | None = None) -> web.A
     app[KEY_CONFIG] = config
     app[KEY_PRESENCE] = presence if presence is not None else ServicePresence()
     app[KEY_TUNNELS] = {}
+    app[KEY_DEVICE_LOCKS] = DeviceLocks()
+    app[KEY_CLIENT_FLOWS] = ClientFlowRegistry()
     app.cleanup_ctx.append(_persistence)
     register_api_routes(app)
     register_proxy_routes(app)

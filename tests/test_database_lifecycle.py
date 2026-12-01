@@ -48,6 +48,7 @@ EXPECTED_COLUMNS = {
         ("id", "text", False),
         ("user_id", "text", False),
         ("token_hash", "bytea", False),
+        ("registration_key_hash", "bytea", False),
         ("name", "text", False),
         ("created_at", "text", False),
     ),
@@ -58,6 +59,12 @@ EXPECTED_COLUMNS = {
         ("name", "text", False),
         ("created_at", "text", False),
         ("last_seen_at", "text", True),
+    ),
+    "client_tokens": (
+        ("token_hash", "bytea", False),
+        ("pat_hash", "bytea", False),
+        ("service_id", "text", False),
+        ("expires_at", "text", False),
     ),
     "rate_limits": (
         ("scope", "text", False),
@@ -104,10 +111,15 @@ EXPECTED_INDEXES = {
     "device_codes_user_code_hash_key": (("user_code_hash",), True),
     "devices_pkey": (("id",), True),
     "devices_token_hash_key": (("token_hash",), True),
+    "devices_registration_key_hash_key": (("registration_key_hash",), True),
     "idx_devices_user": (("user_id",), False),
     "services_pkey": (("id",), True),
     "services_device_id_key": (("device_id",), True),
     "idx_services_user": (("user_id", "name", "id"), False),
+    "client_tokens_pkey": (("token_hash",), True),
+    "idx_client_tokens_pat": (("pat_hash",), False),
+    "idx_client_tokens_service": (("service_id",), False),
+    "idx_client_tokens_expires": (("expires_at",), False),
     "rate_limits_pkey": (("scope", "subject_hash"), True),
     "external_identities_pkey": (("issuer", "subject"), True),
     "idx_external_identities_user": (("user_id",), False),
@@ -124,6 +136,12 @@ EXPECTED_FOREIGN_KEYS = {
     "devices_user_id_fkey": "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE",
     "services_device_id_fkey": "FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE",
     "services_user_id_fkey": "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE",
+    "client_tokens_pat_hash_fkey": (
+        "FOREIGN KEY (pat_hash) REFERENCES app_tokens(token_hash) ON DELETE CASCADE"
+    ),
+    "client_tokens_service_id_fkey": (
+        "FOREIGN KEY (service_id) REFERENCES services(id) ON DELETE CASCADE"
+    ),
     "external_identities_user_id_fkey": (
         "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE"
     ),
@@ -142,6 +160,8 @@ EXPECTED_CHECK_CONSTRAINTS = {
     "external_login_requests_app_fields_check",
     "app_login_codes_code_hash_check",
     "app_login_codes_code_challenge_check",
+    "devices_registration_key_hash_check",
+    "client_tokens_token_hash_check",
 }
 
 
@@ -287,7 +307,7 @@ async def test_empty_database_creates_exact_schema_and_second_start_is_safe(
         assert {row["conname"] for row in check_constraints} == EXPECTED_CHECK_CONSTRAINTS
         assert (
             await database.pool.fetchval("SELECT value FROM meta WHERE key = 'schema_version'")
-            == "2"
+            == "3"
         )
     finally:
         await database.close()
@@ -298,13 +318,15 @@ async def test_empty_database_creates_exact_schema_and_second_start_is_safe(
 
 @pytest.mark.asyncio
 async def test_change_scripts_upgrade_version_one_schema(database_url: str) -> None:
-    """The recorded SQL changes produce the structure accepted by version 2."""
+    """The recorded SQL changes produce the structure accepted by version 3."""
     initial = REPOSITORY_ROOT / "database/changes/20261129_0001_initial_schema.sql"
     app_login_codes = REPOSITORY_ROOT / "database/changes/20261201_0002_app_login_codes.sql"
+    service_tokens = REPOSITORY_ROOT / "database/changes/20261201_0003_service_tokens.sql"
     connection = await asyncpg.connect(database_url)
     try:
         await connection.execute(initial.read_text(encoding="utf-8"))
         await connection.execute(app_login_codes.read_text(encoding="utf-8"))
+        await connection.execute(service_tokens.read_text(encoding="utf-8"))
     finally:
         await connection.close()
 
@@ -314,12 +336,12 @@ async def test_change_scripts_upgrade_version_one_schema(database_url: str) -> N
         await database.init_schema()
         assert (
             await database.pool.fetchval("SELECT value FROM meta WHERE key = 'schema_version'")
-            == "2"
+            == "3"
         )
         assert await database.pool.fetchval("SELECT to_regclass('public.app_login_codes')") == (
             "app_login_codes"
         )
-        assert await database.pool.fetchval("SELECT COUNT(*) FROM schema_migrations") == 2
+        assert await database.pool.fetchval("SELECT COUNT(*) FROM schema_migrations") == 3
     finally:
         await database.close()
 
@@ -602,11 +624,13 @@ async def test_restart_preserves_account_and_credentials(database_url: str) -> N
     await store.create_web_session("user-1", b"web", now, later)
     await store.create_app_token("user-1", b"app", now, later)
     await database.pool.execute(
-        "INSERT INTO devices(id, user_id, token_hash, name, created_at)"
-        " VALUES ($1, $2, $3, $4, $5)",
+        "INSERT INTO devices("
+        "id, user_id, token_hash, registration_key_hash, name, created_at)"
+        " VALUES ($1, $2, $3, $4, $5, $6)",
         "device-1",
         "user-1",
         b"device",
+        b"registration".ljust(32, b"-"),
         "Desktop",
         now,
     )

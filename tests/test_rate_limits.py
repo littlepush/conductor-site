@@ -15,6 +15,9 @@ from helpers import (
     PASSWORD,
     PUBLIC_URL,
     approve_device,
+    authorize_and_register_reverse,
+    create_client_token,
+    create_reverse_token,
     login_user,
     poll_device,
     register_user,
@@ -162,6 +165,42 @@ async def test_device_approve_user_limit(client: TestClient) -> None:
     )
     assert response.status == 429
     assert 1 <= retry_after(response) <= 600
+
+
+@pytest.mark.asyncio
+async def test_reverse_token_limit_is_thirty_per_pat_each_minute(client: TestClient) -> None:
+    cookie = (await register_user(client))[2]
+    registered = await authorize_and_register_reverse(client, cookie or "")
+    # Use new keys because only the request count matters here; the PAT is the shared subject.
+    for index in range(29):
+        status, _body, _key = await create_reverse_token(
+            client, registered["pat"], device_name=f"Host {index}"
+        )
+        assert status == 201
+    response = await client.post(
+        "/api/conductor/reverse-tokens",
+        json={"device_name": "Overflow", "registration_key": "A" * 43},
+        headers={"Authorization": f"Bearer {registered['pat']}"},
+    )
+    assert response.status == 429
+    assert 1 <= retry_after(response) <= 60
+
+
+@pytest.mark.asyncio
+async def test_client_token_limit_is_thirty_per_pat_each_minute(client: TestClient) -> None:
+    cookie = (await register_user(client))[2]
+    registered = await authorize_and_register_reverse(client, cookie or "")
+    for _ in range(30):
+        status, _body = await create_client_token(
+            client, registered["pat"], registered["service_id"]
+        )
+        assert status == 201
+    response = await client.post(
+        f"/api/conductor/services/{registered['service_id']}/client-tokens",
+        headers={"Authorization": f"Bearer {registered['pat']}"},
+    )
+    assert response.status == 429
+    assert 1 <= retry_after(response) <= 60
 
 
 @pytest.mark.asyncio

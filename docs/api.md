@@ -46,13 +46,16 @@ This document describes all external behaviors of the conductor service: website
 | Credential | Form | Validity Period | Applicable To |
 |---|---|---|---|
 | Website Session | Host Cookie `conductor_session`, HttpOnly / Secure / SameSite=Lax / Path=/ | 7 days after password or external login issuance, fixed expiration, access does not extend it | Website pages, account API, proxy paths |
-| iOS Account Token | `Authorization: Bearer <token>` | 30 days after password-based issuance or external-login code exchange, fixed expiration | Account API (`/me`, `/services`), proxy paths |
-| Podium Device Token | `Authorization: Bearer <token>` | Valid until revoked or the device is deleted | `/connect/v1`, `DELETE /api/conductor/devices/{device_id}` (device self-deletion) |
-- When both Cookie and Bearer are available, Cookie takes precedence; Bearer requests without a Cookie are not constrained by Origin.
+| Personal Access Token (PAT) | `Authorization: Bearer <token>` | 30 days after password, external-login, or approved device-login issuance | Account API (`/me`, `/services`), reverse-token issuance, client-token issuance, current PAT revocation |
+| Reverse Token | `Authorization: Bearer <token>` | Valid until replaced or the device is deleted | `/connect/v1`, `DELETE /api/conductor/devices/{device_id}` (device self-deletion) |
+| Client Token | `Authorization: Bearer <token>` | The earlier of one hour after issuance and the parent PAT expiry | Proxy paths for exactly one service |
+- Account APIs accept the credential types stated by their endpoint. Proxy requests with an `Authorization` header validate only a client token and never fall back to a Cookie or PAT. Proxy requests without that header may use the website Cookie.
+- Website users obtain only the session Cookie. Podium obtains a PAT from the device-code process, uses that PAT to register, and stores the returned reverse token for the tunnel. Native clients obtain a PAT from password or external App sign-in, list services with it, and request a separate client token for each service they open.
+- When a proxy request supplies an `Authorization` header and Site rejects that Bearer credential as expired, revoked, the wrong type, or otherwise invalid, the 401 response includes `WWW-Authenticate: Bearer realm="conductor-proxy"`. A request without an `Authorization` header uses website Cookie authentication and does not receive this marker when its website session is rejected. Native clients use the marker to distinguish Site authentication failure from a 401 returned by the proxied Podium API.
 - Credentials only store the SHA-256 digest; the original text appears only once in the issuance response; expired entries are cleaned up conveniently during write transactions, and reads are determined by `expires_at` (this is part of authentication, not resource validation).
 - Passwords are stored using the standard library `hashlib.scrypt` (random 16-byte salt, n=32768, r=8, p=1, dklen=32) for salt and digest; login attempts with unknown emails also perform an equivalent scrypt calculation once, ensuring that neither response content nor timing leaks whether the account exists.
 ### 1.4 Browser Origin Rules
-**Data modification requests** carrying cookies (POST / PUT / DELETE / PATCH, overriding account API and proxy paths) must include an `Origin` header that matches the site origin (default ports normalized for comparison); requests that are missing or mismatched will return 403. WebSocket handshakes initiated by the browser (with session cookies) also validate the Origin. iOS and podium Bearer requests do not carry cookies and are not affected by this rule.
+**Data modification requests** carrying cookies (POST / PUT / DELETE / PATCH, overriding account API and proxy paths) must include an `Origin` header that matches the site origin (default ports normalized for comparison); requests that are missing or mismatched will return 403. WebSocket handshakes initiated by the browser (with session cookies) also validate the Origin. Native-client and Podium Bearer requests do not carry cookies and are not affected by this rule.
 ## 2. Pages and Proxy Routing
 ### 2.1 Website Page (No server-side session logic, the page calls the account API itself in the browser)
 | Path | Page | Description |
@@ -74,7 +77,7 @@ The standard page responses carry `Cache-Control: no-cache`, so a change is visi
 | `/p/{service_id}/api/{tail}` | GET / HEAD / POST / PUT / PATCH / DELETE | podium public API, forwarded to local `/api/{tail}`; tails starting with `internal/` and `conductor/` return 403 directly |
 | `/p/{service_id}/ws/client`, `/p/{service_id}/ws/terminal` | GET (upgrade) | Two client WebSockets, forwarded to local same-name paths |
 | `/p/{service_id}/{others}` | Any | `ws` / `ws/*` explicitly 403; others 404 |
-- Authentication: website session cookie or iOS Bearer; if unauthenticated, return 401, if the service is offline, return 503 `service_offline`; if concurrency is full, return 503 `busy`. When an API path receives a method not on the allowed list, respond with 405 (still using the unified error format, with code set to `bad_request`).
+- Authentication: website session Cookie or a client token bound to the requested service. A supplied but invalid Bearer returns 401 with `WWW-Authenticate: Bearer realm="conductor-proxy"`; a valid client token used for another service returns 404. A PAT or reverse token is never accepted here. If the service is offline, return 503 `service_offline`; if concurrency is full, return 503 `busy`. When an API path receives a method not on the allowed list, respond with 405 (still using the unified error format, with code set to `bad_request`).
 - **Malformed paths are rejected before routing (400)**: if the original path contains encoded slashes (`/`), backslashes (literal or `\`), empty path segments (`//`), or `.` / `..` segments (including percent-encoded variants), it is rejected; the connector performs a second check on the local path using the same rules.
 ## 3. Account API
 Prefix `/api/conductor`. Unless otherwise stated, the request body must be a JSON object and contain only the listed fields.
@@ -88,7 +91,9 @@ Prefix `/api/conductor`. Unless otherwise stated, the request body must be a JSO
 | `POST /app-tokens` | `email:string, password:string` | 201 `{"token","expires_at","user":{"id","email"}}` | 401, 429 |
 | `POST /app-tokens/exchange` | `code:string, code_verifier:string` | 201, same account-token response as `POST /app-tokens` | 400, 401 for an unknown, expired, used, or mismatched code; 429 |
 | `DELETE /app-tokens/current` | Bearer | 204, current token immediately invalid | 401 |
-| `DELETE /devices/{device_id}` | Cookie (account owner) or the device's own Bearer | 204, deletes device and services and immediately disconnects it | 401, 404 |
+| `POST /reverse-tokens` | PAT; `device_name:string, registration_key:string` | 201 on first registration or 200 on retry; `{"device_id","service_id","reverse_token"}` | 400, 401, 404, 429 |
+| `POST /services/{service_id}/client-tokens` | PAT; no request fields | 201 `{"client_token","service_id","expires_at"}` | 400, 401, 404, 429 |
+| `DELETE /devices/{device_id}` | Cookie (account owner) or the device's reverse token | 204, deletes the device, service, and client tokens and immediately disconnects their active connections | 400, 401, 404 |
 Supplementary caliber:
 - **Write-time validation**: The email must be a valid address (one `@`, domain with a dot, maximum 254 characters) after trimming leading and trailing spaces and converting to lowercase; the password length must be 12–128 characters; `device_name` and service display name 1–80 characters.
 - Entries of `GET /services` are sorted by `name, id` and only include services of the current account:
@@ -109,7 +114,7 @@ Supplementary caliber:
   ```
 
 `online` comes from the active connections registry and does not have a boolean column; `last_seen_at` indicates the most recent tunnel connection time, and is `null` if it has never connected.
-- Logging out causes the corresponding session to immediately become invalid; account deletion of a device (via website operation) or the device logging out on its own (podium side, see podium/docs/api.md §22.4) will delete the device row within the same transaction, cascade delete the service row via foreign key, and immediately close the active connection—the list does not retain old services that can no longer connect. Logging in again will establish a new device and new service ID; old services are not transferred to the new account.
+- Logging out of the website causes the corresponding session to become invalid immediately. Deleting a device through the website, or signing out that Podium through its local interface (see podium/docs/api.md §22.4), deletes the device row in one transaction, cascades to its service row, and closes the active connection. Podium device-code login, including re-login, only issues a new PAT; it does not create or replace a device or service. The first reverse-token registration creates the device and service IDs. A retry with the same registration key retains those IDs while replacing the reverse token. Registering after the device has been deleted creates new IDs.
 - Account and service ownership are based on the conductor database; IDs reported by podium itself are not considered in the determination.
 ### 3.1 Public Site Status
 `GET /api/conductor/status` returns the Site process status and the web sign-in methods enabled on this instance. It does not require authentication and returns the same response when a Cookie or Bearer token is present. Query parameters and request bodies are ignored. A successful response is JSON with `Cache-Control: no-store` and does not create a session or set a Cookie.
@@ -151,7 +156,7 @@ For `flow: "password"`, send a JSON object containing `email:string` and `passwo
 
 For `flow: "browser_redirect"`, website login sends an empty JSON object to `start_path` with a same-origin POST. The optional `next:string` field follows the rules in §3.2. Open the returned `authorization_url` in the same browser session. A successful website callback creates a website session.
 
-C Major starts the same provider through `/app-login/{provider}` instead. It supplies an App state and S256 PKCE challenge, receives a one-time code through the fixed App callback, and exchanges that code for the iOS account token described in §1.3. The complete request format is defined in §3.2.
+C Major starts the same provider through `/app-login/{provider}` instead. It supplies an App state and S256 PKCE challenge, receives a one-time code through the fixed App callback, and exchanges that code for the PAT described in §1.3. The complete request format is defined in §3.2.
 
 Clients should process methods in response order and ignore unknown response fields. They must ignore methods whose `flow` they do not support or whose `start_path` does not meet the same-origin path constraints above.
 
@@ -234,21 +239,25 @@ Process: podium applies for an authorization code → user opens the verificatio
 | `POST /device-codes` | `device_name:string` (1–80 characters) | 201 `{"device_code","user_code","verification_url","expires_at","interval_seconds":3}`; `verification_url` = `<public-url>/activate?code=<user_code>` | 400, 429 |
 | `GET /device-codes/{user_code}` | Cookie (read-only query for confirmation page only) | 200 `{"device_name","expires_at"}` | 401, 404 (code does not exist or expired), 429 |
 | `POST /device-codes/approve` | Cookie; `user_code:string` | 204, status pending → approved | 400 (unknown/expired), 401, 409 (already used), 429 |
-| `POST /device-codes/poll` | `device_code:string` | 200 `{"status":"pending"}`; after approval, returns once `200 {"status":"approved","account_email","device_id","service_id","device_token"}` | 400, 404 (expired/unknown), 429 |
-- `poll` reads or consumes the authorization using only the `device_code`, without requiring authentication. When `approved` is first read, `devices` and `services` rows are created in the same transaction and the authorization code is consumed; the original `device_token` only appears in this one response. If podium fails to save the token (due to network loss, etc.), it cannot be retrieved again, and the user must reinitiate authorization.
+| `POST /device-codes/poll` | `device_code:string` | 200 `{"status":"pending"}`; after approval, returns once `200 {"status":"approved","token","expires_at","user":{"id","email"}}` | 400, 404 (expired/unknown), 429 |
+- `poll` consumes an approved authorization using only the private `device_code` and creates one PAT in the same transaction. It does not create a device or service. A response that is lost cannot be retrieved; the Podium must start a new login.
 - Device name display and authorization scope explanation are completed on the confirmation page (`GET /device-codes/{user_code}`), and the user must click confirm to approve; the URL opened from the menu only contains `user_code`, not `device_code`.
+- `POST /reverse-tokens` hashes the canonical 43-character `registration_key` supplied by Podium. A retry with the same user and key retains the device and service IDs, issues a new reverse token, invalidates the previous reverse token, and disconnects its tunnel. The same key owned by another account returns 404.
+- `POST /services/{service_id}/client-tokens` verifies that the service belongs to the PAT owner. A parent PAT revocation or service deletion cascades to its client tokens and closes their active HTTP and WebSocket flows; WebSockets close with code 1008. These two successful issuance responses carry `Cache-Control: no-store`.
 ## 5. Request Limit
 Fixed time window: Counting starts as soon as a request arrives (successful requests are also counted). The window is aligned with full-cycle time points. Requests exceeding the limit will return 429 with `Retry-After` (remaining seconds of the window). The counting key is `SHA-256(scope   ':'   normalized subject)`; for non-logged-in emails, counting is based on the normalized address, without revealing whether the account exists. Expired entries are deleted within the same counting transaction.
 | scope | Subject | Limit |
 |---|---|---|
 | `register_ip` | IP | 5 times per hour |
-| `login_email` | Normalized email | 10 times per 15 minutes (combined for website password login and password-based iOS token issuance) |
-| `login_ip` | IP | 60 times per 15 minutes (combined for website password login, password-based iOS token issuance, App code exchange, and external login initiation) |
+| `login_email` | Normalized email | 10 times per 15 minutes (combined for website password login and password-based PAT issuance) |
+| `login_ip` | IP | 60 times per 15 minutes (combined for website password login, password-based PAT issuance, App code exchange, and external login initiation) |
 | `device_create_ip` | IP | 5 times per 10 minutes |
 | `device_info_ip` | IP | 20 times per 10 minutes |
 | `device_poll_code` | Device code | 1 time per 3 seconds |
 | `device_poll_ip` | IP | 120 times per 10 minutes |
 | `device_approve_user` | Account ID | 10 times per 10 minutes |
+| `reverse_token_pat` | PAT | 30 times per minute |
+| `client_token_pat` | PAT | 30 times per minute |
 ## 6. Database
 The service requires `CONDUCTOR_SERVICE_DATABASE_URL`, using the
 `postgresql://` or `postgres://` URL form, and stores all data in the selected
@@ -269,13 +278,14 @@ either both be null or both contain canonical 43-character base64url values.
 
 | Table | Fields (Full Definition) | Purpose |
 |---|---|---|
-| `meta` | `key TEXT COLLATE "C" PRIMARY KEY`; `value TEXT COLLATE "C"` | Metadata; contains `('schema_version', '2')` |
+| `meta` | `key TEXT COLLATE "C" PRIMARY KEY`; `value TEXT COLLATE "C"` | Metadata; contains `('schema_version', '3')` |
 | `users` | `id TEXT COLLATE "C" PRIMARY KEY`; `email TEXT COLLATE "C" UNIQUE`; `password_salt BYTEA`; `password_hash BYTEA`; `created_at TEXT COLLATE "C"` | Accounts |
 | `web_sessions` | `id_hash BYTEA PRIMARY KEY`; `user_id TEXT COLLATE "C" REFERENCES users(id) ON DELETE CASCADE`; `created_at TEXT COLLATE "C"`; `expires_at TEXT COLLATE "C"` | Website sessions, valid for 7 days after issuance |
-| `app_tokens` | `token_hash BYTEA PRIMARY KEY`; `user_id TEXT COLLATE "C" REFERENCES users(id) ON DELETE CASCADE`; `created_at TEXT COLLATE "C"`; `expires_at TEXT COLLATE "C"` | iOS account tokens, valid for 30 days after issuance |
+| `app_tokens` | `token_hash BYTEA PRIMARY KEY`; `user_id TEXT COLLATE "C" REFERENCES users(id) ON DELETE CASCADE`; `created_at TEXT COLLATE "C"`; `expires_at TEXT COLLATE "C"` | PATs, valid for 30 days after issuance |
 | `device_codes` | `code_hash BYTEA PRIMARY KEY`; `user_code_hash BYTEA UNIQUE`; `device_name TEXT COLLATE "C"`; `status TEXT COLLATE "C" CHECK(status IN ('pending','approved','consumed'))`; `user_id TEXT COLLATE "C" REFERENCES users(id) ON DELETE NO ACTION` (nullable); `created_at TEXT COLLATE "C"`; `expires_at TEXT COLLATE "C"` | Device authorization, valid for 5 minutes; `user_id` is written on approval |
-| `devices` | `id TEXT COLLATE "C" PRIMARY KEY`; `user_id TEXT COLLATE "C" REFERENCES users(id) ON DELETE CASCADE`; `token_hash BYTEA UNIQUE`; `name TEXT COLLATE "C"`; `created_at TEXT COLLATE "C"` | Podium identity and display name |
+| `devices` | `id TEXT COLLATE "C" PRIMARY KEY`; `user_id TEXT COLLATE "C" REFERENCES users(id) ON DELETE CASCADE`; `token_hash BYTEA UNIQUE`; `registration_key_hash BYTEA UNIQUE CHECK(length(registration_key_hash) = 32)`; `name TEXT COLLATE "C"`; `created_at TEXT COLLATE "C"` | Podium identity, reverse-token digest, registration-key digest, and display name |
 | `services` | `id TEXT COLLATE "C" PRIMARY KEY`; `device_id TEXT COLLATE "C" UNIQUE REFERENCES devices(id) ON DELETE CASCADE`; `user_id TEXT COLLATE "C" REFERENCES users(id) ON DELETE CASCADE`; `name TEXT COLLATE "C"`; `created_at TEXT COLLATE "C"`; `last_seen_at TEXT COLLATE "C"` (nullable) | One service per Podium; online status comes only from the active connection registry |
+| `client_tokens` | `token_hash BYTEA PRIMARY KEY CHECK(length(token_hash) = 32)`; `pat_hash BYTEA REFERENCES app_tokens(token_hash) ON DELETE CASCADE`; `service_id TEXT COLLATE "C" REFERENCES services(id) ON DELETE CASCADE`; `expires_at TEXT COLLATE "C"` | One service-specific client credential and its parent PAT |
 | `rate_limits` | `scope TEXT COLLATE "C"`; `subject_hash BYTEA`; `window_started_at TEXT COLLATE "C"`; `attempts INTEGER`; `PRIMARY KEY(scope, subject_hash)` | §5 fixed-window request count |
 | `external_identities` | `issuer TEXT COLLATE "C"`; `subject TEXT COLLATE "C"`; `user_id TEXT COLLATE "C" REFERENCES users(id) ON DELETE CASCADE`; `created_at TEXT COLLATE "C"`; `PRIMARY KEY(issuer, subject)` | Exact association between an external identity and a local account |
 | `external_login_requests` | `state_hash BYTEA PRIMARY KEY CHECK(length(state_hash) = 32)`; `browser_hash BYTEA CHECK(length(browser_hash) = 32)`; `provider TEXT COLLATE "C" CHECK(provider IN ('google','github','oidc'))`; `issuer TEXT COLLATE "C"`; `client_id TEXT COLLATE "C"`; `verifier TEXT COLLATE "C" CHECK(length(verifier) = 43)`; `nonce TEXT COLLATE "C" CHECK(nonce IS NULL OR length(nonce) = 43)` (nullable); `next_path TEXT COLLATE "C"`; `app_state TEXT COLLATE "C"` (nullable); `app_code_challenge TEXT COLLATE "C"` (nullable); `expires_at TEXT COLLATE "C"` | One-time external login request, valid for 10 minutes; `nonce` is NULL for GitHub; App fields distinguish an App request from a website request |
@@ -285,22 +295,25 @@ Indexes: `idx_web_sessions_user ON web_sessions(user_id)`,
 `idx_app_tokens_user ON app_tokens(user_id)`,
 `idx_devices_user ON devices(user_id)`,
 `idx_services_user ON services(user_id, name, id)`,
+`idx_client_tokens_pat ON client_tokens(pat_hash)`,
+`idx_client_tokens_service ON client_tokens(service_id)`,
+`idx_client_tokens_expires ON client_tokens(expires_at)`,
 `idx_external_identities_user ON external_identities(user_id)`,
 `idx_external_login_requests_expires ON external_login_requests(expires_at)`,
 and `idx_app_login_codes_expires ON app_login_codes(expires_at)`.
 
 ### 6.1 Schema initialization
 
-The current `schema_version` is `2`. Before the HTTP listener opens, the
+The current `schema_version` is `3`. Before the HTTP listener opens, the
 service begins a `READ COMMITTED` transaction, sets the local search path to
 `public`, and runs `SELECT pg_advisory_xact_lock(842001::bigint)`. It queries
-`pg_catalog.pg_class` and `pg_catalog.pg_namespace` for the eleven table names
+`pg_catalog.pg_class` and `pg_catalog.pg_namespace` for the twelve table names
 listed above.
 
 - If none of the names exist, the service creates every table and index and
-  inserts `meta('schema_version', '2')` in the same transaction.
-- If any name exists, all eleven names must exist as ordinary tables and `meta`
-  must contain schema version `2`.
+  inserts `meta('schema_version', '3')` in the same transaction.
+- If any name exists, all twelve names must exist as ordinary tables and `meta`
+  must contain schema version `3`.
 - A missing table, a name used by another PostgreSQL object type, a missing
   version row, or an unsupported version stops startup before the listener
   opens.
@@ -315,6 +328,9 @@ The release database migration job applies ordered scripts in
 updating `meta`, and recording the migration name. The service itself only
 creates an empty schema or verifies an existing schema; it does not upgrade an
 existing schema during startup.
+`20261201_0003_service_tokens.sql` then upgrades version 2 to version 3 by
+adding the required registration-key digest to `devices`, creating
+`client_tokens`, and adding its PAT, service, and expiry indexes.
 
 The database itself must exist before the process starts. The service does not
 read, import, or delete the former SQLite database and has no SQLite migration
@@ -346,14 +362,19 @@ clients must authenticate and authorize their devices again.
   the new `app_tokens` row in the same transaction. A wrong verifier does not
   consume the code, concurrent exchanges can succeed only once, and a token
   write failure restores the code through transaction rollback.
-- Issuing a website session or app token and deleting expired entries of the
+- Issuing a website session or PAT and deleting expired entries of the
   same type occur in one transaction. Authentication reads require
   `expires_at` to be later than the current time. Revocation deletes by digest.
 - Device approval locks the matching user-code row with `FOR UPDATE` before
   changing a pending request to approved. Polling consumes an approved,
-  unexpired device code with `DELETE ... RETURNING`, then creates the device
-  and service in the same transaction. A failed insert rolls back all three
-  changes, so the authorization can be tried again.
+  unexpired device code with `DELETE ... RETURNING` and creates its PAT in the
+  same transaction. A failed token insert restores the device code.
+- Reverse-token registration locks the registration-key digest. It either
+  creates one device and service or updates the existing reverse token while
+  retaining both IDs. The PAT is checked again inside the transaction.
+- Client-token issuance checks the PAT, PAT expiry, service owner, and service
+  row in one transaction. It caps expiry at the parent PAT expiry and relies on
+  cascading foreign keys for PAT revocation and service deletion.
 - Device deletion reads its service ID and deletes the device in one
   transaction. The foreign key deletes the service. The active connection is
   closed only after the database operation succeeds.
@@ -361,14 +382,14 @@ clients must authenticate and authorize their devices again.
   `(8420, hashtext(scope))`, deletes expired rows for that scope, and inserts or
   increments the matching counter in one transaction. `RETURNING` determines
   whether the request remains within the configured limit.
-## 7. Outbound Tunnel `/connect/v1` (`WS`, Device Token Bearer)
+## 7. Outbound Tunnel `/connect/v1` (`WS`, Reverse Token Bearer)
 ### 7.1 Connection Lifecycle
-1. Handshake Authentication: The device token finds the `devices` row, then the device finds the unique `services` row;
+1. Handshake Authentication: The reverse token finds the `devices` row, then the device finds the unique `services` row;
    No token / token revoked / device has no services all result in 401.
-2. Handshake Sequence: The podium first sends `hello` (reporting the local WebSocket single-message limit, `websocket_max_message_bytes`: a positive integer in bytes or `null` for unlimited), conductor replies with `ready` (carrying `service_id` and `protocol_version: 1`) after verification; only after `ready` does it start accepting proxy requests. `hello` waits for up to 60 seconds; frame violations are rejected with close code 1002.
+2. Handshake Sequence: The podium first sends `hello` (reporting the local WebSocket single-message limit, `websocket_max_message_bytes`: a positive integer in bytes or `null` for unlimited), conductor replies with `ready` (carrying `service_id` and `protocol_version: 1`) after verification. Before registering the service as online, the conductor verifies the reverse token and service again under the device lock. A token replacement or device deletion completed during the handshake closes the socket with code 1008. `hello` waits for up to 60 seconds; frame violations are rejected with close code 1002.
 3. A new connection for the same service replaces the old connection (the old connection is immediately closed, and any ongoing forwarding is aborted).
 4. Liveness Determination: Both sides send a WebSocket ping every 20 seconds; no valid activity for 60 consecutive seconds is considered offline and cleaned up (the `online` field in the service list changes accordingly). Update `services.last_seen_at` upon connection.
-5. Disconnection Reconnection is handled by the podium (1/2/4/8/16/30 seconds with random jitter; if handshake receives 401, the podium clears local authorization and returns to a logged-out state) — details are in `podium/docs/architecture.md §11` in the separate conductor product repository.
+5. Podium handles reconnection with 1/2/4/8/16/30-second delays and random jitter. If the handshake returns 401, Podium clears only the rejected reverse token, keeps the Site account PAT and registration key, and stops automatic connection attempts. The user must explicitly enable remote access again so Podium can request a replacement reverse token. Details are in `podium/docs/architecture.md §11` in the separate conductor product repository.
 6. When the service is unavailable (offline), the conductor directly responds to new requests with 503, without queuing or replaying requests that may modify state.
 ### 7.2 Frame Format and Limitations
 Each WebSocket message is a binary frame:
@@ -443,10 +464,10 @@ and enforces `Accept-Encoding: identity`; the local target address is determined
 - Paths containing backslashes, empty segments (`//`), `.` / `..` segments are all rejected; on the conductor side, there is an additional §2.2 raw path name check, and both sides jointly enforce the path rules of §4 of the design document.
 - `Sec-WebSocket-Extensions` is not forwarded, and WebSocket compression is not negotiated on either side.
 ## 8. Safety Rules Checklist
-- Remote identities (website sessions / iOS tokens) are verified in the conductor; the local podium's Basic / API Token is unrelated to remote identities and is only attached by the connector on local requests.
+- Remote identities (website sessions and client tokens) are verified in the conductor; the local podium's Basic / API Token is unrelated to remote identities and is only attached by the connector on local requests.
 - Services for other accounts respond with 404 just like non-existent services; deleting a device also returns 404 — no resource existence is leaked.
 - Internal endpoints (`/api/internal/*`, local management `/api/conductor/*`, `/ws/baton`, the rest of `/ws/*`, any other paths) are all denied access via proxy; the proxy does not provide forwarding to any target URL.
 - Client headers are filtered through whitelists on both sides (§7.3); remote Cookies / Authorization / forwarding headers never reach the podium; local credentials (local Basic / API Token, query string tokens) never return to the client.
 - Tokens and sessions only store digests; passwords are salted with scrypt; the original text appears only once in the issuance response; logs are sanitized (user_code path segment replaced) and do not record body or credentials.
 - Origin rules override all modification requests with Cookies and browser WS handshakes (§1.4).
-- Deleting sessions / tokens / devices takes effect immediately: sessions and iOS tokens are deleted on deletion, device deletion cascades to services and immediately disconnects tunnels.
+- Deleting sessions, PATs, or devices takes effect immediately. PAT revocation deletes its client tokens and closes their active flows. Device deletion cascades to services and client tokens, closes their active flows, and disconnects the reverse tunnel.

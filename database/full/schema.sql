@@ -1,4 +1,4 @@
--- Complete conductor_site schema (service schema version 2).
+-- Complete conductor_site schema (service schema version 3).
 -- This file documents the full baseline after every applied change script.
 -- The release db-migrate job applies database/changes/; the service verifies
 -- the resulting schema at startup and never creates schema objects itself.
@@ -52,11 +52,12 @@ CREATE TABLE device_codes (
 );
 
 CREATE TABLE devices (
-    id         TEXT COLLATE "C" PRIMARY KEY,
-    user_id    TEXT COLLATE "C" NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    token_hash BYTEA NOT NULL UNIQUE,
-    name       TEXT COLLATE "C" NOT NULL,
-    created_at TEXT COLLATE "C" NOT NULL
+    id                    TEXT COLLATE "C" PRIMARY KEY,
+    user_id               TEXT COLLATE "C" NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash            BYTEA NOT NULL UNIQUE,
+    registration_key_hash BYTEA NOT NULL UNIQUE CHECK(length(registration_key_hash) = 32),
+    name                  TEXT COLLATE "C" NOT NULL,
+    created_at            TEXT COLLATE "C" NOT NULL
 );
 
 CREATE INDEX idx_devices_user ON devices(user_id);
@@ -72,6 +73,17 @@ CREATE TABLE services (
 );
 
 CREATE INDEX idx_services_user ON services(user_id, name, id);
+
+CREATE TABLE client_tokens (
+    token_hash BYTEA PRIMARY KEY CHECK(length(token_hash) = 32),
+    pat_hash   BYTEA NOT NULL REFERENCES app_tokens(token_hash) ON DELETE CASCADE,
+    service_id TEXT COLLATE "C" NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+    expires_at TEXT COLLATE "C" NOT NULL
+);
+
+CREATE INDEX idx_client_tokens_pat ON client_tokens(pat_hash);
+CREATE INDEX idx_client_tokens_service ON client_tokens(service_id);
+CREATE INDEX idx_client_tokens_expires ON client_tokens(expires_at);
 
 CREATE TABLE rate_limits (
     scope             TEXT COLLATE "C" NOT NULL,
@@ -127,7 +139,8 @@ CREATE TABLE app_login_codes (
 
 CREATE INDEX idx_app_login_codes_expires ON app_login_codes(expires_at);
 
-INSERT INTO meta(key, value) VALUES ('schema_version', '2');
+INSERT INTO meta(key, value) VALUES ('schema_version', '3');
 
 INSERT INTO schema_migrations(name) VALUES ('20261129_0001_initial_schema.sql');
 INSERT INTO schema_migrations(name) VALUES ('20261201_0002_app_login_codes.sql');
+INSERT INTO schema_migrations(name) VALUES ('20261201_0003_service_tokens.sql');
