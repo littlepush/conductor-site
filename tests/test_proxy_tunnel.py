@@ -1,4 +1,4 @@
-"""`/connect/v1` tunnel tests (design doc §7): device-token auth, hello/ready
+"""`/connect/v1` tunnel tests (design doc §7): reverse-token auth, hello/ready
 handshake, hello validation, connection replacement, presence and
 last_seen bookkeeping, disconnect-driven offline marking, liveness, and
 protocol violations.
@@ -37,8 +37,8 @@ def liveness(monkeypatch: pytest.MonkeyPatch) -> dict[str, float]:
     return patched
 
 
-async def test_connect_requires_a_device_token(client: TestClient) -> None:
-    """No bearer token, an account token, or an unknown device all answer 401."""
+async def test_connect_requires_a_reverse_token(client: TestClient) -> None:
+    """No bearer token, a PAT, or an unknown reverse token all answer 401."""
     response = await client.get("/connect/v1")
     assert response.status == 401
     body = await response.json()
@@ -53,7 +53,7 @@ async def test_connect_requires_a_device_token(client: TestClient) -> None:
         # A fabricated token fails the same way.
         with pytest.raises(aiohttp.WSServerHandshakeError) as info:
             await client.ws_connect(
-                "/connect/v1", headers={"Authorization": "Bearer not-a-device-token"}
+                "/connect/v1", headers={"Authorization": "Bearer not-a-reverse-token"}
             )
         assert info.value.status == 401
     finally:
@@ -104,8 +104,8 @@ async def test_new_connection_replaces_the_old_one(client: TestClient) -> None:
     """§7.1: the same service's new connection closes the previous one."""
     env = await ProxyEnv.create(client, with_bridge=False)
     try:
-        # A second dial of the SAME device token replaces the connection.
-        second = FakeTunnelClient(client, env.device_token)
+        # A second dial of the same reverse token replaces the connection.
+        second = FakeTunnelClient(client, env.reverse_token)
         try:
             second_service = await second.connect()
             assert second_service == env.service_id  # one podium, one service id
@@ -213,17 +213,17 @@ async def test_silent_connection_is_closed_by_the_watchdog(
     monkeypatch.setattr("conductor_service.proxy.tunnel.PING_INTERVAL_SECONDS", 0.15)
     monkeypatch.setattr("conductor_service.proxy.tunnel.DEAD_CONNECTION_SECONDS", 0.6)
     monkeypatch.setattr("conductor_service.proxy.tunnel.WATCHDOG_INTERVAL_SECONDS", 0.1)
-    from helpers import register_user, run_device_authorization
+    from helpers import authorize_and_register_reverse, register_user
     from proxy_fakes import FakeLocalPodium, FakeTunnelClient
 
     _status, _body, cookie = await register_user(client)
-    payload = await run_device_authorization(client, cookie or "")
+    payload = await authorize_and_register_reverse(client, cookie or "")
     podium = FakeLocalPodium()
     await podium.start()
-    tunnel = FakeTunnelClient(client, payload["device_token"], ping_interval=None)
+    tunnel = FakeTunnelClient(client, payload["reverse_token"], ping_interval=None)
     tunnel.ws = await client.ws_connect(
         "/connect/v1",
-        headers={"Authorization": f"Bearer {payload['device_token']}"},
+        headers={"Authorization": f"Bearer {payload['reverse_token']}"},
         autoping=False,
     )
     await tunnel.send_frame(

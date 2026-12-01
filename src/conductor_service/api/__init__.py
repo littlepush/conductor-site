@@ -30,6 +30,10 @@ from conductor_service.api.external_auth import (
     enabled_provider_public_info,
     register_external_auth_routes,
 )
+from conductor_service.api.service_tokens import (
+    handle_create_client_token,
+    handle_create_reverse_token,
+)
 from conductor_service.api.services import handle_delete_device, handle_list_services
 from conductor_service.api.tokens import (
     handle_create_app_token,
@@ -75,6 +79,10 @@ def register_api_routes(app: web.Application) -> None:
     router.add_post(f"{API_PREFIX}/logout", handle_logout)
     router.add_get(f"{API_PREFIX}/me", handle_me)
     router.add_get(f"{API_PREFIX}/services", handle_list_services)
+    router.add_post(f"{API_PREFIX}/reverse-tokens", handle_create_reverse_token)
+    router.add_post(
+        f"{API_PREFIX}/services/{{service_id}}/client-tokens", handle_create_client_token
+    )
     router.add_post(f"{API_PREFIX}/app-tokens", handle_create_app_token)
     router.add_post(f"{API_PREFIX}/app-tokens/exchange", handle_exchange_app_login_code)
     router.add_delete(f"{API_PREFIX}/app-tokens/current", handle_delete_current_app_token)

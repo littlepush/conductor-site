@@ -10,11 +10,11 @@ from aiohttp.test_utils import TestClient
 
 from helpers import (
     PUBLIC_URL,
+    authorize_and_register_reverse,
     bearer_headers,
     cookie_headers,
     cookie_origin_headers,
     register_user,
-    run_device_authorization,
 )
 
 
@@ -22,7 +22,7 @@ from helpers import (
 async def test_service_listing_contract_fields(client: TestClient) -> None:
     """The listing carries id, device_id, name, online, last_seen_at, web_url and app_base_url."""
     cookie = (await register_user(client))[2]
-    payload = await run_device_authorization(client, cookie, device_name="Studio iMac")
+    payload = await authorize_and_register_reverse(client, cookie, device_name="Studio iMac")
     response = await client.get("/api/conductor/services", headers=cookie_headers(cookie))
     assert response.status == 200
     items = (await response.json())["items"]
@@ -52,7 +52,7 @@ async def test_services_are_invisible_to_other_accounts(client: TestClient) -> N
     """Account B never sees account A's service; B's device ids answer 404 to A."""
     cookie_a = (await register_user(client, email="alice@example.com"))[2]
     cookie_b = (await register_user(client, email="bob@example.com"))[2]
-    payload = await run_device_authorization(client, cookie_a, device_name="Alice MacBook")
+    payload = await authorize_and_register_reverse(client, cookie_a, device_name="Alice MacBook")
 
     response_b = await client.get("/api/conductor/services", headers=cookie_headers(cookie_b))
     assert response_b.status == 200
@@ -72,7 +72,7 @@ async def test_services_are_invisible_to_other_accounts(client: TestClient) -> N
 async def test_delete_device_via_account_cookie(client: TestClient) -> None:
     """The owner's cookie removes the device; the service disappears from the list."""
     cookie = (await register_user(client))[2]
-    payload = await run_device_authorization(client, cookie)
+    payload = await authorize_and_register_reverse(client, cookie)
     response = await client.delete(
         f"/api/conductor/devices/{payload['device_id']}",
         headers=cookie_origin_headers(cookie),
@@ -94,10 +94,10 @@ async def test_delete_device_via_account_cookie(client: TestClient) -> None:
 
 @pytest.mark.asyncio
 async def test_delete_device_via_its_own_token(client: TestClient) -> None:
-    """The device token removes exactly its device and then stops authenticating."""
+    """The reverse token removes exactly its device and then stops authenticating."""
     cookie = (await register_user(client))[2]
-    payload = await run_device_authorization(client, cookie)
-    headers = bearer_headers(payload["device_token"])
+    payload = await authorize_and_register_reverse(client, cookie)
+    headers = bearer_headers(payload["reverse_token"])
 
     response = await client.delete(
         f"/api/conductor/devices/{payload['device_id']}", headers=headers
@@ -112,13 +112,13 @@ async def test_delete_device_via_its_own_token(client: TestClient) -> None:
 
 
 @pytest.mark.asyncio
-async def test_device_token_cannot_delete_another_device(client: TestClient) -> None:
-    """A valid device token answers 404 when pointed at a device it does not own."""
+async def test_reverse_token_cannot_delete_another_device(client: TestClient) -> None:
+    """A valid reverse token answers 404 when pointed at a device it does not own."""
     cookie = (await register_user(client))[2]
-    payload = await run_device_authorization(client, cookie)
-    other_payload = await run_device_authorization(client, cookie, device_name="Second Box")
+    payload = await authorize_and_register_reverse(client, cookie)
+    other_payload = await authorize_and_register_reverse(client, cookie, device_name="Second Box")
     response = await client.delete(
         f"/api/conductor/devices/{other_payload['device_id']}",
-        headers=bearer_headers(payload["device_token"]),
+        headers=bearer_headers(payload["reverse_token"]),
     )
     assert response.status == 404

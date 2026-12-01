@@ -3,7 +3,7 @@
 The service uses one asyncpg pool per process. Startup takes a PostgreSQL
 transaction advisory lock before it examines the public schema, so concurrent
 processes either create the complete schema once or observe the committed
-result. This service uses schema version 2 and intentionally has no
+result. This service uses schema version 3 and intentionally has no
 SQLite migration, backup, or restore path.
 
 Usage example:
@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import asyncpg
 
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
 SCHEMA_LOCK_KEY = 842001
 
 TABLE_NAMES = frozenset(
@@ -34,6 +34,7 @@ TABLE_NAMES = frozenset(
         "external_identities",
         "external_login_requests",
         "app_login_codes",
+        "client_tokens",
     }
 )
 
@@ -85,11 +86,12 @@ _SCHEMA_STATEMENTS = (
     """,
     """
     CREATE TABLE devices (
-        id         TEXT COLLATE "C" PRIMARY KEY,
-        user_id    TEXT COLLATE "C" NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        token_hash BYTEA NOT NULL UNIQUE,
-        name       TEXT COLLATE "C" NOT NULL,
-        created_at TEXT COLLATE "C" NOT NULL
+        id                    TEXT COLLATE "C" PRIMARY KEY,
+        user_id               TEXT COLLATE "C" NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        token_hash            BYTEA NOT NULL UNIQUE,
+        registration_key_hash BYTEA NOT NULL UNIQUE CHECK(length(registration_key_hash) = 32),
+        name                  TEXT COLLATE "C" NOT NULL,
+        created_at            TEXT COLLATE "C" NOT NULL
     )
     """,
     "CREATE INDEX idx_devices_user ON devices(user_id)",
@@ -105,6 +107,17 @@ _SCHEMA_STATEMENTS = (
     )
     """,
     "CREATE INDEX idx_services_user ON services(user_id, name, id)",
+    """
+    CREATE TABLE client_tokens (
+        token_hash BYTEA PRIMARY KEY CHECK(length(token_hash) = 32),
+        pat_hash   BYTEA NOT NULL REFERENCES app_tokens(token_hash) ON DELETE CASCADE,
+        service_id TEXT COLLATE "C" NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+        expires_at TEXT COLLATE "C" NOT NULL
+    )
+    """,
+    "CREATE INDEX idx_client_tokens_pat ON client_tokens(pat_hash)",
+    "CREATE INDEX idx_client_tokens_service ON client_tokens(service_id)",
+    "CREATE INDEX idx_client_tokens_expires ON client_tokens(expires_at)",
     """
     CREATE TABLE rate_limits (
         scope             TEXT COLLATE "C" NOT NULL,
@@ -160,12 +173,12 @@ _SCHEMA_STATEMENTS = (
     )
     """,
     "CREATE INDEX idx_app_login_codes_expires ON app_login_codes(expires_at)",
-    "INSERT INTO meta(key, value) VALUES ('schema_version', '2')",
+    "INSERT INTO meta(key, value) VALUES ('schema_version', '3')",
 )
 
 
 class DatabaseSchemaError(RuntimeError):
-    """The public schema is not empty and does not match schema version 2."""
+    """The public schema is not empty and does not match schema version 3."""
 
 
 async def _setup_connection(connection: asyncpg.Connection) -> None:
@@ -199,11 +212,11 @@ class Database:
         )
 
     async def init_schema(self) -> None:
-        """Create schema version 2 in an empty public schema or verify an existing one.
+        """Create schema version 3 in an empty public schema or verify an existing one.
 
-        Any object using one of the eleven table names makes this an existing
-        schema. Existing schemas must contain all eleven names as ordinary tables
-        and must record version 2. The advisory lock and all checks or creates
+        Any object using one of the twelve table names makes this an existing
+        schema. Existing schemas must contain all twelve names as ordinary tables
+        and must record version 3. The advisory lock and all checks or creates
         share one READ COMMITTED transaction.
         """
         async with (

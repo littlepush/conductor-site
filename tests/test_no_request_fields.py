@@ -12,11 +12,11 @@ from aiohttp.test_utils import TestClient
 
 from helpers import (
     PASSWORD,
+    authorize_and_register_reverse,
     bearer_headers,
     cookie_headers,
     cookie_origin_headers,
     register_user,
-    run_device_authorization,
     start_device_authorization,
 )
 
@@ -72,7 +72,7 @@ async def test_app_token_revocation_rejects_a_request_body(client: TestClient) -
 async def test_delete_device_rejects_a_request_body(client: TestClient) -> None:
     """A body on the device deletion endpoint answers 400 and deletes nothing."""
     cookie = (await register_user(client))[2]
-    payload = await run_device_authorization(client, cookie, device_name="Guard MacBook")
+    payload = await authorize_and_register_reverse(client, cookie, device_name="Guard MacBook")
     response = await client.delete(
         f"/api/conductor/devices/{payload['device_id']}",
         json={"unexpected": True},

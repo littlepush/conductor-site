@@ -17,6 +17,7 @@ Usage examples:
 from __future__ import annotations
 
 import asyncio
+import secrets
 
 import aiohttp
 from aiohttp.test_utils import TestClient
@@ -128,6 +129,45 @@ async def run_device_authorization(
             return payload
         await asyncio.sleep(0)
     raise AssertionError("device authorization never reached approved")
+
+
+async def create_reverse_token(
+    client: TestClient,
+    pat: str,
+    device_name: str = "Study MacBook",
+    registration_key: str | None = None,
+) -> tuple[int, dict, str]:
+    """Register one podium and return status, response, and its reusable registration key."""
+    key = registration_key or secrets.token_urlsafe(32)
+    response = await client.post(
+        "/api/conductor/reverse-tokens",
+        json={"device_name": device_name, "registration_key": key},
+        headers=bearer_headers(pat),
+    )
+    return response.status, await response.json(), key
+
+
+async def authorize_and_register_reverse(
+    client: TestClient,
+    cookie_token: str,
+    device_name: str = "Study MacBook",
+) -> dict:
+    """Sign in a podium with a device code, then register its reverse connection."""
+    login = await run_device_authorization(client, cookie_token, device_name)
+    status, registration, _key = await create_reverse_token(
+        client, login["token"], device_name=device_name
+    )
+    assert status == 201, registration
+    return {**registration, "pat": login["token"]}
+
+
+async def create_client_token(client: TestClient, pat: str, service_id: str) -> tuple[int, dict]:
+    """Issue one client credential for a service."""
+    response = await client.post(
+        f"/api/conductor/services/{service_id}/client-tokens",
+        headers=bearer_headers(pat),
+    )
+    return response.status, await response.json()
 
 
 async def set_rows_expired(client: TestClient, table: str, key_column: str, key_value) -> None:

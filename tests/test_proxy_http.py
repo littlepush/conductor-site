@@ -18,7 +18,7 @@ from aiohttp.test_utils import TestClient
 from yarl import URL
 
 from conductor_service.proxy.tunnel import KEY_TUNNELS
-from helpers import PUBLIC_URL, bearer_headers, cookie_headers, register_user
+from helpers import PUBLIC_URL, bearer_headers, cookie_headers, create_client_token, register_user
 from proxy_fakes import ProxyEnv
 
 pytestmark = pytest.mark.asyncio
@@ -53,10 +53,14 @@ async def test_other_account_service_is_invisible(client: TestClient) -> None:
         response = await client.get(first.url("/api/sessions"), headers=headers)
         assert response.status == 404
         assert (await response.json())["error"]["code"] == "not_found"
-        # The iOS bearer form answers the same way.
+        # A PAT is never accepted by the proxy.
         _status2, _body2, token = await _app_token(client)
         response = await client.get(first.url("/api/sessions"), headers=bearer_headers(token))
-        assert response.status == 404
+        assert response.status == 401
+        assert response.headers["WWW-Authenticate"] == 'Bearer realm="conductor-proxy"'
+        # The other account cannot issue a client token for this service.
+        issue_status, _issue_body = await create_client_token(client, token, first.service_id)
+        assert issue_status == 404
     finally:
         await first.aclose()
 
@@ -184,6 +188,8 @@ async def test_forged_request_headers_are_stripped(client: TestClient) -> None:
     """Only the whitelisted request headers reach the local podium (§7.2)."""
     env = await ProxyEnv.create(client)
     try:
+        issue_status, issue_body = await create_client_token(client, env.pat, env.service_id)
+        assert issue_status == 201
         headers = env.cookie_headers()
         headers.update(
             {
@@ -192,7 +198,7 @@ async def test_forged_request_headers_are_stripped(client: TestClient) -> None:
                 "X-Forwarded-For": "203.0.113.9",
                 "Forwarded": "for=203.0.113.9",
                 "Host": "evil.example",
-                "Authorization": "Bearer forged",
+                "Authorization": f"Bearer {issue_body['client_token']}",
                 "Cookie": f"conductor_session={env.cookie}; local-cookie=yes",
                 "X-Podium-Cache": "spoiled",
             }
@@ -225,22 +231,24 @@ async def test_state_changing_proxy_needs_site_origin(client: TestClient) -> Non
             env.url("/api/echo"), headers=_origin_headers(env.cookie), json={}
         )
         assert response.status == 200
-        # iOS bearer form has no cookie, so no Origin requirement.
-        _status, _body, token = await _own_app_token(client, env.cookie)
+        # A client-token request has no cookie, so it needs no Origin.
+        _status, _body, token = await _own_client_token(client, env.service_id)
         response = await client.post(env.url("/api/echo"), headers=bearer_headers(token), json={})
         assert response.status == 200
     finally:
         await env.aclose()
 
 
-async def _own_app_token(client: TestClient, _cookie: str) -> tuple[int, dict, str]:
+async def _own_client_token(client: TestClient, service_id: str) -> tuple[int, dict, str]:
     response = await client.post(
         "/api/conductor/app-tokens",
         json={"email": "user@example.com", "password": "correct-horse-battery"},
     )
     body = await response.json()
     assert response.status == 201, body
-    return response.status, body, body["token"]
+    issue_status, issue_body = await create_client_token(client, body["token"], service_id)
+    assert issue_status == 201, issue_body
+    return issue_status, issue_body, issue_body["client_token"]
 
 
 async def test_response_headers_are_filtered(client: TestClient) -> None:

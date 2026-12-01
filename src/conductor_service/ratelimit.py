@@ -43,6 +43,8 @@ RATE_RULES: dict[str, RateRule] = {
     "device_poll_code": RateRule(limit=1, window_seconds=3),
     "device_poll_ip": RateRule(limit=120, window_seconds=600),
     "device_approve_user": RateRule(limit=10, window_seconds=600),
+    "reverse_token_pat": RateRule(limit=30, window_seconds=60),
+    "client_token_pat": RateRule(limit=30, window_seconds=60),
 }
 
 

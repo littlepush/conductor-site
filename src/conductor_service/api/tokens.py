@@ -1,4 +1,4 @@
-"""iOS app token APIs: exchange credentials for a token, revoke the current one (design doc §6).
+"""PAT APIs: exchange credentials for a token and revoke the current one.
 
 The exchange shares the login rate limits (design doc §6: ``login_email`` and
 ``login_ip`` count website logins and token exchanges together). The raw
@@ -17,6 +17,7 @@ import asyncio
 
 from aiohttp import web
 
+from conductor_service.access import KEY_CLIENT_FLOWS
 from conductor_service.api.common import bearer_token, peer_ip, subject_email
 from conductor_service.errors import (
     bad_request,
@@ -132,7 +133,9 @@ async def handle_delete_current_app_token(request: web.Request) -> web.Response:
     user = await store.get_user_by_app_token(sha256_digest(token), now_ts())
     if user is None:
         return unauthorized()
-    await store.delete_app_token(sha256_digest(token))
+    token_hash = sha256_digest(token)
+    await store.delete_app_token(token_hash)
+    await request.app[KEY_CLIENT_FLOWS].disconnect_pat(token_hash)
     return web.Response(status=204)
 
 

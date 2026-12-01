@@ -3,7 +3,7 @@
 - Passwords use the standard library ``hashlib.scrypt`` with a random 16-byte
   salt, n=32768, r=8, p=1, dklen=32. Salt and digest are stored separately;
   the plaintext never is.
-- Every bearer credential (web session, app token, device token, device and
+- Every bearer credential (web session, app token, reverse token, client token, device and
   user codes) is generated from cryptographically secure randomness and only
   its SHA-256 digest is stored; the raw value exists at issuance time only.
 
@@ -118,12 +118,17 @@ def new_app_login_code() -> str:
 
 
 def new_app_token() -> str:
-    """An iOS account credential (stored as SHA-256 digest, 30-day expiry)."""
+    """A PAT stored as a SHA-256 digest with a 30-day expiry."""
     return _urlsafe_token(_TOKEN_BYTES)
 
 
-def new_device_token() -> str:
-    """A podium device credential issued once at authorization approval."""
+def new_reverse_token() -> str:
+    """A credential used by one podium to open its reverse connection."""
+    return _urlsafe_token(_TOKEN_BYTES)
+
+
+def new_client_token() -> str:
+    """A short-lived credential used by one client to access one service."""
     return _urlsafe_token(_TOKEN_BYTES)
 
 

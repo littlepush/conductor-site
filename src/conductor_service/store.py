@@ -44,6 +44,23 @@ class AppLoginExchange:
     email: str
 
 
+@dataclass(frozen=True)
+class ReverseTokenRegistration:
+    """The result of registering or updating one podium connection credential."""
+
+    status: Literal["created", "replaced", "invalid_pat", "not_found"]
+    device_id: str | None = None
+    service_id: str | None = None
+
+
+@dataclass(frozen=True)
+class ClientTokenIssue:
+    """The result of issuing one service-specific client credential."""
+
+    status: Literal["created", "invalid_pat", "not_found"]
+    expires_at: str | None = None
+
+
 class Store:
     """All SQL access for the conductor service."""
 
@@ -362,6 +379,14 @@ class Store:
         )
         return deleted is True
 
+    async def app_token_expires_at(self, token_hash: bytes, now: str) -> str | None:
+        """Return the expiry of one currently valid personal access token."""
+        return await self._db.pool.fetchval(
+            "SELECT expires_at FROM app_tokens WHERE token_hash = $1 AND expires_at > $2",
+            token_hash,
+            now,
+        )
+
     # ---- device codes ----
 
     async def create_device_code(
@@ -462,6 +487,141 @@ class Store:
 
     # ---- devices and services ----
 
+    async def get_device_by_registration_key_hash(
+        self, registration_key_hash: bytes
+    ) -> asyncpg.Record | None:
+        """Return the device holding one registration key digest."""
+        return await self._db.pool.fetchrow(
+            "SELECT id, user_id FROM devices WHERE registration_key_hash = $1",
+            registration_key_hash,
+        )
+
+    async def register_reverse_token(
+        self,
+        *,
+        pat_hash: bytes,
+        registration_key_hash: bytes,
+        reverse_token_hash: bytes,
+        device_id: str,
+        service_id: str,
+        device_name: str,
+        now: str,
+    ) -> ReverseTokenRegistration:
+        """Create one device and service or replace their reverse credential atomically."""
+        async with self._transaction() as transaction:
+            pat = await transaction.fetchrow(
+                "SELECT user_id FROM app_tokens"
+                " WHERE token_hash = $1 AND expires_at > $2 FOR SHARE",
+                pat_hash,
+                now,
+            )
+            if pat is None:
+                return ReverseTokenRegistration(status="invalid_pat")
+            await transaction.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(encode($1::bytea, 'hex'), 0))",
+                registration_key_hash,
+            )
+            existing = await transaction.fetchrow(
+                "SELECT d.id, d.user_id, s.id AS service_id"
+                " FROM devices d JOIN services s ON s.device_id = d.id"
+                " WHERE d.registration_key_hash = $1 FOR UPDATE OF d, s",
+                registration_key_hash,
+            )
+            if existing is not None:
+                if existing["user_id"] != pat["user_id"]:
+                    return ReverseTokenRegistration(status="not_found")
+                await transaction.execute(
+                    "UPDATE devices SET token_hash = $1, name = $2 WHERE id = $3",
+                    reverse_token_hash,
+                    device_name,
+                    existing["id"],
+                )
+                await transaction.execute(
+                    "UPDATE services SET name = $1 WHERE id = $2",
+                    device_name,
+                    existing["service_id"],
+                )
+                return ReverseTokenRegistration(
+                    status="replaced",
+                    device_id=existing["id"],
+                    service_id=existing["service_id"],
+                )
+            await transaction.execute(
+                "INSERT INTO devices("
+                "id, user_id, token_hash, registration_key_hash, name, created_at)"
+                " VALUES ($1, $2, $3, $4, $5, $6)",
+                device_id,
+                pat["user_id"],
+                reverse_token_hash,
+                registration_key_hash,
+                device_name,
+                now,
+            )
+            await transaction.execute(
+                "INSERT INTO services(id, device_id, user_id, name, created_at)"
+                " VALUES ($1, $2, $3, $4, $5)",
+                service_id,
+                device_id,
+                pat["user_id"],
+                device_name,
+                now,
+            )
+            return ReverseTokenRegistration(
+                status="created", device_id=device_id, service_id=service_id
+            )
+
+    async def create_client_token(
+        self,
+        *,
+        pat_hash: bytes,
+        service_id: str,
+        token_hash: bytes,
+        now: str,
+        requested_expires_at: str,
+    ) -> ClientTokenIssue:
+        """Create a short-lived credential after checking its PAT and service together."""
+        async with self._transaction() as transaction:
+            pat = await transaction.fetchrow(
+                "SELECT user_id, expires_at FROM app_tokens"
+                " WHERE token_hash = $1 AND expires_at > $2 FOR SHARE",
+                pat_hash,
+                now,
+            )
+            if pat is None:
+                return ClientTokenIssue(status="invalid_pat")
+            service = await transaction.fetchrow(
+                "SELECT user_id FROM services WHERE id = $1 FOR SHARE", service_id
+            )
+            if service is None or service["user_id"] != pat["user_id"]:
+                return ClientTokenIssue(status="not_found")
+            expires_at = min(requested_expires_at, pat["expires_at"])
+            await transaction.execute("DELETE FROM client_tokens WHERE expires_at <= $1", now)
+            await transaction.execute(
+                "INSERT INTO client_tokens(token_hash, pat_hash, service_id, expires_at)"
+                " VALUES ($1, $2, $3, $4)",
+                token_hash,
+                pat_hash,
+                service_id,
+                expires_at,
+            )
+            return ClientTokenIssue(status="created", expires_at=expires_at)
+
+    async def get_client_token(self, token_hash: bytes, now: str) -> asyncpg.Record | None:
+        """Return one valid client credential while its parent PAT still exists."""
+        return await self._db.pool.fetchrow(
+            "SELECT c.pat_hash, c.service_id, c.expires_at, s.user_id"
+            " FROM client_tokens c"
+            " JOIN app_tokens p ON p.token_hash = c.pat_hash"
+            " JOIN services s ON s.id = c.service_id"
+            " WHERE c.token_hash = $1 AND c.expires_at > $2 AND p.expires_at > $2",
+            token_hash,
+            now,
+        )
+
+    async def client_token_is_valid(self, token_hash: bytes, now: str) -> bool:
+        """Check one client credential after its active flow has been registered."""
+        return await self.get_client_token(token_hash, now) is not None
+
     async def get_service(self, service_id: str) -> asyncpg.Record | None:
         """Return one service row by id."""
         return await self._db.pool.fetchrow(
@@ -491,9 +651,10 @@ class Store:
         )
 
     async def get_device_by_token_hash(self, token_hash: bytes) -> asyncpg.Record | None:
-        """Return the device associated with a device-token digest."""
+        """Return the device associated with a reverse-token digest."""
         return await self._db.pool.fetchrow(
-            "SELECT id, user_id, name, created_at FROM devices WHERE token_hash = $1", token_hash
+            "SELECT id, user_id, token_hash, name, created_at FROM devices WHERE token_hash = $1",
+            token_hash,
         )
 
     async def delete_device(self, device_id: str) -> str | None:

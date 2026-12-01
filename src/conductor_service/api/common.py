@@ -1,15 +1,15 @@
 """Shared request helpers for the account APIs: credentials, cookies, URLs.
 
 Authentication reads (design doc §4): browsers authenticate with the
-``conductor_session`` host cookie, iOS sends the account token as an
-``Authorization: Bearer`` value, podium devices send their device token the
+``conductor_session`` host cookie, native clients send the PAT as an
+``Authorization: Bearer`` value, podium devices send their reverse token the
 same way. Token digests are looked up in the store; expired rows simply do
 not match. The client IP always comes from the direct transport peer, never
 from a header (design doc §6).
 
 Usage examples:
     user = await current_web_user(request)
-    device = await bearer_device(request)
+    device = await bearer_reverse_device(request)
     attach_session_cookie(response, token)
 """
 
@@ -102,7 +102,7 @@ async def current_web_user(request: web.Request) -> asyncpg.Record | None:
 
 
 async def current_bearer_user(request: web.Request) -> asyncpg.Record | None:
-    """The account behind an iOS app token (None when absent or expired)."""
+    """The account behind a PAT (None when absent or expired)."""
     token = bearer_token(request)
     if not token:
         return None
@@ -111,15 +111,15 @@ async def current_bearer_user(request: web.Request) -> asyncpg.Record | None:
 
 
 async def current_web_or_bearer_user(request: web.Request) -> asyncpg.Record | None:
-    """Cookie first, then iOS bearer token (the /services contract, design doc §6)."""
+    """Cookie first, then PAT (the /services contract, design doc §6)."""
     user = await current_web_user(request)
     if user is not None:
         return user
     return await current_bearer_user(request)
 
 
-async def bearer_device(request: web.Request) -> asyncpg.Record | None:
-    """The device behind a device bearer token (None when absent or revoked)."""
+async def bearer_reverse_device(request: web.Request) -> asyncpg.Record | None:
+    """The device behind a reverse bearer token (None when absent or revoked)."""
     token = bearer_token(request)
     if not token:
         return None
