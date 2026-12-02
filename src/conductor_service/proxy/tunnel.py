@@ -264,6 +264,8 @@ class WsFlow:
             maxsize=WS_SEND_QUEUE_MAX_MESSAGES
         )
         self._writer_task: asyncio.Task[None] | None = None
+        self._remote_close_waiter: asyncio.Task[Any] | None = None
+        self._ordered_remote_close: tuple[int, str] | None = None
 
     async def wait_handshake(self) -> tuple[str, Any]:
         """("ready", subprotocol) or ("failed", code, message); TimeoutError after 20 s."""
@@ -318,12 +320,21 @@ class WsFlow:
         while not self._outbound.empty():
             self._outbound.get_nowait()
 
-    async def wait_writer(self) -> None:
-        """Wait for an ordered remote close to finish without cancelling it."""
-        task = self._writer_task
-        if task is not None and task is not asyncio.current_task():
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+    def arm_remote_close(self, handler_task: asyncio.Task[Any]) -> None:
+        """Wake the client handler after earlier messages reach the client."""
+        self._remote_close_waiter = handler_task
+        if self._ordered_remote_close is not None and not handler_task.done():
+            handler_task.cancel()
+
+    def ordered_remote_close(self) -> tuple[int, str] | None:
+        """Return a remote close whose preceding messages have been written."""
+        return self._ordered_remote_close
+
+    def disarm_remote_close(self, handler_task: asyncio.Task[Any]) -> None:
+        """Release the handler reference and any retained close payload."""
+        if self._remote_close_waiter is handler_task:
+            self._remote_close_waiter = None
+        self._ordered_remote_close = None
 
     async def _write_client(self) -> None:
         """Send queued messages for this flow without blocking the tunnel reader."""
@@ -335,11 +346,10 @@ class WsFlow:
                     return
                 if opcode == "close":
                     assert isinstance(payload, tuple)
-                    code, reason = payload
-                    await client_ws.close(code=code, message=reason[:120].encode("utf-8"))
-                    if not self.finished:
-                        self.finished = True
-                        self.session.retire_flow(self)
+                    self._ordered_remote_close = payload
+                    waiter = self._remote_close_waiter
+                    if waiter is not None and not waiter.done():
+                        waiter.cancel()
                     return
                 if opcode == "text":
                     assert isinstance(payload, str)

@@ -772,13 +772,13 @@ async def _proxy_ws(request: web.Request, local_path: str) -> web.StreamResponse
         protocols=(subprotocol,) if subprotocol else (),
     )
     flow.client_ws = client_ws
-    client_ended = False
     try:
         if revoked_event.is_set():
             raise asyncio.CancelledError
         await client_ws.prepare(request)
         if revoked_event.is_set() or not flow.start_writer():
             raise asyncio.CancelledError
+        flow.arm_remote_close(handler_task)
         # receive() instead of `async for`: aiohttp's iterator swallows the
         # CLOSE message (StopAsyncIteration), which would hide the close
         # code the client used (§7.2 keeps close codes).
@@ -822,7 +822,6 @@ async def _proxy_ws(request: web.Request, local_path: str) -> web.StreamResponse
                             )
                     break
             elif msg.type == web.WSMsgType.CLOSE:
-                client_ended = True
                 # A real close frame: its code travels to the podium (§7.2
                 # keeps close codes). Codes without meaning on the wire
                 # (none given / abnormal) and flows the podium already
@@ -857,31 +856,41 @@ async def _proxy_ws(request: web.Request, local_path: str) -> web.StreamResponse
                             await flow.stop_writer()
                 break
             elif msg.type in (web.WSMsgType.CLOSING, web.WSMsgType.CLOSED, web.WSMsgType.ERROR):
-                client_ended = msg.type in (web.WSMsgType.CLOSED, web.WSMsgType.ERROR)
                 break
             # PING/PONG are answered or swallowed by aiohttp (autoping).
     except asyncio.CancelledError:
-        if not revoked_event.is_set():
+        if revoked_event.is_set():
+            if not client_ws.prepared:
+                return _proxy_unauthorized()
+            with contextlib.suppress(Exception):
+                await client_ws.close(code=1008, message=b"client token expired or revoked")
+        elif (remote_close := flow.ordered_remote_close()) is not None:
+            code, reason = remote_close
+            handler_task.uncancel()
+            try:
+                await client_ws.close(code=code, message=reason[:120].encode("utf-8"))
+            except asyncio.CancelledError:
+                if not revoked_event.is_set():
+                    raise
+                with contextlib.suppress(Exception):
+                    await client_ws.close(code=1008, message=b"client token expired or revoked")
+            flow.finished = True
+            session.retire_flow(flow)
+        else:
             raise
-        if not client_ws.prepared:
-            return _proxy_unauthorized()
-        with contextlib.suppress(Exception):
-            await client_ws.close(code=1008, message=b"client token expired or revoked")
     finally:
+        flow.disarm_remote_close(handler_task)
         if registry_id is not None:
             await request.app[KEY_CLIENT_FLOWS].unregister(registry_id)
-        if flow.remote_closed and not client_ended and not flow.finished:
-            await flow.wait_writer()
-        if client_ended or not flow.remote_closed or flow.finished:
-            if not flow.finished:
-                if flow.remote_closed:
-                    flow.finished = True
-                    session.retire_flow(flow)
-                else:
-                    with contextlib.suppress(Exception):
-                        await session.send_cancel(flow, "client_disconnected")
-            await flow.stop_writer()
-            session.retire_flow(flow)
+        if not flow.finished:
+            if flow.remote_closed:
+                flow.finished = True
+                session.retire_flow(flow)
+            else:
+                with contextlib.suppress(Exception):
+                    await session.send_cancel(flow, "client_disconnected")
+        await flow.stop_writer()
+        session.retire_flow(flow)
     return client_ws
 
 
