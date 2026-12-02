@@ -400,6 +400,66 @@ async def test_pat_revocation_cancels_a_blocked_websocket_tunnel_send(
         await env.aclose()
 
 
+async def test_pat_revocation_during_remote_close_still_uses_1008(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Authorization invalidation replaces a remote close that has not been sent yet."""
+    env = await ProxyEnv.create(client, with_bridge=False)
+    close_started = asyncio.Event()
+    allow_remote_close = asyncio.Event()
+    original_close = web.WebSocketResponse.close
+    ws = None
+
+    async def paused_close(self, *, code=1000, message=b"", drain=True):
+        if code == 4321:
+            close_started.set()
+            await allow_remote_close.wait()
+        return await original_close(self, code=code, message=message, drain=drain)
+
+    monkeypatch.setattr(web.WebSocketResponse, "close", paused_close)
+    try:
+        status, issued = await create_client_token(client, env.pat, env.service_id)
+        assert status == 201
+        connection = asyncio.create_task(
+            client.ws_connect(env.url("/ws/client"), headers=bearer_headers(issued["client_token"]))
+        )
+        opened, _data = await env.tunnel.receive_until("ws_open")
+        await env.tunnel.send_frame(
+            {
+                "v": 1,
+                "id": opened["id"],
+                "type": "ws_ready",
+                "status": 101,
+                "subprotocol": None,
+            }
+        )
+        ws = await asyncio.wait_for(connection, 5)
+        await env.tunnel.send_frame(
+            {
+                "v": 1,
+                "id": opened["id"],
+                "type": "ws_close",
+                "code": 4321,
+                "reason": "remote close",
+            }
+        )
+        await asyncio.wait_for(close_started.wait(), 5)
+
+        revoked = await asyncio.wait_for(
+            client.delete("/api/conductor/app-tokens/current", headers=bearer_headers(env.pat)),
+            1,
+        )
+        assert revoked.status == 204
+        closed = await asyncio.wait_for(ws.receive(), 5)
+        assert closed.type == WSMsgType.CLOSE
+        assert ws.close_code == 1008
+    finally:
+        allow_remote_close.set()
+        if ws is not None:
+            await ws.close()
+        await env.aclose()
+
+
 async def test_pat_revocation_cuts_a_finished_http_response_still_writing(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:

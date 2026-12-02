@@ -345,6 +345,80 @@ async def test_slow_websocket_writer_does_not_block_other_flows(
         await env.aclose()
 
 
+async def test_tunnel_shutdown_cleans_writer_after_remote_close(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tunnel shutdown stops a blocked writer after the remote close is queued."""
+    env = await ProxyEnv.create(client, with_bridge=False, ping_interval=None)
+    write_started = asyncio.Event()
+    allow_write = asyncio.Event()
+    original_send_str = web.WebSocketResponse.send_str
+    ws = None
+
+    async def paused_send_str(self, data, compress=None):
+        if data == "blocked-before-close":
+            write_started.set()
+            await allow_write.wait()
+        return await original_send_str(self, data, compress=compress)
+
+    monkeypatch.setattr(web.WebSocketResponse, "send_str", paused_send_str)
+    try:
+        connection = asyncio.create_task(
+            client.ws_connect(env.url("/ws/client"), headers=_origin_headers(env.cookie))
+        )
+        opened, _data = await env.tunnel.receive_until("ws_open")
+        flow_id = opened["id"]
+        await env.tunnel.send_frame(
+            {
+                "v": 1,
+                "id": flow_id,
+                "type": "ws_ready",
+                "status": 101,
+                "subprotocol": None,
+            }
+        )
+        ws = await asyncio.wait_for(connection, 5)
+        session = client.app[KEY_TUNNELS][env.service_id]
+        flow = session._ws_flows[flow_id]
+
+        await env.tunnel.send_frame(
+            {
+                "v": 1,
+                "id": flow_id,
+                "type": "ws_data",
+                "opcode": "text",
+                "direction": "to_client",
+            },
+            b"blocked-before-close",
+        )
+        await asyncio.wait_for(write_started.wait(), 5)
+        await env.tunnel.send_frame(
+            {"v": 1, "id": flow_id, "type": "ws_close", "code": 4321, "reason": "done"}
+        )
+        for _ in range(100):
+            if flow.remote_closed:
+                break
+            await asyncio.sleep(0.01)
+        assert flow.remote_closed
+        assert flow_id in session._ws_flows
+
+        await env.tunnel.close()
+        closed = await asyncio.wait_for(ws.receive(), 5)
+        assert closed.type == WSMsgType.CLOSE
+        assert ws.close_code == 1001
+        for _ in range(100):
+            if flow._writer_task is None:
+                break
+            await asyncio.sleep(0.01)
+        assert flow._writer_task is None
+        assert flow._outbound.empty()
+    finally:
+        allow_write.set()
+        if ws is not None:
+            await ws.close()
+        await env.aclose()
+
+
 async def test_oversized_message_closes_with_1009(client: TestClient) -> None:
     """Messages over the announced maximum never reach the podium (§7.2).
 

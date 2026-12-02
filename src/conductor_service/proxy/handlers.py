@@ -685,9 +685,7 @@ async def _proxy_ws(request: web.Request, local_path: str) -> web.StreamResponse
 
         async def close_for_invalid_token() -> None:
             handler_was_cancelled = handler_task.cancelling() > 0
-            if flow.finished:
-                await flow.stop_writer()
-                return
+            was_finished = flow.finished
             flow.finished = True
             flow.resolve_failed("client_token_invalid", "client token expired or revoked")
             session.retire_flow(flow)
@@ -695,7 +693,7 @@ async def _proxy_ws(request: web.Request, local_path: str) -> web.StreamResponse
             await flow.stop_writer()
             if flow.client_ws is not None and not handler_was_cancelled:
                 handler_task.cancel()
-            if forwarding_started:
+            if forwarding_started and not was_finished:
                 _schedule_cancel_frame(session, flow.flow_id)
 
         async def invalidate_flow() -> None:
@@ -869,11 +867,12 @@ async def _proxy_ws(request: web.Request, local_path: str) -> web.StreamResponse
     finally:
         if registry_id is not None:
             await request.app[KEY_CLIENT_FLOWS].unregister(registry_id)
-        if not flow.finished:
-            with contextlib.suppress(Exception):
-                await session.send_cancel(flow, "client_disconnected")
-        await flow.stop_writer()
-        session.retire_flow(flow)
+        if not flow.remote_closed or flow.finished:
+            if not flow.finished:
+                with contextlib.suppress(Exception):
+                    await session.send_cancel(flow, "client_disconnected")
+            await flow.stop_writer()
+            session.retire_flow(flow)
     return client_ws
 
 

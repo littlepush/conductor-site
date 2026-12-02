@@ -329,8 +329,10 @@ class WsFlow:
                 if opcode == "close":
                     assert isinstance(payload, tuple)
                     code, reason = payload
-                    self.finished = True
                     await client_ws.close(code=code, message=reason[:120].encode("utf-8"))
+                    if not self.finished:
+                        self.finished = True
+                        self.session.retire_flow(self)
                     return
                 if opcode == "text":
                     assert isinstance(payload, str)
@@ -349,6 +351,9 @@ class WsFlow:
             with contextlib.suppress(Exception):
                 await self.session.send_cancel(self, "client_disconnected")
             self._close_client(1000, "client disconnected")
+        finally:
+            if self._writer_task is asyncio.current_task():
+                self._writer_task = None
 
     async def mark_dead(self) -> None:
         """Terminate the flow on session death: fail a pending handshake, cut a live socket."""
@@ -662,6 +667,9 @@ class TunnelSession:
                 # anything else would tear down the whole tunnel.
                 logger.debug("ignoring ws_close for retired websocket: %s", flow_id)
                 return
+            if flow.remote_closed:
+                logger.debug("ignoring repeated ws_close for websocket: %s", flow_id)
+                return
             code = header.get("code", 1000)
             if isinstance(code, bool) or not isinstance(code, int) or not 1000 <= code <= 4999:
                 code = 1000
@@ -672,7 +680,6 @@ class TunnelSession:
                 await flow.stop_writer()
                 flow._close_client(1013, "client is not consuming messages")
                 return
-            self.retire_flow(flow)
             return
         # hello/ready live in the connect handshake; request frames and cancel
         # travel conductor -> podium only (§7.2).
@@ -689,6 +696,8 @@ class TunnelSession:
             return
         ws_flow = self._ws_flows.get(flow_id)
         if ws_flow is not None:
+            if ws_flow.remote_closed:
+                return
             if ws_flow.finished:
                 raise ProtocolError(f"error frame for finished websocket: {flow_id}")
             ws_flow.finished = True
@@ -714,6 +723,8 @@ class TunnelSession:
             if self._is_retired(flow_id):
                 return  # cancelled; drop the in-flight message
             raise ProtocolError(f"ws_data for unknown websocket: {flow_id}")
+        if flow.remote_closed:
+            return
         if not flow.ready_received:
             raise ProtocolError(f"ws_data before ws_ready: {flow_id}")
         if header.get("direction") != "to_client":
