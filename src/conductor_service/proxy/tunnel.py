@@ -318,6 +318,13 @@ class WsFlow:
         while not self._outbound.empty():
             self._outbound.get_nowait()
 
+    async def wait_writer(self) -> None:
+        """Wait for an ordered remote close to finish without cancelling it."""
+        task = self._writer_task
+        if task is not None and task is not asyncio.current_task():
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
     async def _write_client(self) -> None:
         """Send queued messages for this flow without blocking the tunnel reader."""
         try:

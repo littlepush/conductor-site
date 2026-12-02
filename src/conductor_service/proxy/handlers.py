@@ -870,6 +870,8 @@ async def _proxy_ws(request: web.Request, local_path: str) -> web.StreamResponse
     finally:
         if registry_id is not None:
             await request.app[KEY_CLIENT_FLOWS].unregister(registry_id)
+        if flow.remote_closed and not client_ended and not flow.finished:
+            await flow.wait_writer()
         if client_ended or not flow.remote_closed or flow.finished:
             if not flow.finished:
                 if flow.remote_closed:
