@@ -772,6 +772,7 @@ async def _proxy_ws(request: web.Request, local_path: str) -> web.StreamResponse
         protocols=(subprotocol,) if subprotocol else (),
     )
     flow.client_ws = client_ws
+    client_ended = False
     try:
         if revoked_event.is_set():
             raise asyncio.CancelledError
@@ -821,6 +822,7 @@ async def _proxy_ws(request: web.Request, local_path: str) -> web.StreamResponse
                             )
                     break
             elif msg.type == web.WSMsgType.CLOSE:
+                client_ended = True
                 # A real close frame: its code travels to the podium (§7.2
                 # keeps close codes). Codes without meaning on the wire
                 # (none given / abnormal) and flows the podium already
@@ -855,6 +857,7 @@ async def _proxy_ws(request: web.Request, local_path: str) -> web.StreamResponse
                             await flow.stop_writer()
                 break
             elif msg.type in (web.WSMsgType.CLOSING, web.WSMsgType.CLOSED, web.WSMsgType.ERROR):
+                client_ended = msg.type in (web.WSMsgType.CLOSED, web.WSMsgType.ERROR)
                 break
             # PING/PONG are answered or swallowed by aiohttp (autoping).
     except asyncio.CancelledError:
@@ -867,10 +870,14 @@ async def _proxy_ws(request: web.Request, local_path: str) -> web.StreamResponse
     finally:
         if registry_id is not None:
             await request.app[KEY_CLIENT_FLOWS].unregister(registry_id)
-        if not flow.remote_closed or flow.finished:
+        if client_ended or not flow.remote_closed or flow.finished:
             if not flow.finished:
-                with contextlib.suppress(Exception):
-                    await session.send_cancel(flow, "client_disconnected")
+                if flow.remote_closed:
+                    flow.finished = True
+                    session.retire_flow(flow)
+                else:
+                    with contextlib.suppress(Exception):
+                        await session.send_cancel(flow, "client_disconnected")
             await flow.stop_writer()
             session.retire_flow(flow)
     return client_ws
