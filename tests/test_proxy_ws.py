@@ -11,9 +11,10 @@ import contextlib
 from typing import Any
 
 import pytest
-from aiohttp import WSMsgType, WSServerHandshakeError
+from aiohttp import WSMsgType, WSServerHandshakeError, web
 from aiohttp.test_utils import TestClient
 
+from conductor_service.proxy.tunnel import KEY_TUNNELS
 from helpers import (
     PUBLIC_URL,
     bearer_headers,
@@ -135,6 +136,212 @@ async def test_ws_messages_round_trip_both_directions(client: TestClient) -> Non
         assert reply.data == b"bin:" + LARGE_MESSAGE
         await ws.close()
     finally:
+        await env.aclose()
+
+
+async def test_messages_before_client_handshake_are_delivered_once_in_order(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Messages following ws_ready wait for client preparation without ending the tunnel."""
+    env = await ProxyEnv.create(client, with_bridge=False)
+    prepare_started = asyncio.Event()
+    allow_prepare = asyncio.Event()
+    original_prepare = web.WebSocketResponse.prepare
+    connection: asyncio.Task[Any] | None = None
+    ws = None
+
+    async def paused_prepare(self, request):
+        if request.path == env.url("/ws/client"):
+            prepare_started.set()
+            await allow_prepare.wait()
+        return await original_prepare(self, request)
+
+    monkeypatch.setattr(web.WebSocketResponse, "prepare", paused_prepare)
+    try:
+        connection = asyncio.create_task(
+            client.ws_connect(env.url("/ws/client"), headers=_origin_headers(env.cookie))
+        )
+        opened, _data = await env.tunnel.receive_until("ws_open")
+        flow_id = opened["id"]
+        await env.tunnel.send_frame(
+            {
+                "v": 1,
+                "id": flow_id,
+                "type": "ws_ready",
+                "status": 101,
+                "subprotocol": None,
+            }
+        )
+        await env.tunnel.send_frame(
+            {
+                "v": 1,
+                "id": flow_id,
+                "type": "ws_data",
+                "opcode": "text",
+                "direction": "to_client",
+            },
+            b"hello",
+        )
+        await env.tunnel.send_frame(
+            {
+                "v": 1,
+                "id": flow_id,
+                "type": "ws_data",
+                "opcode": "binary",
+                "direction": "to_client",
+            },
+            b"second",
+        )
+        await env.tunnel.send_frame(
+            {
+                "v": 1,
+                "id": flow_id,
+                "type": "ws_close",
+                "code": 4321,
+                "reason": "complete",
+            }
+        )
+        await asyncio.wait_for(prepare_started.wait(), 5)
+
+        pending_http = asyncio.create_task(
+            client.get(env.url("/api/parallel"), headers=env.cookie_headers())
+        )
+        request_start, _data = await env.tunnel.receive_until("request_start")
+        await env.tunnel.receive_until("request_end")
+        request_id = request_start["id"]
+        await env.tunnel.send_frame(
+            {
+                "v": 1,
+                "id": request_id,
+                "type": "response_start",
+                "status": 200,
+                "headers": {"Content-Type": "text/plain", "Content-Length": "2"},
+            }
+        )
+        await env.tunnel.send_frame({"v": 1, "id": request_id, "type": "response_data"}, b"ok")
+        await env.tunnel.send_frame({"v": 1, "id": request_id, "type": "response_end"})
+        response = await asyncio.wait_for(pending_http, 5)
+        assert response.status == 200
+        assert await response.text() == "ok"
+
+        allow_prepare.set()
+        ws = await asyncio.wait_for(connection, 5)
+        first = await asyncio.wait_for(ws.receive(), 5)
+        second = await asyncio.wait_for(ws.receive(), 5)
+        closed = await asyncio.wait_for(ws.receive(), 5)
+        assert first.type == WSMsgType.TEXT and first.data == "hello"
+        assert second.type == WSMsgType.BINARY and second.data == b"second"
+        assert closed.type == WSMsgType.CLOSE and ws.close_code == 4321
+    finally:
+        allow_prepare.set()
+        if connection is not None and not connection.done():
+            connection.cancel()
+            await asyncio.gather(connection, return_exceptions=True)
+        if ws is not None:
+            await ws.close()
+        await env.aclose()
+
+
+async def test_slow_websocket_writer_does_not_block_other_flows(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A waiting client write does not pause another WebSocket, HTTP, or tunnel ping."""
+    env = await ProxyEnv.create(client, with_bridge=False, ping_interval=None)
+    write_started = asyncio.Event()
+    allow_write = asyncio.Event()
+    original_send_str = web.WebSocketResponse.send_str
+    slow_ws = None
+    fast_ws = None
+
+    async def open_websocket() -> tuple[Any, str]:
+        connection = asyncio.create_task(
+            client.ws_connect(env.url("/ws/client"), headers=_origin_headers(env.cookie))
+        )
+        opened, _data = await env.tunnel.receive_until("ws_open")
+        await env.tunnel.send_frame(
+            {
+                "v": 1,
+                "id": opened["id"],
+                "type": "ws_ready",
+                "status": 101,
+                "subprotocol": None,
+            }
+        )
+        return await asyncio.wait_for(connection, 5), opened["id"]
+
+    async def paused_send_str(self, data, compress=None):
+        if data == "blocked":
+            write_started.set()
+            await allow_write.wait()
+        return await original_send_str(self, data, compress=compress)
+
+    try:
+        slow_ws, slow_id = await open_websocket()
+        fast_ws, fast_id = await open_websocket()
+        monkeypatch.setattr(web.WebSocketResponse, "send_str", paused_send_str)
+
+        await env.tunnel.send_frame(
+            {
+                "v": 1,
+                "id": slow_id,
+                "type": "ws_data",
+                "opcode": "text",
+                "direction": "to_client",
+            },
+            b"blocked",
+        )
+        await asyncio.wait_for(write_started.wait(), 5)
+        await env.tunnel.send_frame(
+            {
+                "v": 1,
+                "id": fast_id,
+                "type": "ws_data",
+                "opcode": "text",
+                "direction": "to_client",
+            },
+            b"fast",
+        )
+
+        pending_http = asyncio.create_task(
+            client.get(env.url("/api/parallel"), headers=env.cookie_headers())
+        )
+        request_start, _data = await env.tunnel.receive_until("request_start")
+        await env.tunnel.receive_until("request_end")
+        request_id = request_start["id"]
+        await env.tunnel.send_frame(
+            {
+                "v": 1,
+                "id": request_id,
+                "type": "response_start",
+                "status": 204,
+                "headers": {},
+            }
+        )
+        await env.tunnel.send_frame({"v": 1, "id": request_id, "type": "response_end"})
+
+        session = client.app[KEY_TUNNELS][env.service_id]
+        previous_activity = session._last_activity
+        await env.tunnel.ws.ping()
+        for _ in range(100):
+            if session._last_activity > previous_activity:
+                break
+            await asyncio.sleep(0.01)
+
+        fast = await asyncio.wait_for(fast_ws.receive(), 5)
+        response = await asyncio.wait_for(pending_http, 5)
+        assert fast.type == WSMsgType.TEXT and fast.data == "fast"
+        assert response.status == 204
+        assert session._last_activity > previous_activity
+
+        allow_write.set()
+        slow = await asyncio.wait_for(slow_ws.receive(), 5)
+        assert slow.type == WSMsgType.TEXT and slow.data == "blocked"
+    finally:
+        allow_write.set()
+        if slow_ws is not None:
+            await slow_ws.close()
+        if fast_ws is not None:
+            await fast_ws.close()
         await env.aclose()
 
 

@@ -684,13 +684,16 @@ async def _proxy_ws(request: web.Request, local_path: str) -> web.StreamResponse
     if grant is not None:
 
         async def close_for_invalid_token() -> None:
+            handler_was_cancelled = handler_task.cancelling() > 0
             if flow.finished:
+                await flow.stop_writer()
                 return
             flow.finished = True
             flow.resolve_failed("client_token_invalid", "client token expired or revoked")
             session.retire_flow(flow)
             revoked_event.set()
-            if flow.client_ws is not None and flow.client_ws.prepared:
+            await flow.stop_writer()
+            if flow.client_ws is not None and not handler_was_cancelled:
                 handler_task.cancel()
             if forwarding_started:
                 _schedule_cancel_frame(session, flow.flow_id)
@@ -775,8 +778,7 @@ async def _proxy_ws(request: web.Request, local_path: str) -> web.StreamResponse
         if revoked_event.is_set():
             raise asyncio.CancelledError
         await client_ws.prepare(request)
-        flow.handshake_done = True
-        if revoked_event.is_set():
+        if revoked_event.is_set() or not flow.start_writer():
             raise asyncio.CancelledError
         # receive() instead of `async for`: aiohttp's iterator swallows the
         # CLOSE message (StopAsyncIteration), which would hide the close
@@ -794,7 +796,7 @@ async def _proxy_ws(request: web.Request, local_path: str) -> web.StreamResponse
                     with contextlib.suppress(Exception):
                         await client_ws.close(code=1009, message=b"message too big")
                     break
-                if flow.finished:
+                if flow.finished or flow.remote_closed:
                     break
 
                 opcode = "text" if msg.type == web.WSMsgType.TEXT else "binary"
@@ -825,7 +827,12 @@ async def _proxy_ws(request: web.Request, local_path: str) -> web.StreamResponse
                 # keeps close codes). Codes without meaning on the wire
                 # (none given / abnormal) and flows the podium already
                 # ended fall back to cancel; abrupt drops use cancel too.
-                if isinstance(msg.data, int) and msg.data not in (1005, 1006) and not flow.finished:
+                if (
+                    isinstance(msg.data, int)
+                    and msg.data not in (1005, 1006)
+                    and not flow.finished
+                    and not flow.remote_closed
+                ):
 
                     async def send_ws_close(
                         code: int = msg.data, reason: str = msg.extra or ""
@@ -847,6 +854,7 @@ async def _proxy_ws(request: web.Request, local_path: str) -> web.StreamResponse
                         if sent is not False:
                             flow.finished = True
                             session.retire_flow(flow)
+                            await flow.stop_writer()
                 break
             elif msg.type in (web.WSMsgType.CLOSING, web.WSMsgType.CLOSED, web.WSMsgType.ERROR):
                 break
@@ -864,6 +872,7 @@ async def _proxy_ws(request: web.Request, local_path: str) -> web.StreamResponse
         if not flow.finished:
             with contextlib.suppress(Exception):
                 await session.send_cancel(flow, "client_disconnected")
+        await flow.stop_writer()
         session.retire_flow(flow)
     return client_ws
 

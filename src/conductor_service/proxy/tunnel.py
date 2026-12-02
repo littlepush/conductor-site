@@ -10,10 +10,11 @@ client-side handlers that opened flows:
   client stops consuming is abandoned at the §7.2 8 MiB pending bound
   (its response is cut and the podium told to stop) — the read loop never
   waits on one flow, so the other in-flight requests keep interleaving.
-- WebSocket: `ws_ready` resolves the handshake future, `ws_data` messages
-  are written to the client one at a time (§7.2: per id and direction one
-  message in flight, the next read only after the write completed) and
-  `ws_close` carries the local close code to the client.
+- WebSocket: `ws_ready` resolves the handshake future. Valid `ws_data`
+  messages received while the client handshake is completing are retained,
+  then one writer task per flow sends them to the client in order. A slow
+  client therefore cannot pause the shared tunnel reader. `ws_close` carries
+  the local close code to the client.
 - `error` frames end exactly one request: mapped to the §7.2 status table
   while no response headers have been written, otherwise the stream is cut.
 
@@ -86,6 +87,10 @@ WATCHDOG_INTERVAL_SECONDS = 5.0
 # pausing the shared read (§7.2: different requests interleave).
 MAX_IN_FLIGHT_REQUESTS = 128
 RESPONSE_BUFFER_MAX_PENDING_BYTES = 8 * 1024 * 1024
+# Each WebSocket flow has one complete-message queue. The announced message
+# size limit still applies to every entry; this count limits how much work one
+# slow client may retain without imposing the HTTP byte limit on WebSockets.
+WS_SEND_QUEUE_MAX_MESSAGES = 64
 # Wake-up cadence of an unarmed stage wait (see HttpFlow.wait_event).
 _UNARMED_DEADLINE_POLL_SECONDS = 0.25
 # Retired request ids remembered for in-flight frame tolerance (§7.2).
@@ -244,15 +249,21 @@ class HttpFlow:
 
 
 class WsFlow:
-    """One forwarded client WebSocket and its pending ws_open handshake."""
+    """One forwarded client WebSocket with an independent ordered writer."""
 
     def __init__(self, session: TunnelSession, flow_id: str) -> None:
         self.session = session
         self.flow_id = flow_id
         self.finished = False
+        self.ready_received = False
+        self.remote_closed = False
         self.handshake_done = False
         self.client_ws: web.WebSocketResponse | None = None
         self._ready: asyncio.Future[tuple[str, Any]] = asyncio.get_running_loop().create_future()
+        self._outbound: asyncio.Queue[tuple[str, str | bytes | tuple[int, str]]] = asyncio.Queue(
+            maxsize=WS_SEND_QUEUE_MAX_MESSAGES
+        )
+        self._writer_task: asyncio.Task[None] | None = None
 
     async def wait_handshake(self) -> tuple[str, Any]:
         """("ready", subprotocol) or ("failed", code, message); TimeoutError after 20 s."""
@@ -260,18 +271,93 @@ class WsFlow:
 
     def resolve_ready(self, subprotocol: str | None) -> None:
         if not self._ready.done():
+            self.ready_received = True
             self._ready.set_result((WS_READY, subprotocol))
 
     def resolve_failed(self, code: str, message: str) -> None:
         if not self._ready.done():
             self._ready.set_result((WS_FAILED, code, message))
 
-    def mark_dead(self) -> None:
+    def enqueue(self, opcode: str, payload: str | bytes) -> bool:
+        """Retain one complete message without waiting for the client writer."""
+        if self.finished or self.remote_closed:
+            return False
+        try:
+            self._outbound.put_nowait((opcode, payload))
+        except asyncio.QueueFull:
+            return False
+        return True
+
+    def enqueue_close(self, code: int, reason: str) -> bool:
+        """Queue the remote close after all earlier application messages."""
+        if self.finished or self.remote_closed:
+            return False
+        try:
+            self._outbound.put_nowait(("close", (code, reason)))
+        except asyncio.QueueFull:
+            return False
+        self.remote_closed = True
+        return True
+
+    def start_writer(self) -> bool:
+        """Start ordered delivery after the client WebSocket handshake succeeds."""
+        if self.finished or self.client_ws is None or self._writer_task is not None:
+            return False
+        self.handshake_done = True
+        self._writer_task = asyncio.create_task(self._write_client())
+        return True
+
+    async def stop_writer(self) -> None:
+        """Stop delivery and release every queued message."""
+        task = self._writer_task
+        self._writer_task = None
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        while not self._outbound.empty():
+            self._outbound.get_nowait()
+
+    async def _write_client(self) -> None:
+        """Send queued messages for this flow without blocking the tunnel reader."""
+        try:
+            while True:
+                opcode, payload = await self._outbound.get()
+                client_ws = self.client_ws
+                if client_ws is None:
+                    return
+                if opcode == "close":
+                    assert isinstance(payload, tuple)
+                    code, reason = payload
+                    self.finished = True
+                    await client_ws.close(code=code, message=reason[:120].encode("utf-8"))
+                    return
+                if opcode == "text":
+                    assert isinstance(payload, str)
+                    await client_ws.send_str(payload)
+                else:
+                    assert isinstance(payload, bytes)
+                    await client_ws.send_bytes(payload)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug(
+                "client websocket writer failed for flow %s",
+                self.flow_id,
+                exc_info=True,
+            )
+            with contextlib.suppress(Exception):
+                await self.session.send_cancel(self, "client_disconnected")
+            self._close_client(1000, "client disconnected")
+
+    async def mark_dead(self) -> None:
         """Terminate the flow on session death: fail a pending handshake, cut a live socket."""
         if self.finished:
+            await self.stop_writer()
             return
         self.finished = True
         self.resolve_failed("service_offline", "the service connection was lost")
+        await self.stop_writer()
         if self.client_ws is not None and not self.client_ws.closed:
             self._close_client(1001, "service disconnected")
 
@@ -356,6 +442,8 @@ class TunnelSession:
             return
         flow.finished = True
         self.retire_flow(flow)
+        if isinstance(flow, WsFlow):
+            await flow.stop_writer()
         await self.send_frame(
             {"v": PROTOCOL_VERSION, "id": flow.flow_id, "type": "cancel", "reason": reason}
         )
@@ -498,7 +586,7 @@ class TunnelSession:
             flow.mark_dead()
         self._http_flows.clear()
         for flow in list(self._ws_flows.values()):
-            flow.mark_dead()
+            await flow.mark_dead()
         self._ws_flows.clear()
         with contextlib.suppress(Exception):
             if not self._ws.closed:
@@ -568,7 +656,7 @@ class TunnelSession:
             return
         if frame_type == "ws_close":
             flow = self._ws_flows.get(flow_id)
-            if flow is None or flow.finished or not flow.handshake_done:
+            if flow is None or flow.finished or not flow.ready_received:
                 # Both ends close the same flow around the same time, so a
                 # late ws_close for a retired id is normal and ignored;
                 # anything else would tear down the whole tunnel.
@@ -578,9 +666,13 @@ class TunnelSession:
             if isinstance(code, bool) or not isinstance(code, int) or not 1000 <= code <= 4999:
                 code = 1000
             reason = header.get("reason")
-            flow.finished = True
+            if not flow.enqueue_close(code, reason if isinstance(reason, str) else ""):
+                flow.finished = True
+                self.retire_flow(flow)
+                await flow.stop_writer()
+                flow._close_client(1013, "client is not consuming messages")
+                return
             self.retire_flow(flow)
-            flow._close_client(code, reason if isinstance(reason, str) else "")
             return
         # hello/ready live in the connect handshake; request frames and cancel
         # travel conductor -> podium only (§7.2).
@@ -601,6 +693,7 @@ class TunnelSession:
                 raise ProtocolError(f"error frame for finished websocket: {flow_id}")
             ws_flow.finished = True
             self.retire_flow(ws_flow)
+            await ws_flow.stop_writer()
             if not ws_flow.handshake_done:
                 ws_flow.resolve_failed(
                     str(header.get("code", "upstream_error")), header.get("message", "")
@@ -615,12 +708,14 @@ class TunnelSession:
         raise ProtocolError(f"error frame for unknown request: {flow_id}")
 
     async def _dispatch_ws_data(self, flow_id: str, header: dict[str, Any], data: bytes) -> None:
-        """Write one whole podium message to the client (one in flight per direction)."""
+        """Validate and queue one whole podium message without waiting on its client."""
         flow = self._ws_flows.get(flow_id)
-        if flow is None or flow.finished or not flow.handshake_done:
+        if flow is None or flow.finished:
             if self._is_retired(flow_id):
                 return  # cancelled; drop the in-flight message
             raise ProtocolError(f"ws_data for unknown websocket: {flow_id}")
+        if not flow.ready_received:
+            raise ProtocolError(f"ws_data before ws_ready: {flow_id}")
         if header.get("direction") != "to_client":
             raise ProtocolError("the conductor only sends to_podium ws_data")
         opcode = header.get("opcode")
@@ -629,21 +724,14 @@ class TunnelSession:
         announced = self.websocket_max_message_bytes
         if announced is not None and len(data) > announced:
             raise ProtocolError("ws_data message exceeds the announced maximum")
-        client_ws = flow.client_ws
-        if client_ws is None:
-            raise ProtocolError(f"ws_data before the client handshake completed: {flow_id}")
-        try:
-            if opcode == "text":
-                await client_ws.send_str(data.decode("utf-8"))
-            else:
-                await client_ws.send_bytes(data)
-        except (ConnectionError, RuntimeError):
-            # The client went away mid-message; tell the podium to drop the flow.
-            await self.send_cancel(flow, "client_disconnected")
-            flow._close_client(1000, "client disconnected")
+        payload: str | bytes = data.decode("utf-8") if opcode == "text" else data
+        if flow.enqueue(opcode, payload):
             return
-        if not flow.finished:
-            self._last_activity = _now()
+        # This client is not consuming fast enough. End only its flow; the
+        # retired id absorbs frames already sent by Podium while other flows
+        # continue through the shared reader.
+        await self.send_cancel(flow, "client_disconnected")
+        flow._close_client(1013, "client is not consuming messages")
 
 
 def new_flow_id() -> str:
