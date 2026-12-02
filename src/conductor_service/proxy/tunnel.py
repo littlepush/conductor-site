@@ -266,6 +266,7 @@ class WsFlow:
         self._writer_task: asyncio.Task[None] | None = None
         self._remote_close_waiter: asyncio.Task[Any] | None = None
         self._ordered_remote_close: tuple[int, str] | None = None
+        self._remote_close_wake_pending = False
 
     async def wait_handshake(self) -> tuple[str, Any]:
         """("ready", subprotocol) or ("failed", code, message); TimeoutError after 20 s."""
@@ -324,10 +325,18 @@ class WsFlow:
         """Wake the client handler after earlier messages reach the client."""
         self._remote_close_waiter = handler_task
         if self._ordered_remote_close is not None and not handler_task.done():
-            handler_task.cancel()
+            self._remote_close_wake_pending = handler_task.cancel()
 
-    def ordered_remote_close(self) -> tuple[int, str] | None:
-        """Return a remote close whose preceding messages have been written."""
+    def consume_remote_close_wake(self, handler_task: asyncio.Task[Any]) -> tuple[int, str] | None:
+        """Consume the sole cancellation sent by the ordered writer."""
+        if (
+            not self._remote_close_wake_pending
+            or self._ordered_remote_close is None
+            or handler_task.cancelling() != 1
+        ):
+            return None
+        self._remote_close_wake_pending = False
+        handler_task.uncancel()
         return self._ordered_remote_close
 
     def disarm_remote_close(self, handler_task: asyncio.Task[Any]) -> None:
@@ -335,6 +344,7 @@ class WsFlow:
         if self._remote_close_waiter is handler_task:
             self._remote_close_waiter = None
         self._ordered_remote_close = None
+        self._remote_close_wake_pending = False
 
     async def _write_client(self) -> None:
         """Send queued messages for this flow without blocking the tunnel reader."""
@@ -349,7 +359,7 @@ class WsFlow:
                     self._ordered_remote_close = payload
                     waiter = self._remote_close_waiter
                     if waiter is not None and not waiter.done():
-                        waiter.cancel()
+                        self._remote_close_wake_pending = waiter.cancel()
                     return
                 if opcode == "text":
                     assert isinstance(payload, str)

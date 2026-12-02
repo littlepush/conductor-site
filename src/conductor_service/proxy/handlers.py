@@ -864,9 +864,8 @@ async def _proxy_ws(request: web.Request, local_path: str) -> web.StreamResponse
                 return _proxy_unauthorized()
             with contextlib.suppress(Exception):
                 await client_ws.close(code=1008, message=b"client token expired or revoked")
-        elif (remote_close := flow.ordered_remote_close()) is not None:
+        elif (remote_close := flow.consume_remote_close_wake(handler_task)) is not None:
             code, reason = remote_close
-            handler_task.uncancel()
             try:
                 await client_ws.close(code=code, message=reason[:120].encode("utf-8"))
             except asyncio.CancelledError:

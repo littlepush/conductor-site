@@ -492,6 +492,76 @@ async def test_client_close_cleans_writer_after_remote_close(
         await env.aclose()
 
 
+async def test_external_cancellation_wins_after_remote_close_wake(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An external cancellation does not become an ordered remote close."""
+    env = await ProxyEnv.create(client, with_bridge=False, ping_interval=None)
+    remote_wake_seen = asyncio.Event()
+    wrong_close_started = asyncio.Event()
+    original_receive = web.WebSocketResponse.receive
+    original_close = web.WebSocketResponse.close
+    ws = None
+
+    async def pause_after_remote_wake(self, timeout=None):
+        try:
+            return await original_receive(self, timeout=timeout)
+        except asyncio.CancelledError:
+            if not remote_wake_seen.is_set():
+                remote_wake_seen.set()
+                await asyncio.Future()
+            raise
+
+    async def block_remote_close(self, *, code=1000, message=b"", drain=True):
+        if code == 4321:
+            wrong_close_started.set()
+            await asyncio.Future()
+        return await original_close(self, code=code, message=message, drain=drain)
+
+    monkeypatch.setattr(web.WebSocketResponse, "receive", pause_after_remote_wake)
+    monkeypatch.setattr(web.WebSocketResponse, "close", block_remote_close)
+    try:
+        connection = asyncio.create_task(
+            client.ws_connect(env.url("/ws/client"), headers=_origin_headers(env.cookie))
+        )
+        opened, _data = await env.tunnel.receive_until("ws_open")
+        flow_id = opened["id"]
+        await env.tunnel.send_frame(
+            {
+                "v": 1,
+                "id": flow_id,
+                "type": "ws_ready",
+                "status": 101,
+                "subprotocol": None,
+            }
+        )
+        ws = await asyncio.wait_for(connection, 5)
+        session = client.app[KEY_TUNNELS][env.service_id]
+        flow = session._ws_flows[flow_id]
+        handler_task = flow._remote_close_waiter
+        assert handler_task is not None
+
+        await env.tunnel.send_frame(
+            {"v": 1, "id": flow_id, "type": "ws_close", "code": 4321, "reason": "done"}
+        )
+        await asyncio.wait_for(remote_wake_seen.wait(), 5)
+        handler_task.cancel()
+
+        for _ in range(100):
+            if flow.finished and flow._writer_task is None and flow_id not in session._ws_flows:
+                break
+            await asyncio.sleep(0.01)
+        assert not wrong_close_started.is_set()
+        assert flow.finished
+        assert flow._writer_task is None
+        assert flow._outbound.empty()
+        assert flow_id not in session._ws_flows
+    finally:
+        if ws is not None:
+            await ws.close()
+        await env.aclose()
+
+
 async def test_oversized_message_closes_with_1009(client: TestClient) -> None:
     """Messages over the announced maximum never reach the podium (§7.2).
 
