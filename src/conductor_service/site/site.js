@@ -100,6 +100,77 @@ function formatLastSeen(value) {
   return match ? `${match[1]} ${match[2]} UTC` : "—";
 }
 
+/* ---- product home ---- */
+
+async function initHomePage() {
+  const accountState = document.getElementById("home-account-state");
+
+  function addText(text, className = "") {
+    const value = document.createElement("span");
+    value.className = className;
+    value.textContent = text;
+    accountState.appendChild(value);
+  }
+
+  function addLink(text, href) {
+    const link = document.createElement("a");
+    link.className = "home-sign-in";
+    link.href = href;
+    link.textContent = text;
+    accountState.appendChild(link);
+  }
+
+  function showChecking() {
+    accountState.replaceChildren();
+    accountState.setAttribute("aria-busy", "true");
+    addText("Checking account…");
+  }
+
+  function showSignedIn(email) {
+    accountState.replaceChildren();
+    accountState.setAttribute("aria-busy", "false");
+    addText(email, "home-account-email");
+    addLink("Services", "/services");
+  }
+
+  function showSignedOut() {
+    accountState.replaceChildren();
+    accountState.setAttribute("aria-busy", "false");
+    addLink("Sign in", "/login");
+  }
+
+  function showUnavailable() {
+    accountState.replaceChildren();
+    accountState.setAttribute("aria-busy", "false");
+    addText("Account unavailable.");
+    const retry = document.createElement("button");
+    retry.className = "home-account-retry";
+    retry.type = "button";
+    retry.textContent = "Retry";
+    retry.addEventListener("click", loadAccount);
+    accountState.appendChild(retry);
+  }
+
+  async function loadAccount() {
+    showChecking();
+    try {
+      const result = await api("/api/conductor/me");
+      const email = result.body && result.body.user && result.body.user.email;
+      if (result.status === 200 && typeof email === "string" && email.length > 0) {
+        showSignedIn(email);
+      } else if (result.status === 401) {
+        showSignedOut();
+      } else {
+        showUnavailable();
+      }
+    } catch {
+      showUnavailable();
+    }
+  }
+
+  await loadAccount();
+}
+
 /* ---- login / register (S4.1 / S4.2) ---- */
 
 const EXTERNAL_CALLBACK_ERRORS = {
@@ -743,6 +814,7 @@ async function initActivatePage() {
 
 document.addEventListener("DOMContentLoaded", () => {
   const page = document.body.dataset.page;
+  if (page === "home") initHomePage();
   if (page === "login") {
     initExternalAuth();
     initAuthForm("login");

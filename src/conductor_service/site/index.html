@@ -21,7 +21,15 @@
         <a href="#download">Download</a>
       </nav>
       <div class="home-account-actions">
-        <a class="home-sign-in" href="/login">Sign in</a>
+        <div
+          class="home-account-state"
+          id="home-account-state"
+          role="status"
+          aria-live="polite"
+          aria-busy="true"
+        >
+          <span>Checking account…</span>
+        </div>
         <a class="home-header-cta" href="#download">Get Conductor <span aria-hidden="true">↗</span></a>
       </div>
     </header>
@@ -157,5 +165,6 @@
       </a>
       <p>Many agents. One coordinated result.</p>
     </footer>
+    <script src="/site/site.js"></script>
   </body>
 </html>

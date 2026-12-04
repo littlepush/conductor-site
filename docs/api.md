@@ -60,7 +60,7 @@ This document describes all external behaviors of the conductor service: website
 ### 2.1 Website Page (No server-side session logic, the page calls the account API itself in the browser)
 | Path | Page | Description |
 |---|---|---|
-| `/` | Product Home | Introduction and login/register entry |
+| `/` | Product Home | Introduction plus account navigation; calls `GET /api/conductor/me`, shows the account and Services for 200, Sign in for 401, and a retry action for other failures |
 | `/login`, `/register` | Account Page | Login page lists external login methods according to configuration; both pages support `?next=` to redirect back to the original page |
 | `/app-login/{provider}` | App External Login Confirmation | Confirms the provider selected in C Major before starting external authentication; accepts one `state` and one `code_challenge` query value |
 | `/services` | Services List | Page calls `GET /api/conductor/me` itself, redirects to `/login?next=` if 401 |

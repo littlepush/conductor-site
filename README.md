@@ -59,7 +59,7 @@ the account APIs.
 
 | Path | Page |
 |---|---|
-| `/` | Product home (intro + sign-in / register entries) |
+| `/` | Product home; checks the website session and shows Services for a signed-in account, Sign in for 401, or a retry action for other failures |
 | `/login`, `/register` | Account pages; login lists enabled external providers and both pages honor `?next=` |
 | `/app-login/{provider}` | C Major external sign-in confirmation page |
 | `/services` | Signed-in service list (session checked by the page; 401 jumps to `/login?next=`) |

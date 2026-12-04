@@ -149,6 +149,29 @@ async def test_home_page_links_to_public_source(client: TestClient) -> None:
 
 
 @pytest.mark.asyncio
+async def test_home_page_loads_dynamic_account_state(client: TestClient) -> None:
+    """The home page checks the session before showing account navigation."""
+    response = await client.get("/")
+    body = await response.text()
+    script = (
+        Path(__file__).parents[1] / "src" / "conductor_service" / "site" / "site.js"
+    ).read_text()
+
+    assert 'id="home-account-state"' in body
+    assert 'aria-live="polite"' in body
+    assert 'aria-busy="true"' in body
+    assert "Checking account…" in body
+    assert '<script src="/site/site.js"></script>' in body
+    assert 'api("/api/conductor/me")' in script
+    assert "result.status === 200" in script
+    assert "result.status === 401" in script
+    assert 'addLink("Services", "/services")' in script
+    assert 'addLink("Sign in", "/login")' in script
+    assert 'retry.addEventListener("click", loadAccount)' in script
+    assert 'if (page === "home") initHomePage();' in script
+
+
+@pytest.mark.asyncio
 async def test_login_page_contains_external_sign_in_controls(client: TestClient) -> None:
     """The login page exposes the dynamic provider region without hiding the password form."""
     response = await client.get("/login")
