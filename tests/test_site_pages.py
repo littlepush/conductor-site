@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient
+
+from helpers import cookie_headers, login_user, register_user
 
 PAGE_EXPECTS = {
     "/": "One template.",
@@ -149,26 +153,125 @@ async def test_home_page_links_to_public_source(client: TestClient) -> None:
 
 
 @pytest.mark.asyncio
-async def test_home_page_loads_dynamic_account_state(client: TestClient) -> None:
-    """The home page checks the session before showing account navigation."""
+async def test_home_page_loads_account_script(client: TestClient) -> None:
+    """The home page starts in a neutral state and loads its account script."""
     response = await client.get("/")
     body = await response.text()
-    script = (
-        Path(__file__).parents[1] / "src" / "conductor_service" / "site" / "site.js"
-    ).read_text()
 
     assert 'id="home-account-state"' in body
     assert 'aria-live="polite"' in body
     assert 'aria-busy="true"' in body
     assert "Checking account…" in body
     assert '<script src="/site/site.js"></script>' in body
-    assert 'api("/api/conductor/me")' in script
-    assert "result.status === 200" in script
-    assert "result.status === 401" in script
-    assert 'addLink("Services", "/services")' in script
-    assert 'addLink("Sign in", "/login")' in script
-    assert 'retry.addEventListener("click", loadAccount)' in script
-    assert 'if (page === "home") initHomePage();' in script
+
+
+async def run_home_page_script(
+    mode: str,
+    *,
+    base_url: str = "",
+    cookie: str = "",
+) -> dict:
+    """Run the committed homepage script and return its rendered account state."""
+    repository = Path(__file__).parents[1]
+    process = await asyncio.create_subprocess_exec(
+        "node",
+        repository / "tests" / "home_page_script_runner.mjs",
+        repository / "src" / "conductor_service" / "site" / "site.js",
+        mode,
+        base_url,
+        cookie,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await process.communicate()
+    assert process.returncode == 0, stderr.decode()
+    return json.loads(stdout)
+
+
+@pytest.mark.asyncio
+async def test_login_then_home_page_shows_account_and_services(client: TestClient) -> None:
+    """A password login followed by home renders the account returned by the real API."""
+    registered, _, _ = await register_user(client, email="homepage@example.com")
+    assert registered == 201
+    logged_in, _, cookie = await login_user(client, email="homepage@example.com")
+    assert logged_in == 200
+    assert cookie
+
+    home = await client.get("/", headers=cookie_headers(cookie))
+    assert home.status == 200
+    assert '<script src="/site/site.js"></script>' in await home.text()
+
+    state = await run_home_page_script(
+        "real",
+        base_url=str(client.make_url("/")),
+        cookie=cookie,
+    )
+    assert state == {
+        "text": "homepage@example.com\nServices",
+        "busy": "false",
+        "links": [{"text": "Services", "href": "/services"}],
+        "buttons": [],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    (
+        (
+            "pending",
+            {"text": "Checking account…", "busy": "true", "links": [], "buttons": []},
+        ),
+        (
+            "unauthorized",
+            {
+                "text": "Sign in",
+                "busy": "false",
+                "links": [{"text": "Sign in", "href": "/login"}],
+                "buttons": [],
+            },
+        ),
+        (
+            "server-error",
+            {
+                "text": "Account unavailable.\nRetry",
+                "busy": "false",
+                "links": [],
+                "buttons": ["Retry"],
+            },
+        ),
+        (
+            "network-error",
+            {
+                "text": "Account unavailable.\nRetry",
+                "busy": "false",
+                "links": [],
+                "buttons": ["Retry"],
+            },
+        ),
+    ),
+)
+async def test_home_page_renders_account_request_states(mode: str, expected: dict) -> None:
+    """Pending, signed-out, server-error and network-error states render distinct actions."""
+    assert await run_home_page_script(mode) == expected
+
+
+@pytest.mark.asyncio
+async def test_home_page_retry_recovers_from_server_error() -> None:
+    """Retry repeats the account request and replaces the error with signed-in navigation."""
+    states = await run_home_page_script("retry")
+    assert states["before"] == {
+        "text": "Account unavailable.\nRetry",
+        "busy": "false",
+        "links": [],
+        "buttons": ["Retry"],
+    }
+    assert states["after"] == {
+        "text": "recovered@example.com\nServices",
+        "busy": "false",
+        "links": [{"text": "Services", "href": "/services"}],
+        "buttons": [],
+    }
 
 
 @pytest.mark.asyncio
