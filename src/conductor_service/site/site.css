@@ -254,6 +254,21 @@ body {
   margin-top: var(--space-md);
 }
 
+.enterprise-task-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-sm);
+  margin-top: var(--space-sm);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.enterprise-task-pagination[hidden] {
+  display: none;
+}
+
 .enterprise-task-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto auto;

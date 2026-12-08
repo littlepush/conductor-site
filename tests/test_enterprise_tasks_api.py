@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 import uuid
@@ -119,6 +120,19 @@ async def _create_session(
     )
 
 
+async def _release_enterprise_lock_after_requests(
+    client: TestClient, enterprise_id: str, *requests
+):
+    async with client.app[KEY_DB].pool.acquire() as connection, connection.transaction():
+        await connection.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))",
+            enterprise_id,
+        )
+        tasks = [asyncio.create_task(request) for request in requests]
+        await asyncio.sleep(0.1)
+    return await asyncio.gather(*tasks)
+
+
 @pytest.mark.asyncio
 async def test_iam_creates_two_turns_and_reads_enterprise_task_history(
     client: TestClient,
@@ -198,6 +212,53 @@ async def test_iam_creates_two_turns_and_reads_enterprise_task_history(
     )
     assert cancelled.status == 200, await cancelled.text()
     assert (await cancelled.json())["state"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_same_keys_replay_after_queue_reaches_limit(client: TestClient) -> None:
+    enterprise_id, cookie = await _enterprise(client)
+    endpoint_id, _cluster_id = await _runtime_and_endpoint(client, enterprise_id, cookie)
+    token = await _iam_token(client, enterprise_id, cookie, ["tasks:create"])
+    client.app[KEY_ENTERPRISE_TASKS]._max_queued_tasks = 1
+
+    first, replay = await _release_enterprise_lock_after_requests(
+        client,
+        enterprise_id,
+        _create_session(client, enterprise_id, token, endpoint_id, key="concurrent-session"),
+        _create_session(client, enterprise_id, token, endpoint_id, key="concurrent-session"),
+    )
+    assert [first.status, replay.status] == [202, 202]
+    first_body, replay_body = await asyncio.gather(first.json(), replay.json())
+    assert first_body["session"]["id"] == replay_body["session"]["id"]
+    assert first_body["task"]["id"] == replay_body["task"]["id"]
+
+    session_id = first_body["session"]["id"]
+    client.app[KEY_ENTERPRISE_TASKS]._max_queued_tasks = 2
+
+    async def add_task():
+        return await client.post(
+            f"{PREFIX}/enterprises/{enterprise_id}/sessions/{session_id}/tasks",
+            json={"text": "same second turn"},
+            headers={**bearer_headers(token), "Idempotency-Key": "concurrent-task"},
+        )
+
+    second, second_replay = await _release_enterprise_lock_after_requests(
+        client,
+        enterprise_id,
+        add_task(),
+        add_task(),
+    )
+    assert [second.status, second_replay.status] == [202, 202]
+    second_body, second_replay_body = await asyncio.gather(second.json(), second_replay.json())
+    assert second_body["id"] == second_replay_body["id"]
+    assert second_body["session_seq"] == 2
+    assert (
+        await client.app[KEY_DB].pool.fetchval(
+            "SELECT COUNT(*) FROM enterprise_agent_tasks WHERE enterprise_id = $1",
+            uuid.UUID(enterprise_id),
+        )
+        == 2
+    )
 
 
 @pytest.mark.asyncio

@@ -430,6 +430,10 @@ class EnterpriseStore:
         """
         enterprise_uuid = uuid.UUID(enterprise_id)
         async with self._db.pool.acquire() as connection, connection.transaction():
+            await connection.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))",
+                str(enterprise_uuid),
+            )
             row = await self._request_key_row(
                 connection, enterprise_uuid, operation, parent_id, key
             )

@@ -28,6 +28,20 @@ function postJson(path, payload) {
   });
 }
 
+function requestKeyFor(state, fingerprint) {
+  const serialized = JSON.stringify(fingerprint);
+  if (state.fingerprint !== serialized) {
+    state.fingerprint = serialized;
+    state.key = crypto.randomUUID();
+  }
+  return state.key;
+}
+
+function clearRequestKey(state) {
+  state.fingerprint = null;
+  state.key = null;
+}
+
 /** "code · message" of the uniform error body (or a fallback when the body is not that shape). */
 function errorText(body, fallback) {
   const code = body && body.error && typeof body.error.code === "string" ? body.error.code : "error";
@@ -726,9 +740,16 @@ async function initEnterpriseTasks() {
   const loading = document.getElementById("enterprise-tasks-loading");
   const empty = document.getElementById("enterprise-tasks-empty");
   const error = document.getElementById("enterprise-tasks-error");
+  const pagination = document.getElementById("enterprise-task-pagination");
+  const previousPage = document.getElementById("enterprise-tasks-previous");
+  const nextPage = document.getElementById("enterprise-tasks-next");
+  const pageStatus = document.getElementById("enterprise-task-page-status");
+  const taskPageSize = 100;
+  const sessionRequest = { fingerprint: null, key: null };
+  const followupRequest = { fingerprint: null, key: null };
+  let taskOffset = 0;
   let endpoints = [];
 
-  const requestKey = () => crypto.randomUUID();
   const enterprisePath = (suffix) =>
     `${prefix}/enterprises/${encodeURIComponent(enterpriseSelect.value)}${suffix}`;
 
@@ -817,6 +838,14 @@ async function initEnterpriseTasks() {
     }
   }
 
+  function renderTaskPagination(total, count) {
+    pagination.hidden = total === 0;
+    previousPage.disabled = taskOffset === 0;
+    nextPage.disabled = taskOffset + count >= total;
+    const first = total === 0 ? 0 : taskOffset + 1;
+    pageStatus.textContent = `${first}–${taskOffset + count} of ${total}`;
+  }
+
   async function loadEnterpriseResources() {
     if (!enterpriseSelect.value) return;
     loading.hidden = false;
@@ -824,7 +853,7 @@ async function initEnterpriseTasks() {
     const [endpointResult, sessionResult, taskResult] = await Promise.all([
       api(enterprisePath("/llm-endpoints?limit=100")),
       api(enterprisePath("/sessions?limit=100")),
-      api(enterprisePath("/tasks?limit=100")),
+      api(enterprisePath(`/tasks?limit=${taskPageSize}&offset=${taskOffset}`)),
     ]);
     loading.hidden = true;
     if (endpointResult.status !== 200 || sessionResult.status !== 200 || taskResult.status !== 200) {
@@ -834,11 +863,17 @@ async function initEnterpriseTasks() {
       );
       return;
     }
+    if (taskOffset > 0 && taskResult.body.total > 0 && taskResult.body.items.length === 0) {
+      taskOffset = Math.floor((taskResult.body.total - 1) / taskPageSize) * taskPageSize;
+      await loadEnterpriseResources();
+      return;
+    }
     endpoints = endpointResult.body.items.filter((item) => item.enabled);
     fillSelect(endpointSelect, endpoints, (item) => `${item.name} · ${item.provider}`);
     syncModels();
     fillSelect(sessionSelect, sessionResult.body.items, (item) => `${item.provider}/${item.model} · ${item.id}`);
     renderTasks(taskResult.body.items);
+    renderTaskPagination(taskResult.body.total, taskResult.body.items.length);
   }
 
   async function loadEnterprises() {
@@ -861,37 +896,68 @@ async function initEnterpriseTasks() {
   }
 
   endpointSelect.addEventListener("change", syncModels);
-  enterpriseSelect.addEventListener("change", loadEnterpriseResources);
+  enterpriseSelect.addEventListener("change", async () => {
+    taskOffset = 0;
+    await loadEnterpriseResources();
+  });
   document.getElementById("enterprise-tasks-refresh").addEventListener("click", loadEnterpriseResources);
+  previousPage.addEventListener("click", async () => {
+    taskOffset = Math.max(0, taskOffset - taskPageSize);
+    await loadEnterpriseResources();
+  });
+  nextPage.addEventListener("click", async () => {
+    taskOffset += taskPageSize;
+    await loadEnterpriseResources();
+  });
   document.getElementById("enterprise-session-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const text = document.getElementById("enterprise-first-task").value;
+    const payload = {
+      llm_endpoint_id: endpointSelect.value,
+      model: modelSelect.value,
+      first_task: { text },
+    };
+    const requestKey = requestKeyFor(sessionRequest, {
+      enterprise_id: enterpriseSelect.value,
+      ...payload,
+    });
     const result = await api(enterprisePath("/sessions"), {
       method: "POST",
-      headers: { "Content-Type": "application/json", "Idempotency-Key": requestKey() },
-      body: JSON.stringify({
-        llm_endpoint_id: endpointSelect.value,
-        model: modelSelect.value,
-        first_task: { text },
-      }),
+      headers: { "Content-Type": "application/json", "Idempotency-Key": requestKey },
+      body: JSON.stringify(payload),
     });
     if (result.status !== 202) showError(result.body, "Session creation failed.");
-    else document.getElementById("enterprise-first-task").value = "";
+    else {
+      clearRequestKey(sessionRequest);
+      document.getElementById("enterprise-first-task").value = "";
+      taskOffset = 0;
+    }
     await loadEnterpriseResources();
   });
   document.getElementById("enterprise-followup-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const text = document.getElementById("enterprise-followup-task").value;
+    const sessionId = sessionSelect.value;
+    const payload = { text };
+    const requestKey = requestKeyFor(followupRequest, {
+      enterprise_id: enterpriseSelect.value,
+      session_id: sessionId,
+      ...payload,
+    });
     const result = await api(
-      enterprisePath(`/sessions/${encodeURIComponent(sessionSelect.value)}/tasks`),
+      enterprisePath(`/sessions/${encodeURIComponent(sessionId)}/tasks`),
       {
         method: "POST",
-        headers: { "Content-Type": "application/json", "Idempotency-Key": requestKey() },
-        body: JSON.stringify({ text }),
+        headers: { "Content-Type": "application/json", "Idempotency-Key": requestKey },
+        body: JSON.stringify(payload),
       },
     );
     if (result.status !== 202) showError(result.body, "Task submission failed.");
-    else document.getElementById("enterprise-followup-task").value = "";
+    else {
+      clearRequestKey(followupRequest);
+      document.getElementById("enterprise-followup-task").value = "";
+      taskOffset = 0;
+    }
     await loadEnterpriseResources();
   });
 
