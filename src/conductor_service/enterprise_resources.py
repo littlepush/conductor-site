@@ -602,7 +602,6 @@ class EnterpriseResources:
     ) -> None:
         enterprise_id = cluster["enterprise_id"]
         by_ordinal = {item.ordinal: item for item in observation.instances}
-        stopped_owners: list[tuple[str, str]] = []
         async with self._db.pool.acquire() as connection, connection.transaction():
             await EnterpriseScheduler._lock_enterprise(connection, enterprise_id)
             instances = await connection.fetch(
@@ -650,8 +649,6 @@ class EnterpriseResources:
                         old_boot_id,
                         now,
                     )
-                if old_boot_id is not None and confirmed_boot_id == old_boot_id:
-                    stopped_owners.append((str(instance["id"]), str(old_boot_id)))
                 if (
                     old_boot_id is not None
                     and new_boot_id != old_boot_id
@@ -734,23 +731,31 @@ class EnterpriseResources:
                     now,
                 )
             await self._update_cluster_health(connection, cluster["id"], now)
-        for instance_id, boot_id in stopped_owners:
-            sessions = await self._db.pool.fetch(
-                "SELECT id FROM enterprise_agent_sessions"
-                " WHERE enterprise_id = $1 AND owner_instance_id = $2"
-                "   AND owner_boot_id = $3 AND active_task_id IS NULL",
-                enterprise_id,
-                uuid.UUID(instance_id),
-                uuid.UUID(boot_id),
+        await self._release_confirmed_session_owners(enterprise_id, cluster["id"], now)
+
+    async def _release_confirmed_session_owners(
+        self, enterprise_id: uuid.UUID, cluster_id: uuid.UUID, now: datetime
+    ) -> None:
+        sessions = await self._db.pool.fetch(
+            "SELECT s.id, s.owner_instance_id, s.owner_boot_id"
+            " FROM enterprise_agent_sessions s"
+            " JOIN enterprise_runtime_instances i"
+            "   ON i.enterprise_id = s.enterprise_id AND i.id = s.owner_instance_id"
+            " WHERE s.enterprise_id = $1 AND i.cluster_id = $2"
+            "   AND s.active_task_id IS NULL"
+            "   AND s.owner_boot_id = i.confirmed_stopped_boot_id"
+            "   AND i.confirmed_stopped_at IS NOT NULL",
+            enterprise_id,
+            cluster_id,
+        )
+        for session in sessions:
+            await self._scheduler.confirm_session_owner_stopped(
+                enterprise_id=str(enterprise_id),
+                session_id=str(session["id"]),
+                instance_id=str(session["owner_instance_id"]),
+                boot_id=str(session["owner_boot_id"]),
+                now=now,
             )
-            for session in sessions:
-                await self._scheduler.confirm_session_owner_stopped(
-                    enterprise_id=str(enterprise_id),
-                    session_id=str(session["id"]),
-                    instance_id=instance_id,
-                    boot_id=boot_id,
-                    now=now,
-                )
 
     @staticmethod
     async def _complete_scale(

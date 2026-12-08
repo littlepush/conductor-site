@@ -449,7 +449,7 @@ async def test_drain_observes_restarted_containers_before_admission(runtime_clie
 
 
 @pytest.mark.asyncio
-async def test_confirmed_boot_stop_releases_only_idle_session_owner(runtime_client) -> None:
+async def test_persisted_boot_stop_releases_idle_owner_after_restart(runtime_client) -> None:
     client, driver = runtime_client
     enterprise_id, cookie = await _enterprise(client)
     cluster = await _create_cluster(client, enterprise_id, cookie, replicas=1)
@@ -491,8 +491,18 @@ async def test_confirmed_boot_stop_releases_only_idle_session_owner(runtime_clie
         now,
     )
 
+    new_boot_id = uuid.uuid5(uuid.NAMESPACE_URL, f"{cluster['id']}:0:1")
+    await client.app[KEY_DB].pool.execute(
+        "UPDATE enterprise_runtime_instances"
+        " SET boot_id = $3, confirmed_stopped_boot_id = $4, confirmed_stopped_at = $5"
+        " WHERE enterprise_id = $1 AND id = $2",
+        uuid.UUID(enterprise_id),
+        instance["id"],
+        new_boot_id,
+        instance["boot_id"],
+        now,
+    )
     driver.boot_generation = 1
-    driver.confirmed_stopped[0] = str(instance["boot_id"])
     await resources.run_once(datetime.now(UTC))
 
     session = await client.app[KEY_DB].pool.fetchrow(
