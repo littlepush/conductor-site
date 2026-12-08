@@ -72,6 +72,7 @@ class RuntimeOperation:
     response: str | None
     error_code: str | None
     error_message: str | None
+    updated_at: datetime
 
 
 @dataclass
@@ -379,6 +380,7 @@ class EnterpriseScheduler:
                 "SELECT t.session_id, t.session_seq, t.instance_id,"
                 " t.owner_epoch AS task_owner_epoch, t.admitted, t.state AS task_state,"
                 " t.terminal_target, t.accepted_boot_id, t.podium_turn_id,"
+                " t.podium_updated_at,"
                 " s.active_task_id, s.owner_instance_id, s.owner_boot_id,"
                 " s.owner_epoch AS session_owner_epoch, s.podium_session_id,"
                 " s.checkpoint_generation, s.checkpoint_manifest_sha256,"
@@ -416,6 +418,11 @@ class EnterpriseScheduler:
                 operation.session_id,
             ):
                 return False
+            if (
+                row["podium_updated_at"] is not None
+                and operation.updated_at < row["podium_updated_at"]
+            ):
+                return True
 
             if operation.state in _TERMINAL_STATES - {"timed_out"}:
                 if not operation.processes_reaped:
@@ -459,6 +466,7 @@ class EnterpriseScheduler:
                     " ever_spawned = $7, processes_reaped = true, phase = NULL,"
                     " response = $8, waiting = NULL, error_code = $9, error_message = $10,"
                     " observed_at = $11, finished_at = $11, updated_at = $11,"
+                    " podium_updated_at = $12,"
                     " dispatch_claim_id = NULL, dispatch_claim_until = NULL"
                     " WHERE enterprise_id = $1 AND id = $2",
                     enterprise_uuid,
@@ -472,6 +480,7 @@ class EnterpriseScheduler:
                     operation.error_code,
                     operation.error_message,
                     now,
+                    operation.updated_at,
                 )
                 if operation.session_id is not None and row["podium_session_id"] is None:
                     await connection.execute(
@@ -512,6 +521,7 @@ class EnterpriseScheduler:
                 " error_code = CASE WHEN terminal_target IS NULL THEN $12 ELSE error_code END,"
                 " error_message = CASE WHEN terminal_target IS NULL THEN $13 ELSE error_message END,"
                 " observed_at = $14, updated_at = $14,"
+                " podium_updated_at = $15,"
                 " started_at = CASE WHEN $3 IN ('running', 'waiting_input')"
                 "   THEN COALESCE(started_at, $14) ELSE started_at END,"
                 " dispatch_claim_id = NULL, dispatch_claim_until = NULL"
@@ -532,6 +542,7 @@ class EnterpriseScheduler:
                 operation.error_code,
                 operation.error_message,
                 now,
+                operation.updated_at,
             )
             if operation.session_id is not None and row["podium_session_id"] is None:
                 await connection.execute(

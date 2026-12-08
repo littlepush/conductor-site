@@ -844,6 +844,7 @@ class _ManagedClient:
                 response=None,
                 error_code=None,
                 error_message=None,
+                updated_at=datetime.now(UTC),
             )
             self.operations[operation_id] = operation
             if self.lose_first_put_response:
@@ -874,6 +875,7 @@ class _ManagedClient:
                 response=None,
                 error_code=reason,
                 error_message="cancelled",
+                updated_at=datetime.now(UTC),
             )
         operation = RuntimeOperation(
             **{
@@ -883,6 +885,7 @@ class _ManagedClient:
                 "phase": None,
                 "error_code": reason,
                 "error_message": "cancelled",
+                "updated_at": datetime.now(UTC),
             }
         )
         self.operations[operation_id] = operation
@@ -904,6 +907,7 @@ class _ManagedClient:
                 "state": "running",
                 "waiting": None,
                 "phase": "executing",
+                "updated_at": datetime.now(UTC),
             }
         )
         self.operations[operation_id] = operation
@@ -997,6 +1001,7 @@ async def test_delivery_retries_lost_response_and_releases_only_verified_termina
             "phase": None,
             "checkpoint_generation": str(generation),
             "response": "done",
+            "updated_at": datetime.now(UTC),
         }
     )
     await delivery.run_once(datetime.now(UTC))
@@ -1059,6 +1064,7 @@ async def test_delivery_persists_cancel_and_answer_results(client: TestClient) -
                 "options": ["yes", "no"],
                 "questions": [],
             },
+            "updated_at": datetime.now(UTC),
         }
     )
     await delivery.run_once(datetime.now(UTC))
@@ -1078,15 +1084,6 @@ async def test_delivery_persists_cancel_and_answer_results(client: TestClient) -
         now=datetime.now(UTC),
     )
     assert status == "pending"
-    managed.lose_first_answer_response = True
-    await delivery.run_once(datetime.now(UTC))
-    pending = await client.app[KEY_DB].pool.fetchrow(
-        "SELECT state, result_code FROM enterprise_task_answers WHERE id = $1",
-        uuid.UUID(answer_id),
-    )
-    assert pending is not None and tuple(pending) == ("pending", None)
-    assert managed.answer_attempts == 1
-
     await client.app[KEY_DB].pool.execute("CREATE SCHEMA podium_runtime")
     await client.app[KEY_DB].pool.execute(
         "CREATE TABLE podium_runtime.managed_answers("
@@ -1096,6 +1093,30 @@ async def test_delivery_persists_cancel_and_answer_results(client: TestClient) -
     await client.app[KEY_DB].pool.execute(
         "INSERT INTO podium_runtime.managed_answers(enterprise_id, answer_id, result_json)"
         " VALUES ($1, $2, $3)",
+        context.enterprise_id,
+        uuid.UUID(answer_id),
+        json.dumps({"accepted": None, "operation_id": str(task_id)}),
+    )
+    managed.lose_first_answer_response = True
+    await delivery.run_once(datetime.now(UTC))
+    pending = await client.app[KEY_DB].pool.fetchrow(
+        "SELECT state, result_code FROM enterprise_task_answers WHERE id = $1",
+        uuid.UUID(answer_id),
+    )
+    assert pending is not None and tuple(pending) == ("pending", None)
+    assert managed.answer_attempts == 1
+
+    await delivery.run_once(datetime.now(UTC))
+    still_pending = await client.app[KEY_DB].pool.fetchrow(
+        "SELECT state, result_code FROM enterprise_task_answers WHERE id = $1",
+        uuid.UUID(answer_id),
+    )
+    assert still_pending is not None and tuple(still_pending) == ("pending", None)
+    assert managed.answer_attempts == 2
+
+    await client.app[KEY_DB].pool.execute(
+        "UPDATE podium_runtime.managed_answers SET result_json = $3"
+        " WHERE enterprise_id = $1 AND answer_id = $2",
         context.enterprise_id,
         uuid.UUID(answer_id),
         json.dumps({"accepted": True, "code": None, "message": None}),
@@ -1108,7 +1129,7 @@ async def test_delivery_persists_cancel_and_answer_results(client: TestClient) -
     task = await delivery.get_task(str(context.enterprise_id), str(task_id))
     assert answer is not None and tuple(answer) == ("accepted", None)
     assert task is not None and task["state"] == "running"
-    assert managed.answer_attempts == 1
+    assert managed.answer_attempts == 2
 
     assert (
         await delivery.request_cancel(
@@ -1129,7 +1150,11 @@ async def test_delivery_persists_cancel_and_answer_results(client: TestClient) -
     )
     current = managed.operations[str(task_id)]
     managed.operations[str(task_id)] = RuntimeOperation(
-        **{**current.__dict__, "checkpoint_generation": str(generation)}
+        **{
+            **current.__dict__,
+            "checkpoint_generation": str(generation),
+            "updated_at": datetime.now(UTC),
+        }
     )
     await delivery.run_once(datetime.now(UTC))
     cancelled = await delivery.get_task(str(context.enterprise_id), str(task_id))
@@ -1223,6 +1248,63 @@ async def test_runtime_observations_do_not_wait_for_an_unreachable_task(
 
 
 @pytest.mark.asyncio
+async def test_older_runtime_observation_cannot_clear_waiting_input(client: TestClient) -> None:
+    context = await _create_context(client, instance_count=1, capacity=1)
+    session_id = await _create_session(client, context)
+    await _set_valid_session_secret(client, context, session_id)
+    task_id, _ = await _enqueue(
+        client.app[KEY_ENTERPRISE_SCHEDULER],
+        context,
+        session_id,
+        deadline_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+    await client.app[KEY_ENTERPRISE_SCHEDULER].reserve_ready_turns(
+        str(context.enterprise_id), datetime.now(UTC)
+    )
+    managed = _ManagedClient()
+    delivery = await _delivery(client, managed)
+    await delivery.run_once(datetime.now(UTC))
+
+    revision = str(uuid.uuid4())
+    newer_at = datetime.now(UTC)
+    current = managed.operations[str(task_id)]
+    waiting = RuntimeOperation(
+        **{
+            **current.__dict__,
+            "state": "waiting_input",
+            "ever_spawned": True,
+            "phase": "executing",
+            "waiting": {
+                "token": revision,
+                "kind": "question",
+                "title": "Continue",
+                "description": "Continue?",
+                "options": ["yes", "no"],
+                "questions": [],
+            },
+            "updated_at": newer_at,
+        }
+    )
+    managed.operations[str(task_id)] = waiting
+    await delivery.run_once(datetime.now(UTC))
+
+    managed.operations[str(task_id)] = RuntimeOperation(
+        **{
+            **waiting.__dict__,
+            "state": "running",
+            "waiting": None,
+            "updated_at": newer_at - timedelta(seconds=1),
+        }
+    )
+    await delivery.run_once(datetime.now(UTC))
+    task = await delivery.get_task(str(context.enterprise_id), str(task_id))
+    assert task is not None
+    assert task["state"] == "waiting_input"
+    stored_waiting = json.loads(task["waiting"])
+    assert stored_waiting["token"] == revision
+
+
+@pytest.mark.asyncio
 async def test_managed_client_sends_private_identity_headers() -> None:
     operation_id = str(uuid.uuid4())
     session_id = str(uuid.uuid4())
@@ -1251,6 +1333,7 @@ async def test_managed_client_sends_private_identity_headers() -> None:
                 "waiting": None,
                 "response": None,
                 "error": None,
+                "updated_at": datetime.now(UTC).isoformat(),
             },
             status=202,
         )

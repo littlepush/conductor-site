@@ -575,10 +575,10 @@ class EnterpriseDelivery:
             return
         except (aiohttp.ClientError, TimeoutError):
             return
-        await self._finish_answer(answer, "accepted", None)
         context = await self._delivery_context(answer.task_id)
         if context is not None:
             await self._record(context, operation)
+        await self._reconcile_answer_result(answer)
 
     async def _record(self, context: DeliveryContext, operation: RuntimeOperation) -> bool:
         recorded = await self._scheduler.record_runtime_operation(
@@ -732,23 +732,62 @@ class EnterpriseDelivery:
             "   ON managed.enterprise_id = a.enterprise_id AND managed.answer_id = a.id"
             " WHERE a.state = 'pending'"
         )
-        now = datetime.now(UTC)
         for row in rows:
             result = _json_object(row["result_json"])
             if result is None or not isinstance(result.get("accepted"), bool):
                 continue
             accepted = result["accepted"] is True
             code = result.get("code")
-            await self._db.pool.execute(
-                "UPDATE enterprise_task_answers"
-                " SET state = $3, result_code = $4, updated_at = $5"
-                " WHERE enterprise_id = $1 AND id = $2 AND state = 'pending'",
+            await self._set_answer_result(
                 row["enterprise_id"],
                 row["id"],
-                "accepted" if accepted else "rejected",
-                code if isinstance(code, str) else None,
-                now,
+                accepted=accepted,
+                code=code if isinstance(code, str) else None,
             )
+
+    async def _reconcile_answer_result(self, answer: PendingAnswer) -> bool:
+        exists = await self._db.pool.fetchval(
+            "SELECT to_regclass('podium_runtime.managed_answers') IS NOT NULL"
+        )
+        if not exists:
+            return False
+        row = await self._db.pool.fetchrow(
+            "SELECT result_json FROM podium_runtime.managed_answers"
+            " WHERE enterprise_id = $1 AND answer_id = $2",
+            uuid.UUID(answer.enterprise_id),
+            uuid.UUID(answer.answer_id),
+        )
+        result = _json_object(row["result_json"]) if row is not None else None
+        if result is None or not isinstance(result.get("accepted"), bool):
+            return False
+        accepted = result["accepted"] is True
+        code = result.get("code")
+        await self._set_answer_result(
+            uuid.UUID(answer.enterprise_id),
+            uuid.UUID(answer.answer_id),
+            accepted=accepted,
+            code=code if isinstance(code, str) else None,
+        )
+        return True
+
+    async def _set_answer_result(
+        self,
+        enterprise_id: uuid.UUID,
+        answer_id: uuid.UUID,
+        *,
+        accepted: bool,
+        code: str | None,
+    ) -> None:
+        await self._db.pool.execute(
+            "UPDATE enterprise_task_answers"
+            " SET state = $3, result_code = $4, updated_at = $5"
+            " WHERE enterprise_id = $1 AND id = $2 AND state = 'pending'",
+            enterprise_id,
+            answer_id,
+            "accepted" if accepted else "rejected",
+            code,
+            datetime.now(UTC),
+        )
 
     async def _finish_answer(
         self, answer: PendingAnswer, state: Literal["accepted", "rejected"], code: str | None
@@ -827,8 +866,15 @@ def _operation(value: dict[str, Any]) -> RuntimeOperation:
             if value.get("checkpoint_generation") is not None
             else None
         )
-    except (TypeError, ValueError, AttributeError) as exc:
-        raise ManagedApiError(200, "invalid_response", "runtime operation IDs are invalid") from exc
+        updated_at = datetime.fromisoformat(str(value["updated_at"]).replace("Z", "+00:00"))
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise ManagedApiError(
+            200, "invalid_response", "runtime operation IDs or updated_at are invalid"
+        ) from exc
+    if updated_at.tzinfo is None:
+        raise ManagedApiError(
+            200, "invalid_response", "runtime operation updated_at must include a timezone"
+        )
     session_seq = value.get("session_seq")
     owner_epoch = value.get("owner_epoch")
     phase = value.get("phase")
@@ -878,6 +924,7 @@ def _operation(value: dict[str, Any]) -> RuntimeOperation:
         response=response,
         error_code=error_code,
         error_message=error_message,
+        updated_at=updated_at.astimezone(UTC),
     )
 
 

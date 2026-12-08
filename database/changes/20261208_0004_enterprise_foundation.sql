@@ -345,6 +345,7 @@ CREATE TABLE enterprise_agent_tasks (
     started_at          TIMESTAMPTZ,
     finished_at         TIMESTAMPTZ,
     observed_at         TIMESTAMPTZ,
+    podium_updated_at   TIMESTAMPTZ,
     deadline_at         TIMESTAMPTZ NOT NULL,
     created_at          TIMESTAMPTZ NOT NULL,
     updated_at          TIMESTAMPTZ NOT NULL,
