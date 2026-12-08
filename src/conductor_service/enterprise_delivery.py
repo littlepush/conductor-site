@@ -827,6 +827,9 @@ class EnterpriseDelivery:
             for key in ("endpoint_id", "revision", "auth_mode", "protocol", "base_url")
         }
         llm["api_key"] = api_key
+        workspace_kind = context.workspace.get("kind", "private")
+        if workspace_kind not in {"private", "shared"}:
+            raise ValueError("workspace kind is invalid")
         return {
             "site_session_id": context.session_id,
             "session_seq": context.session_seq,
@@ -836,6 +839,7 @@ class EnterpriseDelivery:
             "model": context.model,
             "agent": context.request_body.get("agent"),
             "thought_level": context.request_body.get("thought_level"),
+            "workspace_kind": workspace_kind,
             "workdir": _workspace_path(context.session_id, context.workspace),
             "deadline_at": _timestamp(context.deadline_at),
             "llm": llm,

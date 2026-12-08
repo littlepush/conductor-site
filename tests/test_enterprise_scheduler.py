@@ -808,6 +808,7 @@ class _ManagedClient:
         self.blocked_entered = asyncio.Event()
         self.release_blocked = asyncio.Event()
         self.fast_observed = asyncio.Event()
+        self.put_bodies: list[dict[str, object]] = []
 
     async def get_task(self, _connection, operation_id: str, _boot_id: str) -> RuntimeOperation:
         if operation_id == self.blocked_operation_id and not self.release_blocked.is_set():
@@ -824,6 +825,7 @@ class _ManagedClient:
         self, _connection, operation_id: str, boot_id: str, owner_epoch: int, body
     ) -> RuntimeOperation:
         self.put_attempts += 1
+        self.put_bodies.append(dict(body))
         operation = self.operations.get(operation_id)
         if operation is None:
             self.created_turns += 1
@@ -989,6 +991,8 @@ async def test_delivery_retries_lost_response_and_releases_only_verified_termina
     assert accepted["admitted"] is True
     assert managed.put_attempts == 2
     assert managed.created_turns == 1
+    assert managed.put_bodies[0]["workspace_kind"] == "private"
+    assert managed.put_bodies[0]["workdir"] == f"/data/sessions/{session_id}/workspace"
 
     generation = uuid.uuid4()
     current = managed.operations[str(task_id)]
@@ -1028,6 +1032,34 @@ async def test_delivery_retries_lost_response_and_releases_only_verified_termina
         False,
         "done",
     )
+
+
+@pytest.mark.asyncio
+async def test_delivery_declares_shared_workspace_to_runtime(client: TestClient) -> None:
+    context = await _create_context(client, instance_count=1, capacity=1)
+    session_id = await _create_session(client, context)
+    await _set_valid_session_secret(client, context, session_id)
+    await client.app[KEY_DB].pool.execute(
+        "UPDATE enterprise_agent_sessions SET workspace = $2 WHERE id = $1",
+        session_id,
+        json.dumps({"kind": "shared", "path": "teams/alpha"}),
+    )
+    await _enqueue(
+        client.app[KEY_ENTERPRISE_SCHEDULER],
+        context,
+        session_id,
+        deadline_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+    await client.app[KEY_ENTERPRISE_SCHEDULER].reserve_ready_turns(
+        str(context.enterprise_id), datetime.now(UTC)
+    )
+
+    managed = _ManagedClient()
+    delivery = await _delivery(client, managed)
+    await delivery.run_once(datetime.now(UTC))
+
+    assert managed.put_bodies[0]["workspace_kind"] == "shared"
+    assert managed.put_bodies[0]["workdir"] == "/data/teams/alpha"
 
 
 @pytest.mark.asyncio
