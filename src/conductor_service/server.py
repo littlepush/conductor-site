@@ -48,6 +48,7 @@ from conductor_service.keys import (
     KEY_RATE_LIMITER,
     KEY_STORE,
 )
+from conductor_service.kubernetes_runtime import KubernetesRuntimeResourceDriver
 from conductor_service.presence import ServicePresence
 from conductor_service.proxy import register_proxy_routes
 from conductor_service.proxy.protocol import raw_path_problem
@@ -163,7 +164,9 @@ async def _persistence(app: web.Application) -> AsyncIterator[None]:
         app[KEY_ENTERPRISE_DELIVERY] = enterprise_delivery
     runtime_config = app[KEY_CONFIG].enterprise_runtime
     resource_driver = app[_KEY_RUNTIME_RESOURCE_DRIVER]
-    if runtime_config is not None and resource_driver is not None:
+    if runtime_config is not None:
+        if resource_driver is None:
+            resource_driver = KubernetesRuntimeResourceDriver(app[KEY_CONFIG].database_url)
         enterprise_resources = EnterpriseResources(
             database, enterprise_scheduler, runtime_config, resource_driver
         )
@@ -199,6 +202,8 @@ async def _persistence(app: web.Application) -> AsyncIterator[None]:
             resources_task.cancel()
             with suppress(asyncio.CancelledError):
                 await resources_task
+        if enterprise_resources is not None:
+            await enterprise_resources.close()
         await managed_client.close()
         await app[KEY_CLIENT_FLOWS].close()
         await database.close()

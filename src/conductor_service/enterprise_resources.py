@@ -49,6 +49,13 @@ class ResourceReconcileError(Exception):
 
 
 @dataclass(frozen=True)
+class RuntimeInstanceTarget:
+    instance_id: str
+    ordinal: int
+    boot_id: str | None
+
+
+@dataclass(frozen=True)
 class RuntimeClusterDeclaration:
     enterprise_id: str
     cluster_id: str
@@ -62,6 +69,8 @@ class RuntimeClusterDeclaration:
     cpu_limit_millicores: int
     memory_request_mib: int
     memory_limit_mib: int
+    create_claim: bool
+    instances: tuple[RuntimeInstanceTarget, ...]
 
 
 @dataclass(frozen=True)
@@ -103,6 +112,18 @@ class RuntimeResourceDriver(Protocol):
     ) -> RuntimeResourceObservation:
         """Create or update the namespace resources and return current Pod observations."""
 
+    async def set_admission(
+        self,
+        declaration: RuntimeClusterDeclaration,
+        instances: tuple[RuntimeInstanceTarget, ...],
+        state: str,
+        scale_operation_id: str,
+    ) -> None:
+        """Notify selected instances that their persisted admission state changed."""
+
+    async def close(self) -> None:
+        """Release network resources owned by the driver."""
+
 
 class EnterpriseResources:
     """Persist cluster intent and reconcile it through a Kubernetes adapter."""
@@ -118,6 +139,13 @@ class EnterpriseResources:
         self._scheduler = scheduler
         self._config = config
         self._driver = driver
+
+    @property
+    def driver(self) -> RuntimeResourceDriver:
+        return self._driver
+
+    async def close(self) -> None:
+        await self._driver.close()
 
     async def run(self, *, poll_interval: float = 1.0) -> None:
         while True:
@@ -377,7 +405,13 @@ class EnterpriseResources:
         )
         if row is None:
             return
-        declaration = self._declaration(row)
+        instance_rows = await self._db.pool.fetch(
+            "SELECT id, ordinal, boot_id FROM enterprise_runtime_instances"
+            " WHERE enterprise_id = $1 AND cluster_id = $2 ORDER BY ordinal",
+            row["enterprise_id"],
+            row["id"],
+        )
+        declaration = self._declaration(row, instance_rows)
         try:
             storage = await self._driver.ensure_storage(declaration)
         except ResourceReconcileError as exc:
@@ -420,6 +454,22 @@ class EnterpriseResources:
             list(_ACTIVE_SCALE_STATES),
         )
         if operation is not None and operation["state"] == "draining":
+            retiring_ids = set(operation["retiring_instance_ids"])
+            retiring_instances = tuple(
+                target
+                for target, instance_row in zip(declaration.instances, instance_rows, strict=True)
+                if instance_row["id"] in retiring_ids
+            )
+            try:
+                await self._driver.set_admission(
+                    declaration,
+                    retiring_instances,
+                    "draining",
+                    str(operation["id"]),
+                )
+            except ResourceReconcileError as exc:
+                await self._record_resource_error(row, exc, now)
+                return
             ready = await self._drain(operation, now)
             if not ready:
                 return
@@ -812,7 +862,9 @@ class EnterpriseResources:
                 now,
             )
 
-    def _declaration(self, row: asyncpg.Record) -> RuntimeClusterDeclaration:
+    def _declaration(
+        self, row: asyncpg.Record, instances: list[asyncpg.Record]
+    ) -> RuntimeClusterDeclaration:
         raw_storage = row["state_storage"]
         storage = json.loads(raw_storage) if isinstance(raw_storage, str) else raw_storage
         cluster_id = str(row["id"])
@@ -829,4 +881,13 @@ class EnterpriseResources:
             cpu_limit_millicores=self._config.cpu_limit_millicores,
             memory_request_mib=self._config.memory_request_mib,
             memory_limit_mib=self._config.memory_limit_mib,
+            create_claim=row["shared_volume_id"] is None,
+            instances=tuple(
+                RuntimeInstanceTarget(
+                    instance_id=str(instance["id"]),
+                    ordinal=int(instance["ordinal"]),
+                    boot_id=str(instance["boot_id"]) if instance["boot_id"] else None,
+                )
+                for instance in instances
+            ),
         )

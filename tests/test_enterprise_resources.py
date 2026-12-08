@@ -13,10 +13,12 @@ from conductor_service.config import Config, EnterpriseRuntimeConfig
 from conductor_service.enterprise_resources import (
     RuntimeClusterDeclaration,
     RuntimeInstanceObservation,
+    RuntimeInstanceTarget,
     RuntimeResourceObservation,
     StorageObservation,
 )
 from conductor_service.keys import KEY_DB, KEY_ENTERPRISE_RESOURCES
+from conductor_service.kubernetes_runtime import KubernetesRuntimeResourceDriver
 from conductor_service.server import create_app
 from helpers import cookie_origin_headers, register_user
 
@@ -31,6 +33,10 @@ class MemoryRuntimeDriver:
         self.runtime_targets: list[int] = []
         self.boot_generation = 0
         self.confirmed_stopped: dict[int, str] = {}
+        self.admission_calls: list[tuple[tuple[int, ...], str, str]] = []
+
+    async def close(self) -> None:
+        return None
 
     async def ensure_storage(self, declaration: RuntimeClusterDeclaration) -> StorageObservation:
         self.storage_calls.append(declaration)
@@ -64,6 +70,17 @@ class MemoryRuntimeDriver:
                 )
                 for ordinal in range(replicas)
             ),
+        )
+
+    async def set_admission(
+        self,
+        declaration: RuntimeClusterDeclaration,
+        instances: tuple[RuntimeInstanceTarget, ...],
+        state: str,
+        scale_operation_id: str,
+    ) -> None:
+        self.admission_calls.append(
+            (tuple(instance.ordinal for instance in instances), state, scale_operation_id)
         )
 
 
@@ -131,6 +148,26 @@ async def _create_cluster(
     )
     assert response.status == 201, await response.text()
     return await response.json()
+
+
+@pytest.mark.asyncio
+async def test_runtime_configuration_installs_in_cluster_driver(service_config: Config) -> None:
+    runtime_config = EnterpriseRuntimeConfig(
+        default_image_id=str(uuid.uuid4()),
+        namespace_prefix="conductor-enterprise",
+        storage_class="rwx-test",
+        storage_size_gib=20,
+        cpu_request_millicores=500,
+        cpu_limit_millicores=1000,
+        memory_request_mib=512,
+        memory_limit_mib=1024,
+    )
+    config = dataclasses.replace(service_config, enterprise_runtime=runtime_config)
+    async with TestClient(
+        TestServer(create_app(config, start_enterprise_scheduler=False))
+    ) as client:
+        resources = client.app[KEY_ENTERPRISE_RESOURCES]
+        assert isinstance(resources.driver, KubernetesRuntimeResourceDriver)
 
 
 @pytest.mark.asyncio
@@ -274,7 +311,7 @@ async def test_scale_5_to_8_to_3_releases_idle_owner_and_increments_epoch(runtim
 
 @pytest.mark.asyncio
 async def test_active_task_blocks_drain_and_scale_requests_are_idempotent(runtime_client) -> None:
-    client, _driver = runtime_client
+    client, driver = runtime_client
     enterprise_id, cookie = await _enterprise(client)
     cluster = await _create_cluster(client, enterprise_id, cookie)
     resources = client.app[KEY_ENTERPRISE_RESOURCES]
@@ -370,6 +407,7 @@ async def test_active_task_blocks_drain_and_scale_requests_are_idempotent(runtim
     assert stored["state"] == "draining"
     assert stored["blocked_sessions"] == 1
     assert stored["active_tasks"] == 1
+    assert driver.admission_calls == [((3, 4), "draining", operation["id"])]
 
 
 @pytest.mark.asyncio

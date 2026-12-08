@@ -1,0 +1,763 @@
+"""Kubernetes resources for enterprise Podium runtime clusters."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import os
+import secrets
+import ssl
+from pathlib import Path
+from urllib.parse import urlencode
+
+import aiohttp
+
+from conductor_service.enterprise_resources import (
+    ResourceReconcileError,
+    RuntimeClusterDeclaration,
+    RuntimeInstanceObservation,
+    RuntimeInstanceTarget,
+    RuntimeResourceObservation,
+    StorageObservation,
+)
+
+_SERVICE_ACCOUNT_TOKEN = Path("/var/run/secrets/kubernetes.io/serviceaccount/token")
+_SERVICE_ACCOUNT_CA = Path("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
+_SERVICE_ACCOUNT_NAMESPACE = Path("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
+_FIELD_MANAGER = "conductor-site"
+_RUNTIME_PORT = 4099
+
+
+class KubernetesRuntimeResourceDriver:
+    """Create deterministic Kubernetes resources through the in-cluster API."""
+
+    def __init__(
+        self,
+        database_url: str,
+        *,
+        api_url: str | None = None,
+        token_path: Path = _SERVICE_ACCOUNT_TOKEN,
+        ca_path: Path = _SERVICE_ACCOUNT_CA,
+        site_namespace_path: Path = _SERVICE_ACCOUNT_NAMESPACE,
+        session: aiohttp.ClientSession | None = None,
+    ) -> None:
+        self._database_url = database_url
+        self._api_url = api_url or self._default_api_url()
+        self._token_path = token_path
+        self._ca_path = ca_path
+        self._site_namespace_path = site_namespace_path
+        self._session = session
+        self._owns_session = session is None
+
+    async def close(self) -> None:
+        if self._owns_session and self._session is not None:
+            await self._session.close()
+            self._session = None
+
+    async def ensure_storage(self, declaration: RuntimeClusterDeclaration) -> StorageObservation:
+        await self._ensure_namespace(declaration)
+        pvc = await self._get(self._pvc_path(declaration))
+        if pvc is None:
+            if not declaration.create_claim:
+                raise ResourceReconcileError(
+                    "state_storage_incompatible",
+                    "the configured state claim does not exist",
+                    permanent=True,
+                )
+            pvc = await self._create(
+                f"/api/v1/namespaces/{declaration.namespace}/persistentvolumeclaims",
+                self._pvc_manifest(declaration),
+            )
+        self._validate_pvc(declaration, pvc)
+        claim_uid = self._metadata(pvc).get("uid")
+        if not isinstance(claim_uid, str) or not claim_uid:
+            return StorageObservation(False)
+        if self._status(pvc).get("phase") != "Bound":
+            return StorageObservation(False, claim_uid)
+
+        probe_name = self._probe_name(declaration)
+        probe_path = f"/api/v1/namespaces/{declaration.namespace}/pods/{probe_name}"
+        probe = await self._get(probe_path)
+        if probe is None:
+            await self._create(
+                f"/api/v1/namespaces/{declaration.namespace}/pods",
+                self._storage_probe_manifest(declaration, probe_name),
+            )
+            return StorageObservation(False, claim_uid)
+        phase = self._status(probe).get("phase")
+        if phase == "Succeeded":
+            return StorageObservation(True, claim_uid)
+        if phase == "Failed":
+            raise ResourceReconcileError(
+                "state_storage_incompatible",
+                "the state claim failed the fsync and atomic rename check",
+                permanent=True,
+            )
+        return StorageObservation(False, claim_uid)
+
+    async def ensure_runtime(
+        self, declaration: RuntimeClusterDeclaration, replicas: int
+    ) -> RuntimeResourceObservation:
+        token = await self._ensure_runtime_resources(declaration, replicas)
+        query = urlencode({"labelSelector": self._cluster_label(declaration)})
+        pod_list = await self._request(
+            "GET", f"/api/v1/namespaces/{declaration.namespace}/pods?{query}"
+        )
+        items = pod_list.get("items")
+        if not isinstance(items, list):
+            raise ResourceReconcileError(
+                "resource_temporarily_unavailable", "Kubernetes returned an invalid Pod list"
+            )
+        by_name = {
+            str(self._metadata(item).get("name")): item for item in items if isinstance(item, dict)
+        }
+        observations = await asyncio.gather(
+            *(
+                self._observe_instance(declaration, target, by_name, token)
+                for target in declaration.instances
+            )
+        )
+        actual_replicas = sum(
+            1
+            for name in by_name
+            if name.startswith("podium-") and name.removeprefix("podium-").isdigit()
+        )
+        return RuntimeResourceObservation(actual_replicas, tuple(observations))
+
+    async def set_admission(
+        self,
+        declaration: RuntimeClusterDeclaration,
+        instances: tuple[RuntimeInstanceTarget, ...],
+        state: str,
+        scale_operation_id: str,
+    ) -> None:
+        if state not in {"active", "draining"}:
+            raise ValueError("admission state must be active or draining")
+        token = await self._runtime_token(declaration)
+        await asyncio.gather(
+            *(
+                self._set_instance_admission(declaration, target, token, state, scale_operation_id)
+                for target in instances
+                if target.boot_id is not None
+            )
+        )
+
+    async def _set_instance_admission(
+        self,
+        declaration: RuntimeClusterDeclaration,
+        target: RuntimeInstanceTarget,
+        token: str,
+        state: str,
+        scale_operation_id: str,
+    ) -> None:
+        await self._podium_request(
+            "PUT",
+            declaration,
+            target.ordinal,
+            token,
+            target.boot_id,
+            "/api/managed/v1/admission",
+            {"state": state, "scale_operation_id": scale_operation_id},
+        )
+
+    async def _ensure_runtime_resources(
+        self, declaration: RuntimeClusterDeclaration, replicas: int
+    ) -> str:
+        labels = self._labels(declaration)
+        await self._ensure_object(
+            f"/api/v1/namespaces/{declaration.namespace}/serviceaccounts",
+            f"/api/v1/namespaces/{declaration.namespace}/serviceaccounts/podium-runtime",
+            {
+                "apiVersion": "v1",
+                "kind": "ServiceAccount",
+                "metadata": {"name": "podium-runtime", "labels": labels},
+                "automountServiceAccountToken": False,
+            },
+        )
+        token = await self._ensure_runtime_secret(declaration)
+        await self._ensure_object(
+            f"/api/v1/namespaces/{declaration.namespace}/configmaps",
+            f"/api/v1/namespaces/{declaration.namespace}/configmaps/podium-instances",
+            {
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "podium-instances", "labels": labels},
+                "data": {
+                    str(target.ordinal): target.instance_id for target in declaration.instances
+                },
+            },
+        )
+        await self._ensure_object(
+            f"/api/v1/namespaces/{declaration.namespace}/services",
+            f"/api/v1/namespaces/{declaration.namespace}/services/podium",
+            self._service_manifest(declaration),
+        )
+        await self._ensure_object(
+            f"/apis/networking.k8s.io/v1/namespaces/{declaration.namespace}/networkpolicies",
+            f"/apis/networking.k8s.io/v1/namespaces/{declaration.namespace}"
+            "/networkpolicies/podium-site-only",
+            self._network_policy_manifest(declaration),
+        )
+        await self._ensure_object(
+            f"/apis/apps/v1/namespaces/{declaration.namespace}/statefulsets",
+            f"/apis/apps/v1/namespaces/{declaration.namespace}/statefulsets/podium",
+            self._stateful_set_manifest(declaration, replicas),
+        )
+        return token
+
+    async def _ensure_runtime_secret(self, declaration: RuntimeClusterDeclaration) -> str:
+        path = f"/api/v1/namespaces/{declaration.namespace}/secrets/podium-runtime"
+        current = await self._get(path)
+        if current is None:
+            token = secrets.token_urlsafe(48)
+            await self._create(
+                f"/api/v1/namespaces/{declaration.namespace}/secrets",
+                {
+                    "apiVersion": "v1",
+                    "kind": "Secret",
+                    "metadata": {"name": "podium-runtime", "labels": self._labels(declaration)},
+                    "type": "Opaque",
+                    "data": {
+                        "managed-token": self._b64(token),
+                        "database-url": self._b64(self._database_url),
+                    },
+                },
+            )
+            return token
+        data = current.get("data")
+        if not isinstance(data, dict) or not isinstance(data.get("managed-token"), str):
+            raise ResourceReconcileError(
+                "invalid_resource_spec", "the runtime Secret has no managed token", permanent=True
+            )
+        token = self._decode_secret(data["managed-token"])
+        await self._patch(
+            path,
+            {
+                "metadata": {"labels": self._labels(declaration)},
+                "data": {"database-url": self._b64(self._database_url)},
+            },
+        )
+        return token
+
+    async def _runtime_token(self, declaration: RuntimeClusterDeclaration) -> str:
+        secret = await self._get(
+            f"/api/v1/namespaces/{declaration.namespace}/secrets/podium-runtime"
+        )
+        if secret is None:
+            raise ResourceReconcileError(
+                "resource_temporarily_unavailable", "the runtime Secret does not exist"
+            )
+        data = secret.get("data")
+        if not isinstance(data, dict) or not isinstance(data.get("managed-token"), str):
+            raise ResourceReconcileError(
+                "invalid_resource_spec", "the runtime Secret has no managed token", permanent=True
+            )
+        return self._decode_secret(data["managed-token"])
+
+    async def _observe_instance(
+        self,
+        declaration: RuntimeClusterDeclaration,
+        target: RuntimeInstanceTarget,
+        pods: dict[str, dict[str, object]],
+        token: str,
+    ) -> RuntimeInstanceObservation:
+        pod = pods.get(self._pod_name(target.ordinal))
+        if pod is None:
+            return RuntimeInstanceObservation(target.ordinal, None, None, False)
+        metadata = self._metadata(pod)
+        pod_uid = metadata.get("uid")
+        boot_id = str(pod_uid) if isinstance(pod_uid, str) else None
+        if not boot_id or not self._pod_ready(pod):
+            return RuntimeInstanceObservation(
+                target.ordinal,
+                boot_id,
+                boot_id,
+                False,
+                self._pod_failure_code(pod),
+            )
+        try:
+            runtime = await self._podium_request(
+                "GET",
+                declaration,
+                target.ordinal,
+                token,
+                boot_id,
+                "/api/managed/v1/runtime",
+                None,
+            )
+        except ResourceReconcileError as exc:
+            if exc.permanent:
+                raise
+            return RuntimeInstanceObservation(
+                target.ordinal, boot_id, boot_id, False, "runtime_unreachable"
+            )
+        if runtime.get("instance_id") != target.instance_id:
+            return RuntimeInstanceObservation(
+                target.ordinal, boot_id, boot_id, False, "state_identity_mismatch"
+            )
+        return RuntimeInstanceObservation(
+            ordinal=target.ordinal,
+            boot_id=boot_id,
+            pod_uid=boot_id,
+            ready=runtime.get("ready") is True,
+            failure_code=self._optional_text(runtime.get("failure_code")),
+            live_baton_processes=self._optional_count(runtime.get("live_baton_processes")),
+            spawn_reservations=self._optional_count(runtime.get("spawn_reservations")),
+            waiting_jobs=self._optional_count(runtime.get("waiting_jobs")),
+            admitted_turns=self._optional_count(runtime.get("admitted_turns")),
+        )
+
+    async def _podium_request(
+        self,
+        method: str,
+        declaration: RuntimeClusterDeclaration,
+        ordinal: int,
+        token: str,
+        boot_id: str | None,
+        path: str,
+        body: dict[str, object] | None,
+    ) -> dict[str, object]:
+        session = await self._http_session()
+        headers = {"Authorization": f"Bearer {token}"}
+        if boot_id is not None:
+            headers["X-Podium-Boot-ID"] = boot_id
+        url = (
+            f"http://{self._pod_name(ordinal)}.podium.{declaration.namespace}.svc:"
+            f"{_RUNTIME_PORT}{path}"
+        )
+        try:
+            async with session.request(method, url, headers=headers, json=body) as response:
+                payload = await response.json(content_type=None)
+                if not isinstance(payload, dict):
+                    raise ResourceReconcileError(
+                        "resource_temporarily_unavailable", "Podium returned an invalid response"
+                    )
+                if response.status < 200 or response.status >= 300:
+                    error = payload.get("error")
+                    code = error.get("code") if isinstance(error, dict) else "runtime_unreachable"
+                    message = (
+                        error.get("message") if isinstance(error, dict) else "Podium request failed"
+                    )
+                    raise ResourceReconcileError(str(code), str(message))
+                return payload
+        except ResourceReconcileError:
+            raise
+        except (aiohttp.ClientError, TimeoutError, json.JSONDecodeError) as exc:
+            raise ResourceReconcileError(
+                "resource_temporarily_unavailable", "Podium is temporarily unreachable"
+            ) from exc
+
+    async def _ensure_namespace(self, declaration: RuntimeClusterDeclaration) -> None:
+        path = f"/api/v1/namespaces/{declaration.namespace}"
+        namespace = await self._get(path)
+        if namespace is None:
+            await self._create(
+                "/api/v1/namespaces",
+                {
+                    "apiVersion": "v1",
+                    "kind": "Namespace",
+                    "metadata": {
+                        "name": declaration.namespace,
+                        "labels": self._labels(declaration),
+                    },
+                },
+            )
+        else:
+            await self._patch(path, {"metadata": {"labels": self._labels(declaration)}})
+
+    async def _ensure_object(
+        self, collection_path: str, object_path: str, manifest: dict[str, object]
+    ) -> dict[str, object]:
+        current = await self._get(object_path)
+        if current is None:
+            return await self._create(collection_path, manifest)
+        patch = {key: value for key, value in manifest.items() if key not in {"apiVersion", "kind"}}
+        return await self._patch(object_path, patch)
+
+    async def _get(self, path: str) -> dict[str, object] | None:
+        return await self._request("GET", path, allow_not_found=True)
+
+    async def _create(self, path: str, body: dict[str, object]) -> dict[str, object]:
+        return await self._request("POST", path, body=body)
+
+    async def _patch(self, path: str, body: dict[str, object]) -> dict[str, object]:
+        return await self._request(
+            "PATCH", path, body=body, content_type="application/merge-patch+json"
+        )
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: dict[str, object] | None = None,
+        content_type: str = "application/json",
+        allow_not_found: bool = False,
+    ) -> dict[str, object] | None:
+        session = await self._http_session()
+        try:
+            token = self._token_path.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise ResourceReconcileError(
+                "resource_access_denied", "Kubernetes service account token is unavailable"
+            ) from exc
+        headers = {"Authorization": f"Bearer {token}", "Content-Type": content_type}
+        try:
+            async with session.request(
+                method, f"{self._api_url}{path}", headers=headers, json=body
+            ) as response:
+                if allow_not_found and response.status == 404:
+                    await response.read()
+                    return None
+                try:
+                    payload = await response.json(content_type=None)
+                except (aiohttp.ContentTypeError, json.JSONDecodeError) as exc:
+                    raise ResourceReconcileError(
+                        "resource_temporarily_unavailable",
+                        "Kubernetes returned an invalid response",
+                    ) from exc
+                if response.status < 200 or response.status >= 300:
+                    message = payload.get("message") if isinstance(payload, dict) else None
+                    if response.status in {401, 403}:
+                        raise ResourceReconcileError(
+                            "resource_access_denied",
+                            str(message or "Kubernetes denied the resource request"),
+                            permanent=True,
+                        )
+                    if 400 <= response.status < 500:
+                        raise ResourceReconcileError(
+                            "invalid_resource_spec",
+                            str(message or "Kubernetes rejected the resource declaration"),
+                            permanent=True,
+                        )
+                    raise ResourceReconcileError(
+                        "resource_temporarily_unavailable",
+                        str(message or "Kubernetes is temporarily unavailable"),
+                    )
+                if not isinstance(payload, dict):
+                    raise ResourceReconcileError(
+                        "resource_temporarily_unavailable", "Kubernetes returned an invalid object"
+                    )
+                return payload
+        except ResourceReconcileError:
+            raise
+        except (aiohttp.ClientError, TimeoutError) as exc:
+            raise ResourceReconcileError(
+                "resource_temporarily_unavailable", "Kubernetes is temporarily unavailable"
+            ) from exc
+
+    async def _http_session(self) -> aiohttp.ClientSession:
+        if self._session is None:
+            context = ssl.create_default_context(
+                cafile=str(self._ca_path) if self._ca_path.exists() else None
+            )
+            self._session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=10, connect=2),
+                connector=aiohttp.TCPConnector(ssl=context),
+            )
+        return self._session
+
+    def _pvc_manifest(self, declaration: RuntimeClusterDeclaration) -> dict[str, object]:
+        return {
+            "apiVersion": "v1",
+            "kind": "PersistentVolumeClaim",
+            "metadata": {"name": declaration.claim_name, "labels": self._labels(declaration)},
+            "spec": {
+                "accessModes": ["ReadWriteMany"],
+                "storageClassName": declaration.storage_class,
+                "resources": {"requests": {"storage": f"{declaration.storage_size_gib}Gi"}},
+            },
+        }
+
+    def _storage_probe_manifest(
+        self, declaration: RuntimeClusterDeclaration, name: str
+    ) -> dict[str, object]:
+        script = (
+            "import os,pathlib;"
+            "p=pathlib.Path('/data/.conductor-storage-check');p.mkdir(exist_ok=True);"
+            "a=p/'value.tmp';b=p/'value';"
+            "f=a.open('wb');f.write(b'ok');f.flush();os.fsync(f.fileno());f.close();"
+            "os.replace(a,b);d=os.open(p,os.O_RDONLY);os.fsync(d);os.close(d);b.unlink();p.rmdir()"
+        )
+        return {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": name,
+                "labels": {
+                    **self._labels(declaration),
+                    "app.kubernetes.io/component": "storage-check",
+                },
+            },
+            "spec": {
+                "restartPolicy": "Never",
+                "automountServiceAccountToken": False,
+                "securityContext": {"runAsUser": 10001, "runAsGroup": 10001, "fsGroup": 10001},
+                "containers": [
+                    {
+                        "name": "storage-check",
+                        "image": declaration.image_reference,
+                        "command": ["/usr/bin/python3", "-c", script],
+                        "volumeMounts": [{"name": "state", "mountPath": "/data"}],
+                    }
+                ],
+                "volumes": [
+                    {
+                        "name": "state",
+                        "persistentVolumeClaim": {"claimName": declaration.claim_name},
+                    }
+                ],
+            },
+        }
+
+    def _service_manifest(self, declaration: RuntimeClusterDeclaration) -> dict[str, object]:
+        labels = self._labels(declaration)
+        return {
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {"name": "podium", "labels": labels},
+            "spec": {
+                "clusterIP": "None",
+                "publishNotReadyAddresses": True,
+                "selector": self._pod_labels(declaration),
+                "ports": [{"name": "http", "port": _RUNTIME_PORT, "targetPort": "http"}],
+            },
+        }
+
+    def _network_policy_manifest(self, declaration: RuntimeClusterDeclaration) -> dict[str, object]:
+        try:
+            site_namespace = self._site_namespace_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            site_namespace = "default"
+        return {
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "NetworkPolicy",
+            "metadata": {"name": "podium-site-only", "labels": self._labels(declaration)},
+            "spec": {
+                "podSelector": {"matchLabels": self._pod_labels(declaration)},
+                "policyTypes": ["Ingress"],
+                "ingress": [
+                    {
+                        "from": [
+                            {
+                                "namespaceSelector": {
+                                    "matchLabels": {"kubernetes.io/metadata.name": site_namespace}
+                                }
+                            }
+                        ],
+                        "ports": [{"protocol": "TCP", "port": _RUNTIME_PORT}],
+                    }
+                ],
+            },
+        }
+
+    def _stateful_set_manifest(
+        self, declaration: RuntimeClusterDeclaration, replicas: int
+    ) -> dict[str, object]:
+        labels = self._labels(declaration)
+        pod_labels = self._pod_labels(declaration)
+        wrapper = (
+            "ordinal=${HOSTNAME##*-};"
+            "export PODIUM_MANAGED_INSTANCE_ID=$(cat /etc/conductor-instances/${ordinal});"
+            "exec /opt/conductor/bin/runtime-start"
+        )
+
+        def secret_env(name: str, key: str) -> dict[str, object]:
+            return {
+                "name": name,
+                "valueFrom": {"secretKeyRef": {"name": "podium-runtime", "key": key}},
+            }
+
+        return {
+            "apiVersion": "apps/v1",
+            "kind": "StatefulSet",
+            "metadata": {"name": "podium", "labels": labels},
+            "spec": {
+                "serviceName": "podium",
+                "replicas": replicas,
+                "podManagementPolicy": "Parallel",
+                "selector": {"matchLabels": pod_labels},
+                "template": {
+                    "metadata": {"labels": pod_labels},
+                    "spec": {
+                        "serviceAccountName": "podium-runtime",
+                        "automountServiceAccountToken": False,
+                        "securityContext": {
+                            "runAsUser": 10001,
+                            "runAsGroup": 10001,
+                            "fsGroup": 10001,
+                        },
+                        "containers": [
+                            {
+                                "name": "podium",
+                                "image": declaration.image_reference,
+                                "command": ["/bin/sh", "-ceu", wrapper],
+                                "ports": [{"name": "http", "containerPort": _RUNTIME_PORT}],
+                                "env": [
+                                    secret_env("PODIUM_MANAGED_DATABASE_URL", "database-url"),
+                                    secret_env("PODIUM_MANAGED_TOKEN", "managed-token"),
+                                    {
+                                        "name": "PODIUM_MANAGED_ENTERPRISE_ID",
+                                        "value": declaration.enterprise_id,
+                                    },
+                                    {
+                                        "name": "PODIUM_MAX_BATON_PROCESSES",
+                                        "value": str(declaration.max_baton_processes),
+                                    },
+                                    {
+                                        "name": "PODIUM_MANAGED_BOOT_ID",
+                                        "valueFrom": {"fieldRef": {"fieldPath": "metadata.uid"}},
+                                    },
+                                ],
+                                "resources": {
+                                    "requests": {
+                                        "cpu": f"{declaration.cpu_request_millicores}m",
+                                        "memory": f"{declaration.memory_request_mib}Mi",
+                                    },
+                                    "limits": {
+                                        "cpu": f"{declaration.cpu_limit_millicores}m",
+                                        "memory": f"{declaration.memory_limit_mib}Mi",
+                                    },
+                                },
+                                "readinessProbe": {
+                                    "tcpSocket": {"port": "http"},
+                                    "initialDelaySeconds": 2,
+                                    "periodSeconds": 2,
+                                },
+                                "volumeMounts": [
+                                    {"name": "state", "mountPath": "/data"},
+                                    {"name": "runtime", "mountPath": "/run/conductor"},
+                                    {
+                                        "name": "instances",
+                                        "mountPath": "/etc/conductor-instances",
+                                        "readOnly": True,
+                                    },
+                                ],
+                            }
+                        ],
+                        "volumes": [
+                            {
+                                "name": "state",
+                                "persistentVolumeClaim": {"claimName": declaration.claim_name},
+                            },
+                            {"name": "runtime", "emptyDir": {}},
+                            {"name": "instances", "configMap": {"name": "podium-instances"}},
+                        ],
+                    },
+                },
+            },
+        }
+
+    def _validate_pvc(self, declaration: RuntimeClusterDeclaration, pvc: dict[str, object]) -> None:
+        spec = pvc.get("spec")
+        if not isinstance(spec, dict):
+            raise ResourceReconcileError(
+                "state_storage_incompatible", "the state claim has no specification", permanent=True
+            )
+        access_modes = spec.get("accessModes")
+        storage_class = spec.get("storageClassName")
+        if not isinstance(access_modes, list) or "ReadWriteMany" not in access_modes:
+            raise ResourceReconcileError(
+                "state_storage_incompatible", "the state claim is not RWX", permanent=True
+            )
+        if declaration.create_claim and storage_class != declaration.storage_class:
+            raise ResourceReconcileError(
+                "state_storage_incompatible",
+                "the state claim uses another storage class",
+                permanent=True,
+            )
+
+    @staticmethod
+    def _pod_ready(pod: dict[str, object]) -> bool:
+        conditions = KubernetesRuntimeResourceDriver._status(pod).get("conditions")
+        return bool(
+            isinstance(conditions, list)
+            and any(
+                isinstance(item, dict)
+                and item.get("type") == "Ready"
+                and item.get("status") == "True"
+                for item in conditions
+            )
+        )
+
+    @staticmethod
+    def _pod_failure_code(pod: dict[str, object]) -> str | None:
+        phase = KubernetesRuntimeResourceDriver._status(pod).get("phase")
+        return "runtime_not_ready" if phase in {"Running", "Pending"} else "image_incompatible"
+
+    @staticmethod
+    def _optional_count(value: object) -> int | None:
+        return (
+            value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+        )
+
+    @staticmethod
+    def _optional_text(value: object) -> str | None:
+        return value if isinstance(value, str) and value else None
+
+    @staticmethod
+    def _metadata(value: dict[str, object]) -> dict[str, object]:
+        metadata = value.get("metadata")
+        return metadata if isinstance(metadata, dict) else {}
+
+    @staticmethod
+    def _status(value: dict[str, object]) -> dict[str, object]:
+        status = value.get("status")
+        return status if isinstance(status, dict) else {}
+
+    @staticmethod
+    def _b64(value: str) -> str:
+        return base64.b64encode(value.encode("utf-8")).decode("ascii")
+
+    @staticmethod
+    def _decode_secret(value: str) -> str:
+        try:
+            return base64.b64decode(value, validate=True).decode("utf-8")
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise ResourceReconcileError(
+                "invalid_resource_spec", "the runtime Secret token is invalid", permanent=True
+            ) from exc
+
+    @staticmethod
+    def _default_api_url() -> str:
+        host = os.environ.get("KUBERNETES_SERVICE_HOST", "kubernetes.default.svc")
+        port = os.environ.get("KUBERNETES_SERVICE_PORT_HTTPS", "443")
+        return f"https://{host}:{port}"
+
+    @staticmethod
+    def _labels(declaration: RuntimeClusterDeclaration) -> dict[str, str]:
+        return {
+            "app.kubernetes.io/name": "podium",
+            "app.kubernetes.io/managed-by": _FIELD_MANAGER,
+            "conductor.pushlab.dev/cluster-id": declaration.cluster_id,
+        }
+
+    @staticmethod
+    def _cluster_label(declaration: RuntimeClusterDeclaration) -> str:
+        return (
+            f"conductor.pushlab.dev/cluster-id={declaration.cluster_id},"
+            "app.kubernetes.io/component=runtime"
+        )
+
+    @staticmethod
+    def _pod_labels(declaration: RuntimeClusterDeclaration) -> dict[str, str]:
+        return {
+            **KubernetesRuntimeResourceDriver._labels(declaration),
+            "app.kubernetes.io/component": "runtime",
+        }
+
+    @staticmethod
+    def _pod_name(ordinal: int) -> str:
+        return f"podium-{ordinal}"
+
+    @staticmethod
+    def _probe_name(declaration: RuntimeClusterDeclaration) -> str:
+        return f"storage-check-{declaration.cluster_id.replace('-', '')[:12]}"
+
+    @staticmethod
+    def _pvc_path(declaration: RuntimeClusterDeclaration) -> str:
+        return (
+            f"/api/v1/namespaces/{declaration.namespace}"
+            f"/persistentvolumeclaims/{declaration.claim_name}"
+        )
