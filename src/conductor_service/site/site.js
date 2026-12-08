@@ -715,6 +715,189 @@ async function initServicesPage() {
   });
 }
 
+async function initEnterpriseTasks() {
+  const prefix = "/api/conductor/enterprise/v1";
+  const enterpriseSelect = document.getElementById("enterprise-select");
+  const endpointSelect = document.getElementById("enterprise-endpoint-select");
+  const modelSelect = document.getElementById("enterprise-model-select");
+  const sessionSelect = document.getElementById("enterprise-session-select");
+  const forms = document.getElementById("enterprise-task-forms");
+  const list = document.getElementById("enterprise-task-list");
+  const loading = document.getElementById("enterprise-tasks-loading");
+  const empty = document.getElementById("enterprise-tasks-empty");
+  const error = document.getElementById("enterprise-tasks-error");
+  let endpoints = [];
+
+  const requestKey = () => crypto.randomUUID();
+  const enterprisePath = (suffix) =>
+    `${prefix}/enterprises/${encodeURIComponent(enterpriseSelect.value)}${suffix}`;
+
+  function fillSelect(select, items, label) {
+    select.replaceChildren();
+    for (const item of items) {
+      const option = document.createElement("option");
+      option.value = item.id;
+      option.textContent = label(item);
+      select.appendChild(option);
+    }
+    select.disabled = items.length === 0;
+  }
+
+  function showError(body, fallback) {
+    error.textContent = errorText(body, fallback);
+    error.hidden = false;
+  }
+
+  function syncModels() {
+    const endpoint = endpoints.find((item) => item.id === endpointSelect.value);
+    const models = endpoint && Array.isArray(endpoint.models) ? endpoint.models : [];
+    fillSelect(
+      modelSelect,
+      models.map((model) => ({ id: model })),
+      (item) => item.id,
+    );
+  }
+
+  async function showTaskDetail(taskId, target) {
+    const result = await api(enterprisePath(`/tasks/${encodeURIComponent(taskId)}`));
+    if (result.status !== 200) {
+      target.textContent = errorText(result.body, "Task details are unavailable.");
+      return;
+    }
+    const task = result.body;
+    const parts = [];
+    if (task.response) parts.push(task.response);
+    if (task.waiting) parts.push(`Waiting: ${task.waiting.title || task.waiting.description}`);
+    if (task.error) parts.push(`${task.error.code} · ${task.error.message}`);
+    target.textContent = parts.join("\n") || "No response yet.";
+  }
+
+  function renderTasks(items) {
+    list.replaceChildren();
+    const terminal = new Set(["completed", "failed", "cancelled", "timed_out", "incomplete"]);
+    for (const task of items) {
+      const row = document.createElement("div");
+      row.className = "enterprise-task-row";
+      const summary = document.createElement("div");
+      const title = document.createElement("strong");
+      title.textContent = `${task.state} · session ${task.session_id}`;
+      const metadata = document.createElement("small");
+      metadata.textContent = `turn ${task.session_seq} · ${task.queue_reason || task.phase || task.observation}`;
+      summary.append(title, metadata);
+      const detailsButton = document.createElement("button");
+      detailsButton.className = "btn btn-ghost btn-small";
+      detailsButton.type = "button";
+      detailsButton.textContent = "Details";
+      const detail = document.createElement("div");
+      detail.className = "enterprise-task-detail";
+      detail.hidden = true;
+      detailsButton.addEventListener("click", async () => {
+        detail.hidden = false;
+        detail.textContent = "Loading…";
+        await showTaskDetail(task.id, detail);
+      });
+      row.append(summary, detailsButton);
+      if (!terminal.has(task.state)) {
+        const cancel = document.createElement("button");
+        cancel.className = "btn btn-danger btn-small";
+        cancel.type = "button";
+        cancel.textContent = "Cancel";
+        cancel.addEventListener("click", async () => {
+          cancel.disabled = true;
+          const result = await postJson(enterprisePath(`/tasks/${encodeURIComponent(task.id)}/cancel`), {});
+          if (result.status !== 200 && result.status !== 202) {
+            showError(result.body, "Task cancellation failed.");
+          }
+          await loadEnterpriseResources();
+        });
+        row.append(cancel);
+      }
+      row.append(detail);
+      list.appendChild(row);
+    }
+  }
+
+  async function loadEnterpriseResources() {
+    if (!enterpriseSelect.value) return;
+    loading.hidden = false;
+    error.hidden = true;
+    const [endpointResult, sessionResult, taskResult] = await Promise.all([
+      api(enterprisePath("/llm-endpoints?limit=100")),
+      api(enterprisePath("/sessions?limit=100")),
+      api(enterprisePath("/tasks?limit=100")),
+    ]);
+    loading.hidden = true;
+    if (endpointResult.status !== 200 || sessionResult.status !== 200 || taskResult.status !== 200) {
+      showError(
+        endpointResult.body || sessionResult.body || taskResult.body,
+        "Enterprise tasks could not be loaded.",
+      );
+      return;
+    }
+    endpoints = endpointResult.body.items.filter((item) => item.enabled);
+    fillSelect(endpointSelect, endpoints, (item) => `${item.name} · ${item.provider}`);
+    syncModels();
+    fillSelect(sessionSelect, sessionResult.body.items, (item) => `${item.provider}/${item.model} · ${item.id}`);
+    renderTasks(taskResult.body.items);
+  }
+
+  async function loadEnterprises() {
+    loading.hidden = false;
+    error.hidden = true;
+    const result = await api(`${prefix}/enterprises?limit=100`);
+    loading.hidden = true;
+    if (result.status === 401) {
+      goToLogin();
+      return;
+    }
+    if (result.status !== 200) {
+      showError(result.body, "Enterprises could not be loaded.");
+      return;
+    }
+    fillSelect(enterpriseSelect, result.body.items, (item) => item.name);
+    empty.hidden = result.body.items.length !== 0;
+    forms.hidden = result.body.items.length === 0;
+    if (result.body.items.length !== 0) await loadEnterpriseResources();
+  }
+
+  endpointSelect.addEventListener("change", syncModels);
+  enterpriseSelect.addEventListener("change", loadEnterpriseResources);
+  document.getElementById("enterprise-tasks-refresh").addEventListener("click", loadEnterpriseResources);
+  document.getElementById("enterprise-session-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const text = document.getElementById("enterprise-first-task").value;
+    const result = await api(enterprisePath("/sessions"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Idempotency-Key": requestKey() },
+      body: JSON.stringify({
+        llm_endpoint_id: endpointSelect.value,
+        model: modelSelect.value,
+        first_task: { text },
+      }),
+    });
+    if (result.status !== 202) showError(result.body, "Session creation failed.");
+    else document.getElementById("enterprise-first-task").value = "";
+    await loadEnterpriseResources();
+  });
+  document.getElementById("enterprise-followup-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const text = document.getElementById("enterprise-followup-task").value;
+    const result = await api(
+      enterprisePath(`/sessions/${encodeURIComponent(sessionSelect.value)}/tasks`),
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Idempotency-Key": requestKey() },
+        body: JSON.stringify({ text }),
+      },
+    );
+    if (result.status !== 202) showError(result.body, "Task submission failed.");
+    else document.getElementById("enterprise-followup-task").value = "";
+    await loadEnterpriseResources();
+  });
+
+  await loadEnterprises();
+}
+
 /* ---- device authorization (S4.4) ---- */
 
 async function initActivatePage() {
@@ -821,6 +1004,9 @@ document.addEventListener("DOMContentLoaded", () => {
   }
   if (page === "register") initAuthForm("register");
   if (page === "app-login") initAppLogin();
-  if (page === "services") initServicesPage();
+  if (page === "services") {
+    initServicesPage();
+    initEnterpriseTasks();
+  }
   if (page === "activate") initActivatePage();
 });

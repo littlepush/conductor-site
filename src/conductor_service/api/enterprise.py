@@ -25,12 +25,21 @@ from conductor_service.enterprise_security import (
     is_iam_credential_token,
     new_iam_credential_token,
 )
+from conductor_service.enterprise_store import canonical_request_hash
+from conductor_service.enterprise_tasks import (
+    TASK_STATES,
+    TERMINAL_TASK_STATES,
+    EnterpriseTaskError,
+    TaskView,
+    task_observation,
+)
 from conductor_service.errors import bad_request, forbidden, not_found, unauthorized
 from conductor_service.keys import (
     KEY_CONFIG,
     KEY_ENTERPRISE_ARTIFACTS,
     KEY_ENTERPRISE_RESOURCES,
     KEY_ENTERPRISE_STORE,
+    KEY_ENTERPRISE_TASKS,
 )
 from conductor_service.security import sha256_digest
 
@@ -229,6 +238,102 @@ def _scale_operation_json(row) -> dict[str, object]:
         "created_at": _timestamp(row["created_at"]),
         "updated_at": _timestamp(row["updated_at"]),
     }
+
+
+def _session_json(row) -> dict[str, object]:
+    workspace = row["workspace"]
+    if isinstance(workspace, str):
+        workspace = json.loads(workspace)
+    return {
+        "id": str(row["id"]),
+        "enterprise_id": str(row["enterprise_id"]),
+        "cluster_id": str(row["cluster_id"]),
+        "home_instance_id": str(row["home_instance_id"]) if row["home_instance_id"] else None,
+        "owner_instance_id": str(row["owner_instance_id"]) if row["owner_instance_id"] else None,
+        "owner_boot_id": str(row["owner_boot_id"]) if row["owner_boot_id"] else None,
+        "owner_epoch": row["owner_epoch"],
+        "checkpoint_generation": str(row["checkpoint_generation"])
+        if row["checkpoint_generation"]
+        else None,
+        "checkpoint_manifest_sha256": row["checkpoint_manifest_sha256"],
+        "podium_session_id": row["podium_session_id"],
+        "provider": row["provider"],
+        "model": row["model"],
+        "llm_endpoint_id": str(row["endpoint_id"]),
+        "llm_endpoint_revision": row["endpoint_revision"],
+        "workspace": dict(workspace),
+        "active_task_id": str(row["active_task_id"]) if row["active_task_id"] else None,
+        "queued_tasks": row["queued_tasks"],
+        "blocked_reason": row["blocked_reason"],
+        "created_at": _timestamp(row["created_at"]),
+        "updated_at": _timestamp(row["updated_at"]),
+    }
+
+
+def _task_json(view: TaskView, now: datetime, *, detail: bool) -> dict[str, object]:
+    row = view.row
+    error = None
+    if row["error_code"] is not None:
+        error = {"code": row["error_code"], "message": row["error_message"] or ""}
+    return {
+        "id": str(row["id"]),
+        "enterprise_id": str(row["enterprise_id"]),
+        "session_id": str(row["session_id"]),
+        "session_seq": row["session_seq"],
+        "created_by": {"kind": row["created_by_kind"], "id": row["created_by_id"]},
+        "state": row["state"],
+        "queue_reason": view.queue_reason,
+        "instance_id": str(row["instance_id"]) if row["instance_id"] else None,
+        "podium_session_id": row["podium_session_id"],
+        "podium_turn_id": row["podium_turn_id"],
+        "response": row["response"] if detail else None,
+        "waiting": _public_waiting(row["waiting"]) if detail else None,
+        "error": error,
+        "created_at": _timestamp(row["created_at"]),
+        "updated_at": _timestamp(row["updated_at"]),
+        "deadline_at": _timestamp(row["deadline_at"]),
+        "started_at": _timestamp(row["started_at"]) if row["started_at"] else None,
+        "finished_at": _timestamp(row["finished_at"]) if row["finished_at"] else None,
+        "observed_at": _timestamp(row["observed_at"]) if row["observed_at"] else None,
+        "phase": row["phase"],
+        "observation": task_observation(row, now),
+    }
+
+
+def _public_waiting(value: object) -> dict[str, object] | None:
+    if isinstance(value, str):
+        value = json.loads(value)
+    if not isinstance(value, dict):
+        return None
+    questions = value.get("questions", [])
+    if not isinstance(questions, list):
+        questions = []
+    return {
+        "token": value.get("token", ""),
+        "kind": value.get("kind", ""),
+        "title": value.get("title", ""),
+        "description": value.get("description", ""),
+        "options": list(value.get("options", []))
+        if isinstance(value.get("options", []), list)
+        else [],
+        "questions": [
+            {
+                "title": question.get("title", ""),
+                "description": question.get("description", ""),
+                "options": list(question.get("options", [])),
+                "multi_select": question.get("multi_select", False) is True,
+            }
+            for question in questions
+            if isinstance(question, dict)
+        ],
+    }
+
+
+def _task_error(error: EnterpriseTaskError) -> web.Response:
+    response = _error(error.status, error.code, error.message)
+    if error.retry_after is not None:
+        response.headers["Retry-After"] = str(error.retry_after)
+    return response
 
 
 async def _json_object(
@@ -519,6 +624,185 @@ def _models(value: object) -> list[str] | None:
     if len(set(value)) != len(value):
         return None
     return value
+
+
+def _request_key(request: web.Request) -> str | None:
+    value = request.headers.get("Idempotency-Key")
+    if value is None or not 1 <= len(value) <= 128:
+        return None
+    try:
+        value.encode("ascii")
+    except UnicodeEncodeError:
+        return None
+    return value
+
+
+def _task_create(value: object) -> dict[str, object] | None:
+    if (
+        not isinstance(value, dict)
+        or not value.keys()
+        <= {
+            "text",
+            "agent",
+            "thought_level",
+            "timeout_seconds",
+        }
+        or "text" not in value
+    ):
+        return None
+    text = value["text"]
+    if not _text(text):
+        return None
+    agent = value.get("agent")
+    thought_level = value.get("thought_level")
+    if ("agent" in value and not _short_value(agent)) or (
+        "thought_level" in value and not _short_value(thought_level)
+    ):
+        return None
+    timeout = value.get("timeout_seconds", 3600)
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or not 60 <= timeout <= 86_400:
+        return None
+    return {
+        "text": text,
+        "agent": agent,
+        "thought_level": thought_level,
+        "timeout_seconds": timeout,
+    }
+
+
+def _workspace(value: object) -> dict[str, object] | None:
+    if value is None:
+        return {"kind": "private"}
+    if not isinstance(value, dict) or "kind" not in value:
+        return None
+    if value == {"kind": "private"}:
+        return {"kind": "private"}
+    if value.keys() != {"kind", "path"} or value.get("kind") != "shared":
+        return None
+    path = value.get("path")
+    if (
+        not isinstance(path, str)
+        or not 1 <= len(path) <= 1024
+        or path.startswith("/")
+        or "\x00" in path
+        or not _valid_utf8(path)
+        or any(part in {"", ".", ".."} for part in path.split("/"))
+    ):
+        return None
+    return {"kind": "shared", "path": path}
+
+
+def _answer(value: object, waiting: dict[str, object]) -> dict[str, object] | None:
+    if not isinstance(value, dict) or len(value) == 0:
+        return None
+    allowed = {"text", "choice", "answers", "decline"}
+    if not value.keys() <= allowed:
+        return None
+    selected = [name for name in allowed if name in value]
+    if "decline" in value:
+        if selected != ["decline"] or value["decline"] is not True:
+            return None
+        return None if waiting.get("kind") == "permission" else {"decline": True}
+    questions = waiting.get("questions", [])
+    if not isinstance(questions, list):
+        return None
+    if len(questions) > 1:
+        if selected != ["answers"] or not isinstance(value["answers"], list):
+            return None
+        answers = value["answers"]
+        if len(answers) != len(questions):
+            return None
+        normalized: list[dict[str, object]] = []
+        for question_answer, question in zip(answers, questions, strict=True):
+            item = _question_answer(question_answer, question, waiting.get("kind") == "permission")
+            if item is None:
+                return None
+            normalized.append(item)
+        if _answer_text_size({"answers": normalized}) > 1024 * 1024:
+            return None
+        return {"answers": normalized}
+    if "answers" in value:
+        return None
+    question = (
+        questions[0]
+        if questions
+        else {
+            "options": waiting.get("options", []),
+            "multi_select": False,
+        }
+    )
+    normalized = _question_answer(value, question, waiting.get("kind") == "permission")
+    if normalized is None or _answer_text_size(normalized) > 1024 * 1024:
+        return None
+    return normalized
+
+
+def _question_answer(value: object, question: object, permission: bool) -> dict[str, object] | None:
+    if (
+        not isinstance(value, dict)
+        or not value.keys() <= {"choice", "text"}
+        or not value
+        or not isinstance(question, dict)
+    ):
+        return None
+    result: dict[str, object] = {}
+    options = question.get("options", [])
+    if not isinstance(options, list) or any(not isinstance(item, str) for item in options):
+        return None
+    if "choice" in value:
+        choice = value["choice"]
+        if question.get("multi_select", False) is True:
+            if (
+                not isinstance(choice, list)
+                or not choice
+                or any(not isinstance(item, str) or item not in options for item in choice)
+                or len(set(choice)) != len(choice)
+            ):
+                return None
+            result["choice"] = list(choice)
+        else:
+            if not isinstance(choice, str) or choice not in options:
+                return None
+            result["choice"] = choice
+    if "text" in value:
+        if permission or not _text(value["text"]):
+            return None
+        result["text"] = value["text"]
+    return result or None
+
+
+def _answer_text_size(answer: dict[str, object]) -> int:
+    total = 0
+    text = answer.get("text")
+    if isinstance(text, str):
+        total += len(text.encode("utf-8"))
+    answers = answer.get("answers")
+    if isinstance(answers, list):
+        for item in answers:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                total += len(item["text"].encode("utf-8"))
+    return total
+
+
+def _text(value: object) -> bool:
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        return len(value.encode("utf-8")) <= 1024 * 1024
+    except UnicodeEncodeError:
+        return False
+
+
+def _short_value(value: object) -> bool:
+    return isinstance(value, str) and 1 <= len(value) <= 100 and _valid_utf8(value)
+
+
+def _valid_utf8(value: str) -> bool:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def _base_url(value: object) -> str | None:
@@ -1037,6 +1321,287 @@ async def handle_get_scale_operation(request: web.Request) -> web.Response:
     )
 
 
+async def handle_create_session(request: web.Request) -> web.Response:
+    enterprise_id = _enterprise_id(request)
+    if enterprise_id is None:
+        return not_found("enterprise not found")
+    actor, reject = await _actor(request, enterprise_id, "tasks:create")
+    if reject is not None:
+        return reject
+    request_key = _request_key(request)
+    if request_key is None:
+        return bad_request("Idempotency-Key is required and must be 1 to 128 ASCII characters")
+    body = await _json_object(
+        request,
+        {"llm_endpoint_id", "model", "workspace", "first_task"},
+        {"llm_endpoint_id", "model", "first_task"},
+    )
+    if body is None:
+        return bad_request("session request fields are invalid")
+    endpoint_id = _canonical_uuid(
+        body["llm_endpoint_id"] if isinstance(body["llm_endpoint_id"], str) else ""
+    )
+    model = body["model"]
+    workspace = _workspace(body.get("workspace"))
+    first_task = _task_create(body["first_task"])
+    if (
+        endpoint_id is None
+        or not isinstance(model, str)
+        or not _valid_utf8(model)
+        or _models([model]) is None
+        or workspace is None
+        or first_task is None
+    ):
+        return bad_request("session request fields are invalid")
+    assert actor is not None
+    try:
+        _status, session, task = await request.app[KEY_ENTERPRISE_TASKS].create_session(
+            enterprise_id=enterprise_id,
+            created_by_kind=actor.kind,
+            created_by_id=actor.id,
+            endpoint_id=endpoint_id,
+            model=model,
+            workspace=workspace,
+            first_task=first_task,
+            request_key=request_key,
+            now=datetime.now(UTC),
+        )
+    except EnterpriseTaskError as exc:
+        return _task_error(exc)
+    now = datetime.now(UTC)
+    return _response(
+        {"session": _session_json(session), "task": _task_json(task, now, detail=True)},
+        202,
+    )
+
+
+async def handle_list_sessions(request: web.Request) -> web.Response:
+    enterprise_id = _enterprise_id(request)
+    if enterprise_id is None:
+        return not_found("enterprise not found")
+    _actor_value, reject = await _actor(request, enterprise_id, "tasks:read")
+    if reject is not None:
+        return reject
+    pagination = _pagination(request)
+    if isinstance(pagination, web.Response):
+        return pagination
+    rows, total = await request.app[KEY_ENTERPRISE_TASKS].list_sessions(enterprise_id, *pagination)
+    return _response({"items": [_session_json(row) for row in rows], "total": total})
+
+
+async def handle_get_session(request: web.Request) -> web.Response:
+    enterprise_id = _enterprise_id(request)
+    session_id = _canonical_uuid(request.match_info["session_id"])
+    if enterprise_id is None or session_id is None:
+        return not_found("session not found")
+    _actor_value, reject = await _actor(request, enterprise_id, "tasks:read")
+    if reject is not None:
+        return reject
+    row = await request.app[KEY_ENTERPRISE_TASKS].get_session(enterprise_id, session_id)
+    return not_found("session not found") if row is None else _response(_session_json(row))
+
+
+async def handle_create_task(request: web.Request) -> web.Response:
+    enterprise_id = _enterprise_id(request)
+    session_id = _canonical_uuid(request.match_info["session_id"])
+    if enterprise_id is None or session_id is None:
+        return not_found("session not found")
+    actor, reject = await _actor(request, enterprise_id, "tasks:create")
+    if reject is not None:
+        return reject
+    request_key = _request_key(request)
+    if request_key is None:
+        return bad_request("Idempotency-Key is required and must be 1 to 128 ASCII characters")
+    body = await _json_object(
+        request, {"text", "agent", "thought_level", "timeout_seconds"}, {"text"}
+    )
+    task = _task_create(body)
+    if task is None:
+        return bad_request("task request fields are invalid")
+    assert actor is not None
+    try:
+        _status, view = await request.app[KEY_ENTERPRISE_TASKS].create_task(
+            enterprise_id=enterprise_id,
+            session_id=session_id,
+            created_by_kind=actor.kind,
+            created_by_id=actor.id,
+            task=task,
+            request_key=request_key,
+            now=datetime.now(UTC),
+        )
+    except EnterpriseTaskError as exc:
+        return _task_error(exc)
+    return _response(_task_json(view, datetime.now(UTC), detail=True), 202)
+
+
+async def handle_list_tasks(request: web.Request) -> web.Response:
+    enterprise_id = _enterprise_id(request)
+    if enterprise_id is None:
+        return not_found("enterprise not found")
+    _actor_value, reject = await _actor(request, enterprise_id, "tasks:read")
+    if reject is not None:
+        return reject
+    pagination = _pagination(request)
+    if isinstance(pagination, web.Response):
+        return pagination
+    state = request.query.get("state")
+    if state is not None and state not in TASK_STATES:
+        return bad_request("state is invalid")
+    session_id_value = request.query.get("session_id")
+    session_id = _canonical_uuid(session_id_value) if session_id_value is not None else None
+    if session_id_value is not None and session_id is None:
+        return bad_request("session_id must be a UUID")
+    tasks = request.app[KEY_ENTERPRISE_TASKS]
+    if session_id is not None and await tasks.get_session(enterprise_id, session_id) is None:
+        return not_found("session not found")
+    now = datetime.now(UTC)
+    rows, total = await tasks.list_tasks(
+        enterprise_id,
+        session_id=session_id,
+        state=state,
+        limit=pagination[0],
+        offset=pagination[1],
+        session_order=False,
+        now=now,
+    )
+    return _response(
+        {"items": [_task_json(row, now, detail=False) for row in rows], "total": total}
+    )
+
+
+async def handle_list_session_tasks(request: web.Request) -> web.Response:
+    enterprise_id = _enterprise_id(request)
+    session_id = _canonical_uuid(request.match_info["session_id"])
+    if enterprise_id is None or session_id is None:
+        return not_found("session not found")
+    _actor_value, reject = await _actor(request, enterprise_id, "tasks:read")
+    if reject is not None:
+        return reject
+    tasks = request.app[KEY_ENTERPRISE_TASKS]
+    if await tasks.get_session(enterprise_id, session_id) is None:
+        return not_found("session not found")
+    pagination = _pagination(request)
+    if isinstance(pagination, web.Response):
+        return pagination
+    now = datetime.now(UTC)
+    rows, total = await tasks.list_tasks(
+        enterprise_id,
+        session_id=session_id,
+        state=None,
+        limit=pagination[0],
+        offset=pagination[1],
+        session_order=True,
+        now=now,
+    )
+    return _response(
+        {"items": [_task_json(row, now, detail=False) for row in rows], "total": total}
+    )
+
+
+async def handle_get_task(request: web.Request) -> web.Response:
+    enterprise_id = _enterprise_id(request)
+    task_id = _canonical_uuid(request.match_info["task_id"])
+    if enterprise_id is None or task_id is None:
+        return not_found("task not found")
+    _actor_value, reject = await _actor(request, enterprise_id, "tasks:read")
+    if reject is not None:
+        return reject
+    now = datetime.now(UTC)
+    view = await request.app[KEY_ENTERPRISE_TASKS].get_task(enterprise_id, task_id, now)
+    return (
+        not_found("task not found")
+        if view is None
+        else _response(_task_json(view, now, detail=True))
+    )
+
+
+async def handle_cancel_task(request: web.Request) -> web.Response:
+    enterprise_id = _enterprise_id(request)
+    task_id = _canonical_uuid(request.match_info["task_id"])
+    if enterprise_id is None or task_id is None:
+        return not_found("task not found")
+    _actor_value, reject = await _actor(request, enterprise_id, "tasks:cancel")
+    if reject is not None:
+        return reject
+    body = await _json_object(request, set(), set())
+    if body is None:
+        return bad_request("cancel request must be an empty JSON object")
+    now = datetime.now(UTC)
+    try:
+        view = await request.app[KEY_ENTERPRISE_TASKS].cancel_task(enterprise_id, task_id, now)
+    except EnterpriseTaskError as exc:
+        return _task_error(exc)
+    status = 200 if view.row["state"] in TERMINAL_TASK_STATES else 202
+    return _response(_task_json(view, now, detail=True), status)
+
+
+async def handle_answer_task(request: web.Request) -> web.Response:
+    enterprise_id = _enterprise_id(request)
+    task_id = _canonical_uuid(request.match_info["task_id"])
+    if enterprise_id is None or task_id is None:
+        return not_found("task not found")
+    _actor_value, reject = await _actor(request, enterprise_id, "tasks:answer")
+    if reject is not None:
+        return reject
+    request_key = _request_key(request)
+    if request_key is None:
+        return bad_request("Idempotency-Key is required and must be 1 to 128 ASCII characters")
+    body = await _json_object(request, {"waiting_token", "answer"}, {"waiting_token", "answer"})
+    if body is None:
+        return bad_request("waiting_token and answer are required")
+    waiting_token = _canonical_uuid(
+        body["waiting_token"] if isinstance(body["waiting_token"], str) else ""
+    )
+    if waiting_token is None:
+        return _error(409, "not_waiting", "task is not waiting for this answer")
+    request_hash = canonical_request_hash(
+        {"waiting_token": waiting_token, "answer": body["answer"]}
+    )
+    existing = await request.app[KEY_ENTERPRISE_STORE].get_idempotent_request(
+        enterprise_id=enterprise_id,
+        operation="answer_task",
+        parent_id=task_id,
+        key=request_key,
+        request_hash=request_hash,
+    )
+    now = datetime.now(UTC)
+    tasks = request.app[KEY_ENTERPRISE_TASKS]
+    if existing is not None:
+        if existing.status == "conflict":
+            return _error(
+                409,
+                "idempotency_conflict",
+                "Idempotency-Key was already used for a different request",
+            )
+        replayed = await tasks.get_task(enterprise_id, task_id, now)
+        return (
+            not_found("task not found")
+            if replayed is None
+            else _response(_task_json(replayed, now, detail=True), 202)
+        )
+    current = await tasks.get_task(enterprise_id, task_id, now)
+    if current is None:
+        return not_found("task not found")
+    waiting = _public_waiting(current.row["waiting"])
+    if waiting is None or waiting.get("token") != waiting_token:
+        return _error(409, "not_waiting", "task is not waiting for this answer")
+    answer = _answer(body["answer"], waiting)
+    if answer is None:
+        return bad_request("answer does not match the current waiting request")
+    try:
+        _status, view = await tasks.create_answer(
+            enterprise_id=enterprise_id,
+            task_id=task_id,
+            waiting_revision=waiting_token,
+            answer=answer,
+            request_key=request_key,
+            now=now,
+        )
+    except EnterpriseTaskError as exc:
+        return _task_error(exc)
+    return _response(_task_json(view, datetime.now(UTC), detail=True), 202)
+
+
 def register_enterprise_routes(app: web.Application) -> None:
     router = app.router
     prefix = ENTERPRISE_API_PREFIX
@@ -1079,3 +1644,14 @@ def register_enterprise_routes(app: web.Application) -> None:
     router.add_get(f"{cluster_path}/instances", handle_list_runtime_instances)
     router.add_post(f"{cluster_path}/scale", handle_scale_runtime_cluster)
     router.add_get(f"{cluster_path}/scale-operations/{{operation_id}}", handle_get_scale_operation)
+    session_path = f"{prefix}/enterprises/{{enterprise_id}}/sessions"
+    router.add_post(session_path, handle_create_session)
+    router.add_get(session_path, handle_list_sessions)
+    router.add_get(f"{session_path}/{{session_id}}", handle_get_session)
+    router.add_post(f"{session_path}/{{session_id}}/tasks", handle_create_task)
+    router.add_get(f"{session_path}/{{session_id}}/tasks", handle_list_session_tasks)
+    task_path = f"{prefix}/enterprises/{{enterprise_id}}/tasks"
+    router.add_get(task_path, handle_list_tasks)
+    router.add_get(f"{task_path}/{{task_id}}", handle_get_task)
+    router.add_post(f"{task_path}/{{task_id}}/cancel", handle_cancel_task)
+    router.add_post(f"{task_path}/{{task_id}}/answers", handle_answer_task)

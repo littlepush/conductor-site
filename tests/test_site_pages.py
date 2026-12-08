@@ -66,6 +66,10 @@ def test_signed_in_pages_include_mobile_layout_contract() -> None:
     assert 'id="services-count" hidden' in services
     assert 'id="services-title" tabindex="-1"' in services
     assert 'id="services-note" hidden' in services
+    assert 'id="enterprise-session-form"' in services
+    assert 'id="enterprise-followup-form"' in services
+    assert 'id="enterprise-task-list"' in services
+    assert 'id="enterprise-tasks-error" role="alert"' in services
     assert "<br" not in services
     assert 'name="viewport" content="width=device-width, initial-scale=1.0"' in activate
     assert 'id="account-email"' in activate
@@ -98,6 +102,9 @@ def test_signed_in_pages_include_mobile_layout_contract() -> None:
     assert "deleteReturnFocus.isConnected" in script
     assert "rowsEl.children[nextIndex]" in script
     assert "rowsEl.children[nextIndex] : titleEl" in script
+    assert 'api(enterprisePath("/tasks?limit=100"))' in script
+    assert '"Idempotency-Key": requestKey()' in script
+    assert "title.textContent = `${task.state}" in script
 
 
 def test_signed_in_mobile_boards_are_indexed() -> None:

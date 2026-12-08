@@ -30,6 +30,7 @@ from conductor_service.db import Database
 from conductor_service.enterprise_artifacts import EnterpriseArtifacts, RegistryAdapter
 from conductor_service.enterprise_delivery import (
     EnterpriseDelivery,
+    ManagedInstanceConnection,
     ManagedInstanceResolver,
     ManagedPodiumClient,
 )
@@ -37,6 +38,7 @@ from conductor_service.enterprise_resources import EnterpriseResources, RuntimeR
 from conductor_service.enterprise_scheduler import EnterpriseScheduler
 from conductor_service.enterprise_security import EndpointCipher
 from conductor_service.enterprise_store import EnterpriseStore
+from conductor_service.enterprise_tasks import EnterpriseTasks
 from conductor_service.errors import error_code_for_status, error_response
 from conductor_service.keys import (
     KEY_CONFIG,
@@ -46,6 +48,7 @@ from conductor_service.keys import (
     KEY_ENTERPRISE_RESOURCES,
     KEY_ENTERPRISE_SCHEDULER,
     KEY_ENTERPRISE_STORE,
+    KEY_ENTERPRISE_TASKS,
     KEY_PRESENCE,
     KEY_RATE_LIMITER,
     KEY_STORE,
@@ -153,19 +156,31 @@ async def _persistence(app: web.Application) -> AsyncIterator[None]:
     enterprise_scheduler = EnterpriseScheduler(database)
     app[KEY_ENTERPRISE_SCHEDULER] = enterprise_scheduler
     managed_client = ManagedPodiumClient()
-    resolver = app[_KEY_MANAGED_INSTANCE_RESOLVER]
-    enterprise_delivery = None
+    configured_resolver = app[_KEY_MANAGED_INSTANCE_RESOLVER]
+
+    async def unavailable_resolver(
+        _enterprise_id: str, _instance_id: str
+    ) -> ManagedInstanceConnection | None:
+        return None
+
+    resolver = configured_resolver or unavailable_resolver
+    enterprise_delivery = EnterpriseDelivery(
+        database,
+        app[KEY_ENTERPRISE_STORE],
+        enterprise_scheduler,
+        managed_client,
+        resolver,
+    )
+    app[KEY_ENTERPRISE_DELIVERY] = enterprise_delivery
+    app[KEY_ENTERPRISE_TASKS] = EnterpriseTasks(
+        database,
+        app[KEY_ENTERPRISE_STORE],
+        enterprise_scheduler,
+        enterprise_delivery,
+        app[KEY_CONFIG].enterprise_max_queued_tasks,
+    )
     enterprise_resources = None
     enterprise_artifacts = None
-    if resolver is not None:
-        enterprise_delivery = EnterpriseDelivery(
-            database,
-            app[KEY_ENTERPRISE_STORE],
-            enterprise_scheduler,
-            managed_client,
-            resolver,
-        )
-        app[KEY_ENTERPRISE_DELIVERY] = enterprise_delivery
     runtime_config = app[KEY_CONFIG].enterprise_runtime
     resource_driver = app[_KEY_RUNTIME_RESOURCE_DRIVER]
     if runtime_config is not None:
@@ -194,7 +209,7 @@ async def _persistence(app: web.Application) -> AsyncIterator[None]:
         scheduler_task = asyncio.create_task(
             enterprise_scheduler.run(), name="enterprise-task-scheduler"
         )
-        if enterprise_delivery is not None:
+        if configured_resolver is not None:
             delivery_task = asyncio.create_task(
                 enterprise_delivery.run(), name="enterprise-task-delivery"
             )

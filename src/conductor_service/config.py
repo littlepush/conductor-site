@@ -47,6 +47,7 @@ ENV_OIDC_CLIENT_ID = "CONDUCTOR_SERVICE_OIDC_CLIENT_ID"
 ENV_OIDC_CLIENT_SECRET = "CONDUCTOR_SERVICE_OIDC_CLIENT_SECRET"
 ENV_OIDC_DISPLAY_NAME = "CONDUCTOR_SERVICE_OIDC_DISPLAY_NAME"
 ENV_ENTERPRISE_PROVISIONER_USER_IDS = "CONDUCTOR_SERVICE_ENTERPRISE_PROVISIONER_USER_IDS"
+ENV_ENTERPRISE_MAX_QUEUED_TASKS = "CONDUCTOR_SERVICE_ENTERPRISE_MAX_QUEUED_TASKS"
 ENV_ENDPOINT_ENCRYPTION_KEYS = "CONDUCTOR_SERVICE_ENDPOINT_ENCRYPTION_KEYS"
 ENV_ENDPOINT_ENCRYPTION_ACTIVE_KEY_ID = "CONDUCTOR_SERVICE_ENDPOINT_ENCRYPTION_ACTIVE_KEY_ID"
 ENV_RUNTIME_DEFAULT_IMAGE_ID = "CONDUCTOR_SERVICE_DEFAULT_RUNTIME_IMAGE_ID"
@@ -62,6 +63,7 @@ ENV_RUNTIME_MEMORY_LIMIT_MIB = "PODIUM_MEMORY_LIMIT_MIB"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8420
 DEFAULT_PUBLIC_URL_HOST = "127.0.0.1"
+DEFAULT_ENTERPRISE_MAX_QUEUED_TASKS = 10_000
 _SHA256_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
@@ -130,6 +132,7 @@ class Config:
     github: OAuthClientConfig | None = None
     oidc: OIDCClientConfig | None = None
     enterprise_provisioner_user_ids: frozenset[str] = frozenset()
+    enterprise_max_queued_tasks: int = DEFAULT_ENTERPRISE_MAX_QUEUED_TASKS
     endpoint_encryption: EndpointEncryptionConfig | None = field(default=None, repr=False)
     enterprise_runtime: EnterpriseRuntimeConfig | None = None
 
@@ -559,6 +562,18 @@ def load_config(
     )
     oidc = _oidc_client_from_env()
     enterprise_provisioner_user_ids = _enterprise_provisioner_ids_from_env()
+    raw_max_queued_tasks = os.environ.get(ENV_ENTERPRISE_MAX_QUEUED_TASKS)
+    if raw_max_queued_tasks is None:
+        enterprise_max_queued_tasks = DEFAULT_ENTERPRISE_MAX_QUEUED_TASKS
+    else:
+        try:
+            enterprise_max_queued_tasks = int(raw_max_queued_tasks)
+        except ValueError as exc:
+            raise ValueError(
+                f"{ENV_ENTERPRISE_MAX_QUEUED_TASKS} must be a positive integer"
+            ) from exc
+        if enterprise_max_queued_tasks <= 0:
+            raise ValueError(f"{ENV_ENTERPRISE_MAX_QUEUED_TASKS} must be a positive integer")
     endpoint_encryption = _endpoint_encryption_from_env()
     enterprise_runtime = _enterprise_runtime_from_env()
     database_url = os.environ.get(ENV_DATABASE_URL)
@@ -593,6 +608,7 @@ def load_config(
         github=github,
         oidc=oidc,
         enterprise_provisioner_user_ids=enterprise_provisioner_user_ids,
+        enterprise_max_queued_tasks=enterprise_max_queued_tasks,
         endpoint_encryption=endpoint_encryption,
         enterprise_runtime=enterprise_runtime,
     )

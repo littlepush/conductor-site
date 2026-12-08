@@ -470,6 +470,26 @@ class EnterpriseStore:
             assert row is not None
             return self._request_key_result(row, request_hash, created=True)
 
+    async def get_idempotent_request(
+        self,
+        *,
+        enterprise_id: str,
+        operation: str,
+        parent_id: str,
+        key: str,
+        request_hash: bytes,
+    ) -> RequestKeyResult | None:
+        """Return a stored request-key result without creating a resource."""
+        async with self._db.pool.acquire() as connection:
+            row = await self._request_key_row(
+                connection,
+                uuid.UUID(enterprise_id),
+                operation,
+                parent_id,
+                key,
+            )
+        return None if row is None else self._request_key_result(row, request_hash)
+
     @staticmethod
     async def _request_key_row(
         connection: asyncpg.Connection,
