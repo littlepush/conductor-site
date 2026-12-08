@@ -18,7 +18,20 @@ from conductor_service.config import EnterpriseRuntimeConfig, OfficialRuntimeIma
 from conductor_service.db import Database
 
 _DIGEST_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
-_CLAIM_NAME_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")
+_DNS_LABEL_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_CREDENTIAL_ENV_NAME_PATTERN = re.compile(
+    r"(?:^|_)(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|"
+    r"PRIVATE_?KEY|ACCESS_?KEY|AUTH_?TOKEN|AUTH_?SECRET)(?:_|$)"
+)
+_CREDENTIAL_ENV_NAMES = frozenset(
+    {
+        "DATABASE_URL",
+        "DOCKER_AUTH_CONFIG",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "PGPASSWORD",
+        "REDIS_URL",
+    }
+)
 _PROTECTED_ROOT = ("opt", "conductor")
 _CONTROLLED_ENV_NAMES = frozenset(
     {
@@ -468,9 +481,7 @@ class EnterpriseArtifacts:
     def valid_claim_name(value: object) -> bool:
         if not isinstance(value, str) or len(value) > 253:
             return False
-        if _CLAIM_NAME_PATTERN.fullmatch(value) is None:
-            return False
-        return all(1 <= len(label) <= 63 for label in value.split("."))
+        return all(_DNS_LABEL_PATTERN.fullmatch(label) is not None for label in value.split("."))
 
     @staticmethod
     def _matches_official_image(row: asyncpg.Record, image: OfficialRuntimeImage) -> bool:
@@ -524,6 +535,7 @@ class EnterpriseArtifacts:
             candidate.entrypoint != base.entrypoint
             or candidate.user != base.user
             or cls._has_reserved_env_change(base.env, candidate.env)
+            or cls._has_authentication_secret_env(candidate.env)
             or cls._has_forbidden_volume(candidate.volumes)
         ):
             raise ArtifactError(
@@ -547,6 +559,16 @@ class EnterpriseArtifacts:
             if (
                 name in _CONTROLLED_ENV_NAMES or name.startswith(_RESERVED_ENV_PREFIXES)
             ) and candidate.get(name) != base.get(name):
+                return True
+        return False
+
+    @staticmethod
+    def _has_authentication_secret_env(candidate: dict[str, str]) -> bool:
+        for name in candidate:
+            normalized = name.upper()
+            if normalized in _CREDENTIAL_ENV_NAMES or _CREDENTIAL_ENV_NAME_PATTERN.search(
+                normalized
+            ):
                 return True
         return False
 
@@ -577,7 +599,7 @@ class EnterpriseArtifacts:
         ):
             return True
         if entry.kind in {"hardlink", "symlink"}:
-            link_target = cls._link_path(path, entry.link_target)
+            link_target = cls._link_path(path, entry.kind, entry.link_target)
             if link_target is None:
                 return True
             if link_target[: len(_PROTECTED_ROOT)] == _PROTECTED_ROOT:
@@ -603,9 +625,13 @@ class EnterpriseArtifacts:
         return None
 
     @classmethod
-    def _link_path(cls, path: tuple[str, ...], link_target: str | None) -> tuple[str, ...] | None:
+    def _link_path(
+        cls, path: tuple[str, ...], kind: str, link_target: str | None
+    ) -> tuple[str, ...] | None:
         if link_target is None:
             return None
+        if kind == "hardlink":
+            return cls._archive_path(link_target.removeprefix("/"))
         if link_target.startswith("/"):
             return cls._archive_path(link_target.removeprefix("/"))
         combined = PurePosixPath(*path[:-1], link_target)

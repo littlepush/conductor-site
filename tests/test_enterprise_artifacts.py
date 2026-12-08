@@ -11,6 +11,7 @@ from tests.helpers import cookie_headers, cookie_origin_headers, register_user
 
 from conductor_service.config import EnterpriseRuntimeConfig, OfficialRuntimeImage
 from conductor_service.enterprise_artifacts import (
+    EnterpriseArtifacts,
     RegistryCredentials,
     RegistryImageMetadata,
     RegistryLayerEntry,
@@ -340,7 +341,7 @@ async def test_upload_completion_inherits_versions_and_is_immutable(artifact_cli
             _candidate(),
             (
                 RegistryLayerEntry(
-                    "usr/local/bin/podium", "hardlink", "/opt/conductor/podium/podium"
+                    "usr/local/bin/podium", "hardlink", "opt/conductor/podium/podium"
                 ),
             ),
             "image_contract_invalid",
@@ -352,6 +353,16 @@ async def test_upload_completion_inherits_versions_and_is_immutable(artifact_cli
         ),
         (
             _candidate(env={"PATH": "/usr/bin", "PODIUM_MANAGED_MODE": "1"}),
+            (),
+            "image_contract_invalid",
+        ),
+        (
+            _candidate(
+                env={
+                    **_candidate().env,
+                    "OPENAI_API_KEY": "must-not-be-stored-in-an-image",
+                }
+            ),
             (),
             "image_contract_invalid",
         ),
@@ -374,6 +385,19 @@ async def test_invalid_image_contract_is_rejected(
 
     assert response.status == 409
     assert (await response.json())["error"]["code"] == expected_code
+
+
+@pytest.mark.parametrize(
+    "claim_name",
+    ["a.-b", "a-.b", "a..b", "-a", "a-", ".a", "a.", "A", "a_b"],
+)
+def test_volume_claim_name_rejects_invalid_dns_labels(claim_name: str) -> None:
+    assert EnterpriseArtifacts.valid_claim_name(claim_name) is False
+
+
+@pytest.mark.parametrize("claim_name", ["a", "shared-data", "team.shared-data"])
+def test_volume_claim_name_accepts_dns_subdomains(claim_name: str) -> None:
+    assert EnterpriseArtifacts.valid_claim_name(claim_name) is True
 
 
 @pytest.mark.asyncio
