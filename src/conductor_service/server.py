@@ -1,7 +1,7 @@
 """Assemble and run the aiohttp application.
 
 The persistence context connects to PostgreSQL and initializes or verifies
-schema version 3 before the listener opens. The request middlewares preserve
+schema version 4 before the listener opens. The request middlewares preserve
 the documented JSON error, proxy path, and browser Origin behavior.
 
 Usage examples:
@@ -26,8 +26,17 @@ from conductor_service.access import (
 from conductor_service.api import register_api_routes
 from conductor_service.config import Config, same_origin
 from conductor_service.db import Database
+from conductor_service.enterprise_security import EndpointCipher
+from conductor_service.enterprise_store import EnterpriseStore
 from conductor_service.errors import error_code_for_status, error_response
-from conductor_service.keys import KEY_CONFIG, KEY_DB, KEY_PRESENCE, KEY_RATE_LIMITER, KEY_STORE
+from conductor_service.keys import (
+    KEY_CONFIG,
+    KEY_DB,
+    KEY_ENTERPRISE_STORE,
+    KEY_PRESENCE,
+    KEY_RATE_LIMITER,
+    KEY_STORE,
+)
 from conductor_service.presence import ServicePresence
 from conductor_service.proxy import register_proxy_routes
 from conductor_service.proxy.protocol import raw_path_problem
@@ -39,6 +48,7 @@ from conductor_service.store import Store
 logger = logging.getLogger(__name__)
 
 _API_SCOPE = "/api/conductor/"
+_ENTERPRISE_API_SCOPE = "/api/conductor/enterprise/v1/"
 _SERVICE_PREFIX = "/p/"
 _STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "DELETE", "PATCH"})
 
@@ -47,11 +57,11 @@ _STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "DELETE", "PATCH"})
 async def error_shape_middleware(request: web.Request, handler) -> web.StreamResponse:
     """Render every error in the uniform JSON response shape."""
     try:
-        return await handler(request)
+        response = await handler(request)
     except web.HTTPException as exc:
         if exc.status < 400:
             raise
-        return error_response(
+        response = error_response(
             exc.status, error_code_for_status(exc.status), exc.reason or "request failed"
         )
     except asyncio.CancelledError:
@@ -62,7 +72,10 @@ async def error_shape_middleware(request: web.Request, handler) -> web.StreamRes
             request.method,
             redact_path_for_logs(request.path),
         )
-        return error_response(500, "internal_error", "internal server error")
+        response = error_response(500, "internal_error", "internal server error")
+    if request.path.startswith(_ENTERPRISE_API_SCOPE):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 def redact_path_for_logs(path: str) -> str:
@@ -114,6 +127,9 @@ async def _persistence(app: web.Application) -> AsyncIterator[None]:
     app[KEY_DB] = database
     store = Store(database)
     app[KEY_STORE] = store
+    endpoint_encryption = app[KEY_CONFIG].endpoint_encryption
+    endpoint_cipher = EndpointCipher(endpoint_encryption) if endpoint_encryption else None
+    app[KEY_ENTERPRISE_STORE] = EnterpriseStore(database, endpoint_cipher)
     app[KEY_RATE_LIMITER] = RateLimiter(store)
     try:
         yield

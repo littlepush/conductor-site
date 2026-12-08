@@ -20,8 +20,14 @@ from __future__ import annotations
 import ipaddress
 import os
 import unicodedata
+import uuid
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
+
+from conductor_service.enterprise_security import (
+    EndpointEncryptionConfig,
+    parse_endpoint_encryption_config,
+)
 
 ENV_DATABASE_URL = "CONDUCTOR_SERVICE_DATABASE_URL"
 ENV_HOST = "CONDUCTOR_SERVICE_HOST"
@@ -38,6 +44,9 @@ ENV_OIDC_ISSUER = "CONDUCTOR_SERVICE_OIDC_ISSUER"
 ENV_OIDC_CLIENT_ID = "CONDUCTOR_SERVICE_OIDC_CLIENT_ID"
 ENV_OIDC_CLIENT_SECRET = "CONDUCTOR_SERVICE_OIDC_CLIENT_SECRET"
 ENV_OIDC_DISPLAY_NAME = "CONDUCTOR_SERVICE_OIDC_DISPLAY_NAME"
+ENV_ENTERPRISE_PROVISIONER_USER_IDS = "CONDUCTOR_SERVICE_ENTERPRISE_PROVISIONER_USER_IDS"
+ENV_ENDPOINT_ENCRYPTION_KEYS = "CONDUCTOR_SERVICE_ENDPOINT_ENCRYPTION_KEYS"
+ENV_ENDPOINT_ENCRYPTION_ACTIVE_KEY_ID = "CONDUCTOR_SERVICE_ENDPOINT_ENCRYPTION_ACTIVE_KEY_ID"
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8420
@@ -73,6 +82,8 @@ class Config:
     google: OAuthClientConfig | None = None
     github: OAuthClientConfig | None = None
     oidc: OIDCClientConfig | None = None
+    enterprise_provisioner_user_ids: frozenset[str] = frozenset()
+    endpoint_encryption: EndpointEncryptionConfig | None = field(default=None, repr=False)
 
     @property
     def public_origin(self) -> str:
@@ -221,6 +232,38 @@ def _oidc_client_from_env() -> OIDCClientConfig | None:
     )
 
 
+def _enterprise_provisioner_ids_from_env() -> frozenset[str]:
+    raw = os.environ.get(ENV_ENTERPRISE_PROVISIONER_USER_IDS, "")
+    values: set[str] = set()
+    for item in raw.split(","):
+        candidate = item.strip()
+        if not candidate:
+            continue
+        try:
+            values.add(str(uuid.UUID(candidate)))
+        except ValueError as exc:
+            raise ValueError(
+                f"{ENV_ENTERPRISE_PROVISIONER_USER_IDS} must contain comma-separated UUIDs"
+            ) from exc
+    return frozenset(values)
+
+
+def _endpoint_encryption_from_env() -> EndpointEncryptionConfig | None:
+    serialized_keys = os.environ.get(ENV_ENDPOINT_ENCRYPTION_KEYS)
+    active_key_id = os.environ.get(ENV_ENDPOINT_ENCRYPTION_ACTIVE_KEY_ID)
+    if serialized_keys is None and active_key_id is None:
+        return None
+    if not serialized_keys or not active_key_id:
+        raise ValueError(
+            f"{ENV_ENDPOINT_ENCRYPTION_KEYS} and {ENV_ENDPOINT_ENCRYPTION_ACTIVE_KEY_ID}"
+            " must be set together"
+        )
+    try:
+        return parse_endpoint_encryption_config(serialized_keys, active_key_id)
+    except ValueError as exc:
+        raise ValueError("invalid endpoint encryption configuration") from exc
+
+
 def validate_oidc_issuer(issuer: str) -> None:
     """Require an absolute HTTPS issuer without user information, query or fragment."""
     try:
@@ -259,6 +302,8 @@ def load_config(
         ENV_GITHUB_ENABLED, ENV_GITHUB_CLIENT_ID, ENV_GITHUB_CLIENT_SECRET
     )
     oidc = _oidc_client_from_env()
+    enterprise_provisioner_user_ids = _enterprise_provisioner_ids_from_env()
+    endpoint_encryption = _endpoint_encryption_from_env()
     database_url = os.environ.get(ENV_DATABASE_URL)
     if database_url is None or not database_url.strip():
         raise ValueError(f"{ENV_DATABASE_URL} is required")
@@ -290,4 +335,6 @@ def load_config(
         google=google,
         github=github,
         oidc=oidc,
+        enterprise_provisioner_user_ids=enterprise_provisioner_user_ids,
+        endpoint_encryption=endpoint_encryption,
     )

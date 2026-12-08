@@ -12,6 +12,7 @@ authors = [
 dependencies = [
     "aiohttp>=3.14.5",
     "asyncpg>=0.32.0",
+    "cryptography>=46.0.0",
     "joserfc>=1.8.0",
 ]
 
@@ -32,6 +33,9 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/conductor_service"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"database/changes/20261208_0004_enterprise_foundation.sql" = "conductor_service/enterprise_foundation.sql"
 
 # Read __version__ from the source package for dynamic version metadata.
 [tool.hatch.version]

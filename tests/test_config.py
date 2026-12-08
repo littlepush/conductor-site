@@ -7,10 +7,16 @@ rule is enforced at load_config, the single write entry of the configuration.
 
 from __future__ import annotations
 
+import base64
+import json
+
 import pytest
 
 from conductor_service.config import (
     ENV_DATABASE_URL,
+    ENV_ENDPOINT_ENCRYPTION_ACTIVE_KEY_ID,
+    ENV_ENDPOINT_ENCRYPTION_KEYS,
+    ENV_ENTERPRISE_PROVISIONER_USER_IDS,
     ENV_GITHUB_CLIENT_ID,
     ENV_GITHUB_CLIENT_SECRET,
     ENV_GITHUB_ENABLED,
@@ -39,6 +45,9 @@ PROVIDER_ENV_NAMES = (
     ENV_OIDC_CLIENT_ID,
     ENV_OIDC_CLIENT_SECRET,
     ENV_OIDC_DISPLAY_NAME,
+    ENV_ENTERPRISE_PROVISIONER_USER_IDS,
+    ENV_ENDPOINT_ENCRYPTION_KEYS,
+    ENV_ENDPOINT_ENCRYPTION_ACTIVE_KEY_ID,
 )
 
 
@@ -318,4 +327,39 @@ def test_oidc_display_name_rejects_invalid_text(tmp_path, monkeypatch, display_n
     monkeypatch.setenv(ENV_OIDC_CLIENT_SECRET, "secret")
     monkeypatch.setenv(ENV_OIDC_DISPLAY_NAME, display_name)
     with pytest.raises(ValueError, match=ENV_OIDC_DISPLAY_NAME):
+        load_config()
+
+
+def test_enterprise_security_configuration_is_validated_and_redacted(monkeypatch) -> None:
+    provisioner_id = "30df2ab8-3c7b-4018-95cf-fd4d1222c87f"
+    encoded_key = base64.urlsafe_b64encode(bytes(range(32))).rstrip(b"=").decode()
+    monkeypatch.setenv(ENV_ENTERPRISE_PROVISIONER_USER_IDS, provisioner_id)
+    monkeypatch.setenv(ENV_ENDPOINT_ENCRYPTION_KEYS, json.dumps({"current": encoded_key}))
+    monkeypatch.setenv(ENV_ENDPOINT_ENCRYPTION_ACTIVE_KEY_ID, "current")
+
+    config = load_config()
+
+    assert config.enterprise_provisioner_user_ids == frozenset({provisioner_id})
+    assert config.endpoint_encryption is not None
+    assert config.endpoint_encryption.keys["current"] == bytes(range(32))
+    assert encoded_key not in repr(config)
+
+
+@pytest.mark.parametrize(
+    ("keys", "active"),
+    [
+        (None, "current"),
+        ("{}", None),
+        ("{}", "current"),
+        ('{"current":"invalid"}', "current"),
+    ],
+)
+def test_invalid_endpoint_encryption_configuration_is_rejected(
+    monkeypatch, keys: str | None, active: str | None
+) -> None:
+    if keys is not None:
+        monkeypatch.setenv(ENV_ENDPOINT_ENCRYPTION_KEYS, keys)
+    if active is not None:
+        monkeypatch.setenv(ENV_ENDPOINT_ENCRYPTION_ACTIVE_KEY_ID, active)
+    with pytest.raises(ValueError, match="ENCRYPTION|endpoint encryption"):
         load_config()

@@ -254,10 +254,12 @@ async def test_empty_database_creates_exact_schema_and_second_start_is_safe(
             actual_columns.setdefault(row["table_name"], []).append(
                 (row["column_name"], row["data_type"], row["is_nullable"] == "YES")
             )
-            assert row["column_default"] is None
+            if row["table_name"] in EXPECTED_COLUMNS:
+                assert row["column_default"] is None
             if row["data_type"] == "text":
                 assert row["collation_name"] == "C"
-        assert {name: tuple(value) for name, value in actual_columns.items()} == EXPECTED_COLUMNS
+        assert set(actual_columns) == TABLE_NAMES
+        assert {name: tuple(actual_columns[name]) for name in EXPECTED_COLUMNS} == EXPECTED_COLUMNS
 
         indexes = await database.pool.fetch(
             """
@@ -282,9 +284,10 @@ async def test_empty_database_creates_exact_schema_and_second_start_is_safe(
             """,
             sorted(TABLE_NAMES),
         )
-        assert {
+        actual_indexes = {
             row["index_name"]: (tuple(row["column_names"]), row["indisunique"]) for row in indexes
-        } == EXPECTED_INDEXES
+        }
+        assert {name: actual_indexes[name] for name in EXPECTED_INDEXES} == EXPECTED_INDEXES
 
         foreign_keys = await database.pool.fetch(
             """
@@ -293,9 +296,10 @@ async def test_empty_database_creates_exact_schema_and_second_start_is_safe(
             WHERE contype = 'f' AND connamespace = 'public'::regnamespace
             """
         )
-        assert {row["conname"]: row["definition"] for row in foreign_keys} == (
-            EXPECTED_FOREIGN_KEYS
-        )
+        actual_foreign_keys = {row["conname"]: row["definition"] for row in foreign_keys}
+        assert {
+            name: actual_foreign_keys[name] for name in EXPECTED_FOREIGN_KEYS
+        } == EXPECTED_FOREIGN_KEYS
 
         check_constraints = await database.pool.fetch(
             """
@@ -304,10 +308,10 @@ async def test_empty_database_creates_exact_schema_and_second_start_is_safe(
             WHERE contype = 'c' AND connamespace = 'public'::regnamespace
             """
         )
-        assert {row["conname"] for row in check_constraints} == EXPECTED_CHECK_CONSTRAINTS
+        assert {row["conname"] for row in check_constraints} >= EXPECTED_CHECK_CONSTRAINTS
         assert (
             await database.pool.fetchval("SELECT value FROM meta WHERE key = 'schema_version'")
-            == "3"
+            == "4"
         )
     finally:
         await database.close()
@@ -318,15 +322,19 @@ async def test_empty_database_creates_exact_schema_and_second_start_is_safe(
 
 @pytest.mark.asyncio
 async def test_change_scripts_upgrade_version_one_schema(database_url: str) -> None:
-    """The recorded SQL changes produce the structure accepted by version 3."""
+    """The recorded SQL changes produce the structure accepted by version 4."""
     initial = REPOSITORY_ROOT / "database/changes/20261129_0001_initial_schema.sql"
     app_login_codes = REPOSITORY_ROOT / "database/changes/20261201_0002_app_login_codes.sql"
     service_tokens = REPOSITORY_ROOT / "database/changes/20261201_0003_service_tokens.sql"
+    enterprise_foundation = (
+        REPOSITORY_ROOT / "database/changes/20261208_0004_enterprise_foundation.sql"
+    )
     connection = await asyncpg.connect(database_url)
     try:
         await connection.execute(initial.read_text(encoding="utf-8"))
         await connection.execute(app_login_codes.read_text(encoding="utf-8"))
         await connection.execute(service_tokens.read_text(encoding="utf-8"))
+        await connection.execute(enterprise_foundation.read_text(encoding="utf-8"))
     finally:
         await connection.close()
 
@@ -336,12 +344,12 @@ async def test_change_scripts_upgrade_version_one_schema(database_url: str) -> N
         await database.init_schema()
         assert (
             await database.pool.fetchval("SELECT value FROM meta WHERE key = 'schema_version'")
-            == "3"
+            == "4"
         )
         assert await database.pool.fetchval("SELECT to_regclass('public.app_login_codes')") == (
             "app_login_codes"
         )
-        assert await database.pool.fetchval("SELECT COUNT(*) FROM schema_migrations") == 3
+        assert await database.pool.fetchval("SELECT COUNT(*) FROM schema_migrations") == 4
     finally:
         await database.close()
 

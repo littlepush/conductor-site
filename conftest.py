@@ -17,6 +17,7 @@ import pytest_asyncio
 from aiohttp.test_utils import TestClient, TestServer
 
 from conductor_service.config import Config
+from conductor_service.enterprise_security import EndpointEncryptionConfig
 from conductor_service.server import create_app
 
 PUBLIC_URL = "https://conductor.example"
@@ -151,6 +152,10 @@ async def service_config(database_url: str) -> Config:
         port=0,
         database_url=database_url,
         public_url=PUBLIC_URL,
+        endpoint_encryption=EndpointEncryptionConfig(
+            active_key_id="test-key",
+            keys={"test-key": bytes(range(32))},
+        ),
     )
 
 

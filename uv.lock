@@ -377,6 +377,7 @@ source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
     { name = "asyncpg" },
+    { name = "cryptography" },
     { name = "joserfc" },
 ]
 
@@ -391,6 +392,7 @@ dev = [
 requires-dist = [
     { name = "aiohttp", specifier = ">=3.14.5" },
     { name = "asyncpg", specifier = ">=0.32.0" },
+    { name = "cryptography", specifier = ">=46.0.0" },
     { name = "joserfc", specifier = ">=1.8.0" },
 ]
 
