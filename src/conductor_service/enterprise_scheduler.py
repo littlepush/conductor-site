@@ -24,6 +24,13 @@ _CONFIRMED_OPERATION_STATES = frozenset(
 logger = logging.getLogger(__name__)
 
 
+class SessionStateUnavailableError(Exception):
+    """A session cannot accept tasks until its persisted execution state is restored."""
+
+    code = "session_state_unavailable"
+    http_status = 409
+
+
 @dataclass(frozen=True)
 class QueuedTask:
     task_id: str
@@ -152,7 +159,7 @@ class EnterpriseScheduler:
         task_uuid = uuid.UUID(task_id)
         await self._lock_enterprise(connection, enterprise_uuid)
         session = await connection.fetchrow(
-            "SELECT next_seq, active_task_id, ready_ticket"
+            "SELECT next_seq, active_task_id, ready_ticket, blocked_reason"
             " FROM enterprise_agent_sessions"
             " WHERE enterprise_id = $1 AND id = $2 FOR UPDATE",
             enterprise_uuid,
@@ -160,6 +167,8 @@ class EnterpriseScheduler:
         )
         if session is None:
             return None
+        if session["blocked_reason"] == SessionStateUnavailableError.code:
+            raise SessionStateUnavailableError("session state is unavailable")
 
         session_seq = int(session["next_seq"])
         await connection.execute(
@@ -183,6 +192,7 @@ class EnterpriseScheduler:
             " SET next_seq = next_seq + 1,"
             " ready_ticket = CASE"
             "   WHEN active_task_id IS NULL AND ready_ticket IS NULL"
+            "     AND blocked_reason IS NULL"
             "   THEN nextval('enterprise_ready_ticket_sequence')"
             "   ELSE ready_ticket END,"
             " updated_at = $3"

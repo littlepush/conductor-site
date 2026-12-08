@@ -13,7 +13,10 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from conductor_service.config import Config
 from conductor_service.db import Database
-from conductor_service.enterprise_scheduler import EnterpriseScheduler
+from conductor_service.enterprise_scheduler import (
+    EnterpriseScheduler,
+    SessionStateUnavailableError,
+)
 from conductor_service.keys import KEY_DB, KEY_ENTERPRISE_SCHEDULER
 from conductor_service.server import create_app
 
@@ -633,6 +636,25 @@ async def test_incomplete_releases_capacity_and_checks_previous_checkpoint(
     assert task_state[blocked_task] == ("incomplete", False)
     assert task_state[recoverable_next] == ("queued", False)
     assert task_state[blocked_next] == ("queued", False)
+    blocked_next_seq = await database.pool.fetchval(
+        "SELECT next_seq FROM enterprise_agent_sessions WHERE id = $1", blocked_session
+    )
+    with pytest.raises(SessionStateUnavailableError) as error:
+        await _enqueue(scheduler, context, blocked_session, deadline_at=deadline)
+    assert error.value.code == "session_state_unavailable"
+    assert error.value.http_status == 409
+    assert (
+        await database.pool.fetchval(
+            "SELECT next_seq FROM enterprise_agent_sessions WHERE id = $1", blocked_session
+        )
+        == blocked_next_seq
+    )
+    assert (
+        await database.pool.fetchval(
+            "SELECT COUNT(*) FROM enterprise_agent_tasks WHERE session_id = $1", blocked_session
+        )
+        == 2
+    )
 
 
 @pytest.mark.asyncio
