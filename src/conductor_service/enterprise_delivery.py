@@ -17,6 +17,7 @@ import aiohttp
 import asyncpg
 
 from conductor_service.db import Database
+from conductor_service.enterprise_resources import ResourceReconcileError
 from conductor_service.enterprise_scheduler import EnterpriseScheduler, RuntimeOperation
 from conductor_service.enterprise_store import EndpointSnapshot, EnterpriseStore
 
@@ -471,7 +472,7 @@ class EnterpriseDelivery:
             self._renew_claim(claim), name=f"dispatch-claim-{claim.task_id}"
         )
         try:
-            connection = await self._resolve_instance(context.enterprise_id, context.instance_id)
+            connection = await self._resolve_connection(context.enterprise_id, context.instance_id)
             if connection is None:
                 await self._mark_unconfirmed(
                     context, "runtime_unreachable", "runtime is unavailable"
@@ -530,7 +531,7 @@ class EnterpriseDelivery:
                 await renewal
 
     async def _observe_context(self, context: DeliveryContext) -> None:
-        connection = await self._resolve_instance(context.enterprise_id, context.instance_id)
+        connection = await self._resolve_connection(context.enterprise_id, context.instance_id)
         if connection is None:
             await self._mark_unconfirmed(context, "runtime_unreachable", "runtime is unavailable")
             return
@@ -554,7 +555,7 @@ class EnterpriseDelivery:
             await self._mark_unconfirmed(context, code, "runtime operation could not be confirmed")
 
     async def _deliver_answer(self, answer: PendingAnswer) -> None:
-        connection = await self._resolve_instance(answer.enterprise_id, answer.instance_id)
+        connection = await self._resolve_connection(answer.enterprise_id, answer.instance_id)
         if connection is None:
             return
         try:
@@ -579,6 +580,20 @@ class EnterpriseDelivery:
         if context is not None:
             await self._record(context, operation)
         await self._reconcile_answer_result(answer)
+
+    async def _resolve_connection(
+        self, enterprise_id: str, instance_id: str
+    ) -> ManagedInstanceConnection | None:
+        try:
+            return await self._resolve_instance(enterprise_id, instance_id)
+        except ResourceReconcileError as exc:
+            logger.warning(
+                "managed instance resolution failed for enterprise %s instance %s: %s",
+                enterprise_id,
+                instance_id,
+                exc.code,
+            )
+            return None
 
     async def _record(self, context: DeliveryContext, operation: RuntimeOperation) -> bool:
         recorded = await self._scheduler.record_runtime_operation(

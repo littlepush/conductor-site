@@ -19,7 +19,9 @@ from conductor_service.enterprise_delivery import (
     ManagedApiError,
     ManagedInstanceConnection,
     ManagedPodiumClient,
+    PendingAnswer,
 )
+from conductor_service.enterprise_resources import ResourceReconcileError
 from conductor_service.enterprise_scheduler import (
     EnterpriseScheduler,
     RuntimeOperation,
@@ -956,6 +958,62 @@ async def _set_valid_session_secret(
         json.dumps(snapshot),
         encrypted,
     )
+
+
+@pytest.mark.asyncio
+async def test_instance_resolution_failure_does_not_stop_delivery_round(
+    client: TestClient,
+) -> None:
+    context = await _create_context(client, instance_count=1, capacity=1)
+    session_id = await _create_session(client, context)
+    await _set_valid_session_secret(client, context, session_id)
+    task_id, _ = await _enqueue(
+        client.app[KEY_ENTERPRISE_SCHEDULER],
+        context,
+        session_id,
+        deadline_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+    await client.app[KEY_ENTERPRISE_SCHEDULER].reserve_ready_turns(
+        str(context.enterprise_id), datetime.now(UTC)
+    )
+
+    async def unavailable(_enterprise_id: str, _instance_id: str) -> ManagedInstanceConnection:
+        raise ResourceReconcileError(
+            "resource_temporarily_unavailable", "Kubernetes is temporarily unavailable"
+        )
+
+    delivery = EnterpriseDelivery(
+        client.app[KEY_DB],
+        client.app[KEY_ENTERPRISE_STORE],
+        client.app[KEY_ENTERPRISE_SCHEDULER],
+        _ManagedClient(),  # type: ignore[arg-type]
+        unavailable,
+    )
+    completed = {"answer_reconciliation": False, "answer_delivery": False}
+    reconcile_answers = delivery._reconcile_answer_results
+    pending_answers = delivery._pending_answers
+
+    async def observe_answer_results() -> None:
+        await reconcile_answers()
+        completed["answer_reconciliation"] = True
+
+    async def observe_pending_answers() -> list[PendingAnswer]:
+        answers = await pending_answers()
+        completed["answer_delivery"] = True
+        return answers
+
+    delivery._reconcile_answer_results = observe_answer_results  # type: ignore[method-assign]
+    delivery._pending_answers = observe_pending_answers  # type: ignore[method-assign]
+
+    await delivery.run_once(datetime.now(UTC))
+
+    task = await delivery.get_task(str(context.enterprise_id), str(task_id))
+    assert task is not None
+    assert (task["state"], task["error_code"]) == (
+        "runtime_unconfirmed",
+        "runtime_unreachable",
+    )
+    assert completed == {"answer_reconciliation": True, "answer_delivery": True}
 
 
 @pytest.mark.asyncio
