@@ -54,6 +54,26 @@ class DeadlineScanResult:
     cancellation_task_ids: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class RuntimeOperation:
+    operation_id: str
+    site_session_id: str | None
+    session_seq: int | None
+    session_id: str | None
+    turn_id: str | None
+    state: str
+    boot_id: str
+    owner_epoch: int | None
+    ever_spawned: bool
+    processes_reaped: bool
+    phase: str | None
+    checkpoint_generation: str | None
+    waiting: dict[str, object] | None
+    response: str | None
+    error_code: str | None
+    error_message: str | None
+
+
 @dataclass
 class _InstanceCapacity:
     id: uuid.UUID
@@ -311,6 +331,217 @@ class EnterpriseScheduler:
             await self._lock_enterprise(connection, enterprise_uuid)
             return await self._scan_deadlines(connection, enterprise_uuid, now)
 
+    async def record_runtime_operation(
+        self,
+        *,
+        enterprise_id: str,
+        task_id: str,
+        instance_id: str,
+        expected_boot_id: str,
+        expected_owner_epoch: int,
+        operation: RuntimeOperation,
+        now: datetime,
+    ) -> bool:
+        """Persist one verified private runtime observation without releasing uncertain work."""
+        if operation.operation_id != task_id:
+            return False
+        cancel_only = bool(
+            operation.state == "cancelled"
+            and operation.site_session_id is None
+            and operation.session_seq is None
+            and operation.owner_epoch is None
+            and not operation.ever_spawned
+            and operation.processes_reaped
+        )
+        if operation.boot_id != expected_boot_id or (
+            not cancel_only and operation.owner_epoch != expected_owner_epoch
+        ):
+            return False
+        if operation.state not in {
+            "accepted",
+            "running",
+            "waiting_input",
+            "checkpointing",
+            "completed",
+            "failed",
+            "cancelled",
+            "incomplete",
+        }:
+            return False
+
+        enterprise_uuid = uuid.UUID(enterprise_id)
+        task_uuid = uuid.UUID(task_id)
+        instance_uuid = uuid.UUID(instance_id)
+        boot_uuid = uuid.UUID(expected_boot_id)
+        async with self._db.pool.acquire() as connection, connection.transaction():
+            await self._lock_enterprise(connection, enterprise_uuid)
+            row = await connection.fetchrow(
+                "SELECT t.session_id, t.session_seq, t.instance_id,"
+                " t.owner_epoch AS task_owner_epoch, t.admitted, t.state AS task_state,"
+                " t.terminal_target, t.accepted_boot_id, t.podium_turn_id,"
+                " s.active_task_id, s.owner_instance_id, s.owner_boot_id,"
+                " s.owner_epoch AS session_owner_epoch, s.podium_session_id,"
+                " s.checkpoint_generation, s.checkpoint_manifest_sha256,"
+                " s.checkpoint_bindings, i.admission_state"
+                " FROM enterprise_agent_tasks t"
+                " JOIN enterprise_agent_sessions s"
+                "   ON s.enterprise_id = t.enterprise_id AND s.id = t.session_id"
+                " JOIN enterprise_runtime_instances i"
+                "   ON i.enterprise_id = t.enterprise_id AND i.id = t.instance_id"
+                " WHERE t.enterprise_id = $1 AND t.id = $2 FOR UPDATE OF t, s, i",
+                enterprise_uuid,
+                task_uuid,
+            )
+            if (
+                row is None
+                or not row["admitted"]
+                or row["active_task_id"] != task_uuid
+                or row["instance_id"] != instance_uuid
+                or row["task_owner_epoch"] != expected_owner_epoch
+                or row["owner_instance_id"] != instance_uuid
+                or row["owner_boot_id"] != boot_uuid
+                or row["session_owner_epoch"] != expected_owner_epoch
+                or (
+                    not cancel_only
+                    and (
+                        operation.site_session_id != str(row["session_id"])
+                        or operation.session_seq != row["session_seq"]
+                    )
+                )
+                or (cancel_only and row["terminal_target"] is None)
+            ):
+                return False
+            if operation.session_id is not None and row["podium_session_id"] not in (
+                None,
+                operation.session_id,
+            ):
+                return False
+
+            if operation.state in _TERMINAL_STATES - {"timed_out"}:
+                if not operation.processes_reaped:
+                    return False
+                checkpoint_available = bool(
+                    row["checkpoint_generation"] is not None
+                    and self._valid_checkpoint_manifest(row["checkpoint_manifest_sha256"])
+                )
+                if (
+                    operation.ever_spawned
+                    and operation.state != "incomplete"
+                    and (
+                        operation.checkpoint_generation is None
+                        or operation.checkpoint_generation != str(row["checkpoint_generation"])
+                        or not checkpoint_available
+                    )
+                ):
+                    return False
+                if (
+                    operation.state == "incomplete"
+                    and operation.ever_spawned
+                    and operation.checkpoint_generation is not None
+                    and operation.checkpoint_generation != str(row["checkpoint_generation"])
+                ):
+                    return False
+                public_state = operation.state
+                if operation.state == "cancelled" and operation.error_code == "deadline_exceeded":
+                    public_state = "timed_out"
+                block_session = bool(
+                    operation.state == "incomplete"
+                    and operation.ever_spawned
+                    and not checkpoint_available
+                )
+                await connection.execute(
+                    "UPDATE enterprise_agent_tasks"
+                    " SET state = $3, admitted = false, accepted_boot_id = $4,"
+                    " podium_session_id = COALESCE($5, podium_session_id),"
+                    " podium_turn_id = COALESCE($6, podium_turn_id),"
+                    " ever_spawned = $7, processes_reaped = true, phase = NULL,"
+                    " response = $8, waiting = NULL, error_code = $9, error_message = $10,"
+                    " observed_at = $11, finished_at = $11, updated_at = $11,"
+                    " dispatch_claim_id = NULL, dispatch_claim_until = NULL"
+                    " WHERE enterprise_id = $1 AND id = $2",
+                    enterprise_uuid,
+                    task_uuid,
+                    public_state,
+                    boot_uuid,
+                    operation.session_id,
+                    operation.turn_id or row["podium_turn_id"],
+                    operation.ever_spawned,
+                    operation.response,
+                    operation.error_code,
+                    operation.error_message,
+                    now,
+                )
+                if operation.session_id is not None and row["podium_session_id"] is None:
+                    await connection.execute(
+                        "UPDATE enterprise_agent_sessions SET podium_session_id = $3, updated_at = $4"
+                        " WHERE enterprise_id = $1 AND id = $2",
+                        enterprise_uuid,
+                        row["session_id"],
+                        operation.session_id,
+                        now,
+                    )
+                await self._activate_next_head(
+                    connection,
+                    enterprise_uuid,
+                    row["session_id"],
+                    now,
+                    release_owner=row["admission_state"] in {"draining", "stopped"},
+                    blocked_reason="session_state_unavailable" if block_session else None,
+                )
+                return True
+
+            public_state = operation.state
+            phase = operation.phase
+            if operation.state == "checkpointing":
+                public_state = "running"
+                phase = "checkpointing"
+            if row["terminal_target"] is not None:
+                public_state = "cancelling"
+            waiting = self._runtime_waiting(operation)
+            if operation.state == "waiting_input" and waiting is None:
+                return False
+            await connection.execute(
+                "UPDATE enterprise_agent_tasks"
+                " SET state = $3, accepted_boot_id = $4,"
+                " podium_session_id = COALESCE($5, podium_session_id),"
+                " podium_turn_id = COALESCE($6, podium_turn_id),"
+                " ever_spawned = $7, processes_reaped = $8,"
+                " phase = $9, waiting = $10, response = $11,"
+                " error_code = CASE WHEN terminal_target IS NULL THEN $12 ELSE error_code END,"
+                " error_message = CASE WHEN terminal_target IS NULL THEN $13 ELSE error_message END,"
+                " observed_at = $14, updated_at = $14,"
+                " started_at = CASE WHEN $3 IN ('running', 'waiting_input')"
+                "   THEN COALESCE(started_at, $14) ELSE started_at END,"
+                " dispatch_claim_id = NULL, dispatch_claim_until = NULL"
+                " WHERE enterprise_id = $1 AND id = $2",
+                enterprise_uuid,
+                task_uuid,
+                public_state,
+                boot_uuid,
+                operation.session_id,
+                operation.turn_id,
+                operation.ever_spawned,
+                operation.processes_reaped,
+                phase,
+                json.dumps(waiting, ensure_ascii=False, separators=(",", ":"))
+                if waiting is not None
+                else None,
+                operation.response,
+                operation.error_code,
+                operation.error_message,
+                now,
+            )
+            if operation.session_id is not None and row["podium_session_id"] is None:
+                await connection.execute(
+                    "UPDATE enterprise_agent_sessions SET podium_session_id = $3, updated_at = $4"
+                    " WHERE enterprise_id = $1 AND id = $2",
+                    enterprise_uuid,
+                    row["session_id"],
+                    operation.session_id,
+                    now,
+                )
+            return True
+
     async def confirm_session_owner_stopped(
         self,
         *,
@@ -512,6 +743,60 @@ class EnterpriseScheduler:
                 blocked_reason="session_state_unavailable" if block_session else None,
             )
             return True
+
+    @staticmethod
+    def _runtime_waiting(operation: RuntimeOperation) -> dict[str, object] | None:
+        if operation.state != "waiting_input" or operation.waiting is None:
+            return None
+        waiting = dict(operation.waiting)
+        token = waiting.get("token")
+        try:
+            revision = str(uuid.UUID(str(token)))
+        except (TypeError, ValueError, AttributeError):
+            return None
+        options = waiting.get("options", [])
+        questions = waiting.get("questions", [])
+        if (
+            not isinstance(options, list)
+            or any(not isinstance(option, str) for option in options)
+            or not isinstance(questions, list)
+        ):
+            return None
+        normalized_questions: list[dict[str, object]] = []
+        for question in questions:
+            if not isinstance(question, dict):
+                return None
+            question_options = question.get("options", [])
+            if not isinstance(question_options, list) or any(
+                not isinstance(option, str) for option in question_options
+            ):
+                return None
+            normalized_questions.append(
+                {
+                    "title": question.get("header", "")
+                    if isinstance(question.get("header", ""), str)
+                    else "",
+                    "description": question.get("question", "")
+                    if isinstance(question.get("question", ""), str)
+                    else "",
+                    "options": question_options,
+                    "multi_select": question.get("multiSelect", False) is True,
+                }
+            )
+        normalized: dict[str, object] = {
+            "token": revision,
+            "kind": waiting.get("kind", "") if isinstance(waiting.get("kind", ""), str) else "",
+            "title": waiting.get("title", "") if isinstance(waiting.get("title", ""), str) else "",
+            "description": waiting.get("description", "")
+            if isinstance(waiting.get("description", ""), str)
+            else "",
+            "options": options,
+            "questions": normalized_questions,
+            "podium_waiting_revision": revision,
+        }
+        if isinstance(waiting.get("job_id"), str):
+            normalized["job_id"] = waiting["job_id"]
+        return normalized
 
     async def _scan_deadlines(
         self,

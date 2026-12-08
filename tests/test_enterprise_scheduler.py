@@ -9,15 +9,29 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from conductor_service.config import Config
 from conductor_service.db import Database
+from conductor_service.enterprise_delivery import (
+    EnterpriseDelivery,
+    ManagedApiError,
+    ManagedInstanceConnection,
+    ManagedPodiumClient,
+)
 from conductor_service.enterprise_scheduler import (
     EnterpriseScheduler,
+    RuntimeOperation,
     SessionStateUnavailableError,
 )
-from conductor_service.keys import KEY_DB, KEY_ENTERPRISE_SCHEDULER
+from conductor_service.enterprise_security import EndpointCipher
+from conductor_service.keys import (
+    KEY_CONFIG,
+    KEY_DB,
+    KEY_ENTERPRISE_SCHEDULER,
+    KEY_ENTERPRISE_STORE,
+)
 from conductor_service.server import create_app
 
 
@@ -778,3 +792,391 @@ async def test_application_runs_periodic_deadline_and_admission_checks(
             await asyncio.sleep(0.05)
         assert states[expired_task] == "timed_out"
         assert states[ready_task] == "dispatching"
+
+
+class _ManagedClient:
+    def __init__(self) -> None:
+        self.operations: dict[str, RuntimeOperation] = {}
+        self.put_attempts = 0
+        self.created_turns = 0
+        self.lose_first_put_response = False
+
+    async def get_task(self, _connection, operation_id: str, _boot_id: str) -> RuntimeOperation:
+        operation = self.operations.get(operation_id)
+        if operation is None:
+            raise ManagedApiError(404, "not_found", "operation not found")
+        return operation
+
+    async def put_task(
+        self, _connection, operation_id: str, boot_id: str, owner_epoch: int, body
+    ) -> RuntimeOperation:
+        self.put_attempts += 1
+        operation = self.operations.get(operation_id)
+        if operation is None:
+            self.created_turns += 1
+            operation = RuntimeOperation(
+                operation_id=operation_id,
+                site_session_id=body["site_session_id"],
+                session_seq=body["session_seq"],
+                session_id="podium-session-1",
+                turn_id="turn-1",
+                state="accepted",
+                boot_id=boot_id,
+                owner_epoch=owner_epoch,
+                ever_spawned=False,
+                processes_reaped=False,
+                phase="restoring",
+                checkpoint_generation=None,
+                waiting=None,
+                response=None,
+                error_code=None,
+                error_message=None,
+            )
+            self.operations[operation_id] = operation
+            if self.lose_first_put_response:
+                self.lose_first_put_response = False
+                raise TimeoutError
+        return operation
+
+    async def cancel_task(
+        self, _connection, operation_id: str, boot_id: str, reason: str
+    ) -> RuntimeOperation:
+        current = self.operations.get(operation_id)
+        if current is None:
+            current = RuntimeOperation(
+                operation_id=operation_id,
+                site_session_id=None,
+                session_seq=None,
+                session_id=None,
+                turn_id=None,
+                state="cancelled",
+                boot_id=boot_id,
+                owner_epoch=None,
+                ever_spawned=False,
+                processes_reaped=True,
+                phase=None,
+                checkpoint_generation=None,
+                waiting=None,
+                response=None,
+                error_code=reason,
+                error_message="cancelled",
+            )
+        operation = RuntimeOperation(
+            **{
+                **current.__dict__,
+                "state": "cancelled",
+                "processes_reaped": True,
+                "phase": None,
+                "error_code": reason,
+                "error_message": "cancelled",
+            }
+        )
+        self.operations[operation_id] = operation
+        return operation
+
+    async def answer_task(
+        self,
+        _connection,
+        operation_id: str,
+        _boot_id: str,
+        _owner_epoch: int,
+        _body,
+    ) -> RuntimeOperation:
+        current = self.operations[operation_id]
+        operation = RuntimeOperation(
+            **{
+                **current.__dict__,
+                "state": "running",
+                "waiting": None,
+                "phase": "executing",
+            }
+        )
+        self.operations[operation_id] = operation
+        return operation
+
+
+async def _delivery(client: TestClient, managed_client: _ManagedClient) -> EnterpriseDelivery:
+    async def resolve(_enterprise_id: str, _instance_id: str) -> ManagedInstanceConnection:
+        return ManagedInstanceConnection("https://podium.example.test", "private-token")
+
+    return EnterpriseDelivery(
+        client.app[KEY_DB],
+        client.app[KEY_ENTERPRISE_STORE],
+        client.app[KEY_ENTERPRISE_SCHEDULER],
+        managed_client,  # type: ignore[arg-type]
+        resolve,
+    )
+
+
+async def _set_valid_session_secret(
+    client: TestClient, context: SchedulerContext, session_id: uuid.UUID
+) -> None:
+    config = client.app[KEY_CONFIG].endpoint_encryption
+    assert config is not None
+    encrypted = EndpointCipher(config).encrypt(
+        "enterprise-secret", str(context.enterprise_id), str(context.endpoint_id), 1
+    )
+    snapshot = {
+        "endpoint_id": str(context.endpoint_id),
+        "revision": 1,
+        "provider": "codex",
+        "auth_mode": "token",
+        "protocol": "openai_responses",
+        "base_url": "https://llm.example.test/v1",
+        "model": "model-a",
+    }
+    await client.app[KEY_DB].pool.execute(
+        "UPDATE enterprise_agent_sessions"
+        " SET endpoint_snapshot = $2, encrypted_api_key = $3 WHERE id = $1",
+        session_id,
+        json.dumps(snapshot),
+        encrypted,
+    )
+
+
+@pytest.mark.asyncio
+async def test_delivery_retries_lost_response_and_releases_only_verified_terminal(
+    client: TestClient,
+) -> None:
+    context = await _create_context(client, instance_count=1, capacity=1)
+    session_id = await _create_session(client, context)
+    await _set_valid_session_secret(client, context, session_id)
+    task_id, _ = await _enqueue(
+        client.app[KEY_ENTERPRISE_SCHEDULER],
+        context,
+        session_id,
+        deadline_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+    reservations = await client.app[KEY_ENTERPRISE_SCHEDULER].reserve_ready_turns(
+        str(context.enterprise_id), datetime.now(UTC)
+    )
+    assert len(reservations) == 1
+
+    managed = _ManagedClient()
+    managed.lose_first_put_response = True
+    delivery = await _delivery(client, managed)
+    await delivery.run_once(datetime.now(UTC))
+    uncertain = await delivery.get_task(str(context.enterprise_id), str(task_id))
+    assert uncertain is not None
+    assert (uncertain["state"], uncertain["admitted"]) == ("runtime_unconfirmed", True)
+
+    await delivery.run_once(datetime.now(UTC))
+    accepted = await delivery.get_task(str(context.enterprise_id), str(task_id))
+    assert accepted is not None
+    assert accepted["state"] == "accepted"
+    assert accepted["admitted"] is True
+    assert managed.put_attempts == 2
+    assert managed.created_turns == 1
+
+    generation = uuid.uuid4()
+    await client.app[KEY_DB].pool.execute(
+        "UPDATE enterprise_agent_sessions"
+        " SET checkpoint_generation = $2, checkpoint_manifest_sha256 = $3,"
+        " checkpoint_bindings = '[]'::jsonb WHERE id = $1",
+        session_id,
+        generation,
+        "a" * 64,
+    )
+    current = managed.operations[str(task_id)]
+    managed.operations[str(task_id)] = RuntimeOperation(
+        **{
+            **current.__dict__,
+            "state": "completed",
+            "ever_spawned": True,
+            "processes_reaped": True,
+            "phase": None,
+            "checkpoint_generation": str(generation),
+            "response": "done",
+        }
+    )
+    await delivery.run_once(datetime.now(UTC))
+    completed = await delivery.get_task(str(context.enterprise_id), str(task_id))
+    assert completed is not None
+    assert (completed["state"], completed["admitted"], completed["response"]) == (
+        "completed",
+        False,
+        "done",
+    )
+
+
+@pytest.mark.asyncio
+async def test_delivery_persists_cancel_and_answer_results(client: TestClient) -> None:
+    context = await _create_context(client, instance_count=1, capacity=1)
+    session_id = await _create_session(client, context)
+    await _set_valid_session_secret(client, context, session_id)
+    task_id, _ = await _enqueue(
+        client.app[KEY_ENTERPRISE_SCHEDULER],
+        context,
+        session_id,
+        deadline_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+    await client.app[KEY_ENTERPRISE_SCHEDULER].reserve_ready_turns(
+        str(context.enterprise_id), datetime.now(UTC)
+    )
+    managed = _ManagedClient()
+    delivery = await _delivery(client, managed)
+    await delivery.run_once(datetime.now(UTC))
+
+    waiting_revision = str(uuid.uuid4())
+    current = managed.operations[str(task_id)]
+    managed.operations[str(task_id)] = RuntimeOperation(
+        **{
+            **current.__dict__,
+            "state": "waiting_input",
+            "ever_spawned": True,
+            "phase": "executing",
+            "waiting": {
+                "token": waiting_revision,
+                "kind": "question",
+                "title": "Choice",
+                "description": "Continue?",
+                "options": ["yes", "no"],
+                "questions": [],
+            },
+        }
+    )
+    await delivery.run_once(datetime.now(UTC))
+    waiting_task = await delivery.get_task(str(context.enterprise_id), str(task_id))
+    assert waiting_task is not None
+    stored_waiting = json.loads(waiting_task["waiting"])
+    assert stored_waiting["token"] == waiting_revision
+    assert stored_waiting["podium_waiting_revision"] == waiting_revision
+    answer_id = str(uuid.uuid4())
+    status = await delivery.enqueue_answer(
+        enterprise_id=str(context.enterprise_id),
+        task_id=str(task_id),
+        answer_id=answer_id,
+        waiting_revision=waiting_revision,
+        answer={"choice": "yes"},
+        request_hash=b"x" * 32,
+        now=datetime.now(UTC),
+    )
+    assert status == "pending"
+    await delivery.run_once(datetime.now(UTC))
+    answer = await client.app[KEY_DB].pool.fetchrow(
+        "SELECT state, result_code FROM enterprise_task_answers WHERE id = $1",
+        uuid.UUID(answer_id),
+    )
+    task = await delivery.get_task(str(context.enterprise_id), str(task_id))
+    assert answer is not None and tuple(answer) == ("accepted", None)
+    assert task is not None and task["state"] == "running"
+
+    assert (
+        await delivery.request_cancel(
+            enterprise_id=str(context.enterprise_id),
+            task_id=str(task_id),
+            reason="user_cancelled",
+            now=datetime.now(UTC),
+        )
+        == "cancelling"
+    )
+    generation = uuid.uuid4()
+    await client.app[KEY_DB].pool.execute(
+        "UPDATE enterprise_agent_sessions"
+        " SET checkpoint_generation = $2, checkpoint_manifest_sha256 = $3 WHERE id = $1",
+        session_id,
+        generation,
+        "b" * 64,
+    )
+    current = managed.operations[str(task_id)]
+    managed.operations[str(task_id)] = RuntimeOperation(
+        **{**current.__dict__, "checkpoint_generation": str(generation)}
+    )
+    await delivery.run_once(datetime.now(UTC))
+    cancelled = await delivery.get_task(str(context.enterprise_id), str(task_id))
+    assert cancelled is not None
+    assert (cancelled["state"], cancelled["admitted"]) == ("cancelled", False)
+
+
+@pytest.mark.asyncio
+async def test_cancel_before_put_persists_private_cancel_record(client: TestClient) -> None:
+    context = await _create_context(client, instance_count=1, capacity=1)
+    session_id = await _create_session(client, context)
+    await _set_valid_session_secret(client, context, session_id)
+    task_id, _ = await _enqueue(
+        client.app[KEY_ENTERPRISE_SCHEDULER],
+        context,
+        session_id,
+        deadline_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+    await client.app[KEY_ENTERPRISE_SCHEDULER].reserve_ready_turns(
+        str(context.enterprise_id), datetime.now(UTC)
+    )
+    managed = _ManagedClient()
+    delivery = await _delivery(client, managed)
+    assert (
+        await delivery.request_cancel(
+            enterprise_id=str(context.enterprise_id),
+            task_id=str(task_id),
+            reason="user_cancelled",
+            now=datetime.now(UTC),
+        )
+        == "cancelling"
+    )
+    await delivery.run_once(datetime.now(UTC))
+    task = await delivery.get_task(str(context.enterprise_id), str(task_id))
+    assert task is not None
+    assert (task["state"], task["admitted"], task["ever_spawned"]) == (
+        "cancelled",
+        False,
+        False,
+    )
+    assert managed.put_attempts == 0
+
+
+@pytest.mark.asyncio
+async def test_managed_client_sends_private_identity_headers() -> None:
+    operation_id = str(uuid.uuid4())
+    session_id = str(uuid.uuid4())
+    boot_id = str(uuid.uuid4())
+    captured: dict[str, object] = {}
+
+    async def put_task(request: web.Request) -> web.Response:
+        captured["authorization"] = request.headers.get("Authorization")
+        captured["boot_id"] = request.headers.get("X-Podium-Boot-ID")
+        captured["owner_epoch"] = request.headers.get("X-Podium-Session-Epoch")
+        captured["body"] = await request.json()
+        return web.json_response(
+            {
+                "operation_id": operation_id,
+                "site_session_id": session_id,
+                "session_seq": 1,
+                "session_id": "podium-session",
+                "turn_id": "turn-1",
+                "state": "accepted",
+                "boot_id": boot_id,
+                "owner_epoch": 7,
+                "ever_spawned": False,
+                "processes_reaped": False,
+                "phase": "restoring",
+                "checkpoint_generation": None,
+                "waiting": None,
+                "response": None,
+                "error": None,
+            },
+            status=202,
+        )
+
+    app = web.Application()
+    app.router.add_put("/api/managed/v1/tasks/{operation_id}", put_task)
+    server = TestServer(app)
+    await server.start_server()
+    managed_client = ManagedPodiumClient()
+    try:
+        operation = await managed_client.put_task(
+            ManagedInstanceConnection(str(server.make_url("")), "instance-secret"),
+            operation_id,
+            boot_id,
+            7,
+            {"site_session_id": session_id},
+        )
+    finally:
+        await managed_client.close()
+        await server.close()
+    assert operation.operation_id == operation_id
+    assert captured == {
+        "authorization": "Bearer instance-secret",
+        "boot_id": boot_id,
+        "owner_epoch": "7",
+        "body": {"site_session_id": session_id},
+    }

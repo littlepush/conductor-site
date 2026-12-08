@@ -27,6 +27,11 @@ from conductor_service.access import (
 from conductor_service.api import register_api_routes
 from conductor_service.config import Config, same_origin
 from conductor_service.db import Database
+from conductor_service.enterprise_delivery import (
+    EnterpriseDelivery,
+    ManagedInstanceResolver,
+    ManagedPodiumClient,
+)
 from conductor_service.enterprise_scheduler import EnterpriseScheduler
 from conductor_service.enterprise_security import EndpointCipher
 from conductor_service.enterprise_store import EnterpriseStore
@@ -34,6 +39,7 @@ from conductor_service.errors import error_code_for_status, error_response
 from conductor_service.keys import (
     KEY_CONFIG,
     KEY_DB,
+    KEY_ENTERPRISE_DELIVERY,
     KEY_ENTERPRISE_SCHEDULER,
     KEY_ENTERPRISE_STORE,
     KEY_PRESENCE,
@@ -55,6 +61,9 @@ _ENTERPRISE_API_SCOPE = "/api/conductor/enterprise/v1/"
 _SERVICE_PREFIX = "/p/"
 _STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "DELETE", "PATCH"})
 _KEY_START_ENTERPRISE_SCHEDULER = web.AppKey("start_enterprise_scheduler", bool)
+_KEY_MANAGED_INSTANCE_RESOLVER = web.AppKey(
+    "managed_instance_resolver", ManagedInstanceResolver | None
+)
 
 
 @web.middleware
@@ -136,12 +145,29 @@ async def _persistence(app: web.Application) -> AsyncIterator[None]:
     app[KEY_ENTERPRISE_STORE] = EnterpriseStore(database, endpoint_cipher)
     enterprise_scheduler = EnterpriseScheduler(database)
     app[KEY_ENTERPRISE_SCHEDULER] = enterprise_scheduler
+    managed_client = ManagedPodiumClient()
+    resolver = app[_KEY_MANAGED_INSTANCE_RESOLVER]
+    enterprise_delivery = None
+    if resolver is not None:
+        enterprise_delivery = EnterpriseDelivery(
+            database,
+            app[KEY_ENTERPRISE_STORE],
+            enterprise_scheduler,
+            managed_client,
+            resolver,
+        )
+        app[KEY_ENTERPRISE_DELIVERY] = enterprise_delivery
     app[KEY_RATE_LIMITER] = RateLimiter(store)
     scheduler_task = None
+    delivery_task = None
     if app[_KEY_START_ENTERPRISE_SCHEDULER]:
         scheduler_task = asyncio.create_task(
             enterprise_scheduler.run(), name="enterprise-task-scheduler"
         )
+        if enterprise_delivery is not None:
+            delivery_task = asyncio.create_task(
+                enterprise_delivery.run(), name="enterprise-task-delivery"
+            )
     try:
         yield
     finally:
@@ -149,6 +175,11 @@ async def _persistence(app: web.Application) -> AsyncIterator[None]:
             scheduler_task.cancel()
             with suppress(asyncio.CancelledError):
                 await scheduler_task
+        if delivery_task is not None:
+            delivery_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await delivery_task
+        await managed_client.close()
         await app[KEY_CLIENT_FLOWS].close()
         await database.close()
 
@@ -158,6 +189,7 @@ def create_app(
     presence: ServicePresence | None = None,
     *,
     start_enterprise_scheduler: bool = True,
+    resolve_managed_instance: ManagedInstanceResolver | None = None,
 ) -> web.Application:
     """Assemble the aiohttp application route table, middleware, and lifecycle."""
     app = web.Application(
@@ -169,6 +201,7 @@ def create_app(
     )
     app[KEY_CONFIG] = config
     app[_KEY_START_ENTERPRISE_SCHEDULER] = start_enterprise_scheduler
+    app[_KEY_MANAGED_INSTANCE_RESOLVER] = resolve_managed_instance
     app[KEY_PRESENCE] = presence if presence is not None else ServicePresence()
     app[KEY_TUNNELS] = {}
     app[KEY_DEVICE_LOCKS] = DeviceLocks()
