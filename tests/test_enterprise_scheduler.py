@@ -568,6 +568,74 @@ async def test_terminal_release_requires_acceptance_cleanup_and_checkpoint(
 
 
 @pytest.mark.asyncio
+async def test_incomplete_releases_capacity_and_checks_previous_checkpoint(
+    client: TestClient,
+) -> None:
+    context = await _create_context(client, instance_count=1, capacity=2)
+    database = client.app[KEY_DB]
+    scheduler = client.app[KEY_ENTERPRISE_SCHEDULER]
+    previous_checkpoint = uuid.uuid4()
+    recoverable_session = await _create_session(
+        client,
+        context,
+        checkpoint_generation=previous_checkpoint,
+        checkpoint_manifest_sha256="f" * 64,
+    )
+    blocked_session = await _create_session(client, context)
+    deadline = datetime.now(UTC) + timedelta(hours=1)
+    recoverable_task, _ = await _enqueue(
+        scheduler, context, recoverable_session, deadline_at=deadline
+    )
+    recoverable_next, _ = await _enqueue(
+        scheduler, context, recoverable_session, deadline_at=deadline
+    )
+    blocked_task, _ = await _enqueue(scheduler, context, blocked_session, deadline_at=deadline)
+    blocked_next, _ = await _enqueue(scheduler, context, blocked_session, deadline_at=deadline)
+    reservations = await scheduler.reserve_ready_turns(
+        str(context.enterprise_id), datetime.now(UTC)
+    )
+    by_task = {item.task_id: item for item in reservations}
+    assert set(by_task) == {str(recoverable_task), str(blocked_task)}
+
+    for task_id in (recoverable_task, blocked_task):
+        reservation = by_task[str(task_id)]
+        await _accept_task(database, task_id, boot_id=reservation.boot_id, ever_spawned=True)
+        assert await scheduler.finish_confirmed_task(
+            enterprise_id=str(context.enterprise_id),
+            task_id=str(task_id),
+            instance_id=reservation.instance_id,
+            boot_id=reservation.boot_id,
+            owner_epoch=reservation.owner_epoch,
+            state="incomplete",
+            processes_reaped=True,
+            now=datetime.now(UTC),
+            error_code="runtime_restarted",
+        )
+
+    sessions = await database.pool.fetch(
+        "SELECT id, active_task_id, ready_ticket, blocked_reason"
+        " FROM enterprise_agent_sessions WHERE id = ANY($1::uuid[])",
+        [recoverable_session, blocked_session],
+    )
+    by_session = {row["id"]: row for row in sessions}
+    assert by_session[recoverable_session]["active_task_id"] is None
+    assert by_session[recoverable_session]["ready_ticket"] is not None
+    assert by_session[recoverable_session]["blocked_reason"] is None
+    assert by_session[blocked_session]["active_task_id"] is None
+    assert by_session[blocked_session]["ready_ticket"] is None
+    assert by_session[blocked_session]["blocked_reason"] == "session_state_unavailable"
+    tasks = await database.pool.fetch(
+        "SELECT id, state, admitted FROM enterprise_agent_tasks WHERE id = ANY($1::uuid[])",
+        [recoverable_task, recoverable_next, blocked_task, blocked_next],
+    )
+    task_state = {row["id"]: (row["state"], row["admitted"]) for row in tasks}
+    assert task_state[recoverable_task] == ("incomplete", False)
+    assert task_state[blocked_task] == ("incomplete", False)
+    assert task_state[recoverable_next] == ("queued", False)
+    assert task_state[blocked_next] == ("queued", False)
+
+
+@pytest.mark.asyncio
 async def test_deadline_scan_expires_queue_and_keeps_admitted_capacity(
     client: TestClient,
 ) -> None:

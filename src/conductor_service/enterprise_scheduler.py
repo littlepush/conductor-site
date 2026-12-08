@@ -449,12 +449,25 @@ class EnterpriseScheduler:
                 or row["accepted_boot_id"] != boot_uuid
             ):
                 return False
-            if row["ever_spawned"] and (
-                checkpoint_uuid is None
-                or checkpoint_uuid == row["checkpoint_generation"]
-                or not self._valid_checkpoint_manifest(checkpoint_manifest_sha256)
-            ):
-                return False
+            new_checkpoint_available = bool(
+                checkpoint_uuid is not None
+                and checkpoint_uuid != row["checkpoint_generation"]
+                and self._valid_checkpoint_manifest(checkpoint_manifest_sha256)
+            )
+            existing_checkpoint_available = bool(
+                row["checkpoint_generation"] is not None
+                and self._valid_checkpoint_manifest(row["checkpoint_manifest_sha256"])
+            )
+            if row["ever_spawned"]:
+                if checkpoint_uuid is not None and not new_checkpoint_available:
+                    return False
+                if state != "incomplete" and not new_checkpoint_available:
+                    return False
+            block_session = bool(
+                state == "incomplete"
+                and row["ever_spawned"]
+                and not (new_checkpoint_available or existing_checkpoint_available)
+            )
             if checkpoint_uuid is not None:
                 await connection.execute(
                     "UPDATE enterprise_agent_sessions"
@@ -486,6 +499,7 @@ class EnterpriseScheduler:
                 row["session_id"],
                 now,
                 release_owner=row["admission_state"] in {"draining", "stopped"},
+                blocked_reason="session_state_unavailable" if block_session else None,
             )
             return True
 
@@ -552,6 +566,7 @@ class EnterpriseScheduler:
         now: datetime,
         *,
         release_owner: bool = False,
+        blocked_reason: str | None = None,
     ) -> None:
         await connection.execute(
             "UPDATE enterprise_agent_sessions"
@@ -559,8 +574,9 @@ class EnterpriseScheduler:
             " owner_instance_id = CASE WHEN $4 THEN NULL ELSE owner_instance_id END,"
             " owner_boot_id = CASE WHEN $4 THEN NULL ELSE owner_boot_id END,"
             " owner_epoch = owner_epoch + CASE WHEN $4 THEN 1 ELSE 0 END,"
+            " blocked_reason = COALESCE($5, blocked_reason),"
             " ready_ticket = CASE"
-            "   WHEN EXISTS("
+            "   WHEN COALESCE($5, blocked_reason) IS NULL AND EXISTS("
             "     SELECT 1 FROM enterprise_agent_tasks t"
             "     WHERE t.enterprise_id = $1 AND t.session_id = $2 AND t.state = 'queued'"
             "   ) THEN nextval('enterprise_ready_ticket_sequence')"
@@ -571,6 +587,7 @@ class EnterpriseScheduler:
             session_id,
             now,
             release_owner,
+            blocked_reason,
         )
 
     @staticmethod
