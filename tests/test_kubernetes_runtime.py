@@ -60,6 +60,7 @@ def test_storage_resources_require_rwx_and_fsync_rename_check() -> None:
 
     probe = driver._storage_probe_manifest(declaration, "storage-check")
     container = probe["spec"]["containers"][0]
+    assert container["command"][0] == "python3"
     script = container["command"][2]
     assert "os.fsync" in script
     assert "os.replace" in script
@@ -101,6 +102,7 @@ def test_stateful_set_generates_each_container_boot_and_protects_resources() -> 
     assert container["command"][-1].endswith("exec /opt/conductor/bin/runtime-start")
     assert "PODIUM_MANAGED_BOOT_ID" not in environment
     assert "uuid.uuid4" in container["command"][-1]
+    assert "/usr/bin/python3" not in container["command"][-1]
     assert "export PODIUM_MANAGED_BOOT_ID=${boot_id}" in container["command"][-1]
     assert environment["PODIUM_MANAGED_DATABASE_URL"]["valueFrom"]["secretKeyRef"] == {
         "name": "podium-runtime",
@@ -118,6 +120,7 @@ def test_stateful_set_generates_each_container_boot_and_protects_resources() -> 
     service = driver._service_manifest(declaration)
     assert service["spec"]["selector"]["app.kubernetes.io/component"] == "runtime"
     boot_info = pod_spec["containers"][1]
+    assert boot_info["command"][0] == "python3"
     assert boot_info["ports"] == [{"name": "boot-info", "containerPort": 4100}]
     compile(boot_info["command"][2], "boot-info", "exec")
 

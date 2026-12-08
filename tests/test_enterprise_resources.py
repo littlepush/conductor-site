@@ -34,6 +34,7 @@ class MemoryRuntimeDriver:
         self.boot_generation = 0
         self.confirmed_stopped: dict[int, str] = {}
         self.admission_calls: list[tuple[tuple[int, ...], str, str]] = []
+        self.admission_boots: list[tuple[str | None, ...]] = []
 
     async def close(self) -> None:
         return None
@@ -82,6 +83,7 @@ class MemoryRuntimeDriver:
         self.admission_calls.append(
             (tuple(instance.ordinal for instance in instances), state, scale_operation_id)
         )
+        self.admission_boots.append(tuple(instance.boot_id for instance in instances))
 
 
 @pytest_asyncio.fixture
@@ -408,6 +410,42 @@ async def test_active_task_blocks_drain_and_scale_requests_are_idempotent(runtim
     assert stored["blocked_sessions"] == 1
     assert stored["active_tasks"] == 1
     assert driver.admission_calls == [((3, 4), "draining", operation["id"])]
+
+
+@pytest.mark.asyncio
+async def test_drain_observes_restarted_containers_before_admission(runtime_client) -> None:
+    client, driver = runtime_client
+    enterprise_id, cookie = await _enterprise(client)
+    cluster = await _create_cluster(client, enterprise_id, cookie, replicas=5)
+    resources = client.app[KEY_ENTERPRISE_RESOURCES]
+    await resources.run_once(datetime.now(UTC))
+    instances = await client.app[KEY_DB].pool.fetch(
+        "SELECT ordinal, boot_id FROM enterprise_runtime_instances"
+        " WHERE enterprise_id = $1 AND cluster_id = $2 ORDER BY ordinal",
+        uuid.UUID(enterprise_id),
+        uuid.UUID(cluster["id"]),
+    )
+    driver.confirmed_stopped = {row["ordinal"]: str(row["boot_id"]) for row in instances}
+    driver.boot_generation = 1
+
+    response = await client.post(
+        f"{PREFIX}/enterprises/{enterprise_id}/runtime-cluster/scale",
+        json={"replicas": 3},
+        headers={**cookie_origin_headers(cookie), "Idempotency-Key": "restart-downscale"},
+    )
+    assert response.status == 202
+    operation = await response.json()
+
+    await resources.run_once(datetime.now(UTC))
+
+    expected_boots = tuple(
+        str(uuid.uuid5(uuid.NAMESPACE_URL, f"{cluster['id']}:{ordinal}:1")) for ordinal in (3, 4)
+    )
+    assert driver.runtime_targets[-2:] == [5, 3]
+    assert driver.admission_calls == [((3, 4), "draining", operation["id"])]
+    assert driver.admission_boots == [expected_boots]
+    stored = await resources.get_scale_operation(enterprise_id, operation["id"])
+    assert stored["state"] == "completed"
 
 
 @pytest.mark.asyncio

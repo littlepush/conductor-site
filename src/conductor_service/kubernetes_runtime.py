@@ -598,7 +598,7 @@ class KubernetesRuntimeResourceDriver:
                     {
                         "name": "storage-check",
                         "image": declaration.image_reference,
-                        "command": ["/usr/bin/python3", "-c", script],
+                        "command": ["python3", "-c", script],
                         "volumeMounts": [{"name": "state", "mountPath": "/data"}],
                     }
                 ],
@@ -669,7 +669,7 @@ class KubernetesRuntimeResourceDriver:
         pod_labels = self._pod_labels(declaration)
         wrapper = (
             "ordinal=${HOSTNAME##*-};"
-            "boot_id=$(/usr/bin/python3 -c 'import uuid;print(uuid.uuid4())');"
+            "boot_id=$(python3 -c 'import uuid;print(uuid.uuid4())');"
             "printf '%s\\n' \"${boot_id}\" > /run/conductor/boot-id.tmp;"
             "mv /run/conductor/boot-id.tmp /run/conductor/boot-id;"
             "export PODIUM_MANAGED_INSTANCE_ID=$(cat /etc/conductor-instances/${ordinal});"
@@ -777,7 +777,7 @@ http.server.ThreadingHTTPServer(("0.0.0.0", {_BOOT_INFO_PORT}), Handler).serve_f
                             {
                                 "name": "boot-info",
                                 "image": declaration.image_reference,
-                                "command": ["/usr/bin/python3", "-c", boot_info_script],
+                                "command": ["python3", "-c", boot_info_script],
                                 "ports": [{"name": "boot-info", "containerPort": _BOOT_INFO_PORT}],
                                 "resources": {
                                     "requests": {"cpu": "5m", "memory": "16Mi"},

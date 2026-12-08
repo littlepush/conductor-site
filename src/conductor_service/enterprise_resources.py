@@ -457,6 +457,24 @@ class EnterpriseResources:
             list(_ACTIVE_SCALE_STATES),
         )
         if operation is not None and operation["state"] == "draining":
+            try:
+                observation = await self._driver.ensure_runtime(declaration, row["replicas"])
+            except ResourceReconcileError as exc:
+                await self._record_resource_error(row, exc, now)
+                return
+            await self._record_observation(row, operation, observation, now)
+            instance_rows = await self._db.pool.fetch(
+                "SELECT id, ordinal, boot_id, pod_uid, confirmed_stopped_boot_id"
+                " FROM enterprise_runtime_instances"
+                " WHERE enterprise_id = $1 AND cluster_id = $2 ORDER BY ordinal",
+                row["enterprise_id"],
+                row["id"],
+            )
+            declaration = self._declaration(row, instance_rows)
+            operation = await self._db.pool.fetchrow(
+                "SELECT * FROM enterprise_scale_operations WHERE id = $1", operation["id"]
+            )
+        if operation is not None and operation["state"] == "draining":
             retiring_ids = set(operation["retiring_instance_ids"])
             retiring_instances = tuple(
                 target
