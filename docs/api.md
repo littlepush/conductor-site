@@ -672,11 +672,30 @@ RuntimeCluster fields are `id`, `enterprise_id`, `image_id`, `replicas`,
 `provisioning`, `ready`, `degraded`, and `failed`. `replicas` is the applied
 count; `desired_replicas` is the requested count during scaling.
 
-`state_storage` is a read-only declaration with mode `enterprise_shared`,
-`persistent: true`, claim name and UID, storage class, positive size in GiB,
-`access_mode: "ReadWriteMany"`, and `retention: "Retain"`. The shared claim is
-mounted at `/data`; private workspaces use session-specific directories on that
-claim. Pod deletion, scaling, and task completion do not delete it.
+`state_storage` is returned with this complete structure:
+
+```json
+{
+  "mode": "enterprise_shared",
+  "persistent": true,
+  "claim_name": "string",
+  "claim_uid": "string or null",
+  "storage_class": "string",
+  "size_gib": 1,
+  "access_mode": "ReadWriteMany",
+  "retention": "Retain"
+}
+```
+
+`claim_uid` is null until Site observes and verifies the PVC; it contains the
+Kubernetes claim UID after verification. `size_gib` is a positive integer.
+The shared claim is mounted at `/data`; private workspaces use session-specific
+directories on that claim. Pod deletion, scaling, and task completion do not
+delete it. Scaling retains the original storage-class, size, access mode, claim
+name, and claim UID; it cannot change the storage declaration. A missing claim,
+changed claim UID, non-Bound claim, non-filesystem volume, non-RWX mode, or
+other declaration mismatch reports `state_storage_incompatible` and does not
+replace the saved storage configuration.
 
 Instance fields are `id`, `cluster_id`, `ordinal`, `boot_id`,
 `admission_state`, `state`, `failure_code`, `max_baton_processes`,
@@ -701,6 +720,24 @@ Session and task routes are the supported wrapper around managed Podium work.
 A session keeps one provider, model, endpoint snapshot, runtime cluster, and
 workspace for its lifetime. Tasks in one session execute in `session_seq` order;
 different sessions can run concurrently.
+
+Site assigns `ready_ticket` values from a PostgreSQL sequence to runnable
+sessions, not to every task in one enterprise-wide queue. An idle session gets
+a ticket when it has a queued head task. When its current task reaches a
+confirmed terminal state and another queued task remains, Site assigns a new
+ticket; sessions that were already waiting therefore remain ahead of that
+session's next task. Concurrent submissions to one session first take its row
+lock, assign `session_seq`, and then preserve this ticket rule.
+
+Schedulers scan sessions by ascending `ready_ticket` and consider only each
+session's lowest nonterminal `session_seq`. A session whose preferred instance
+is full or temporarily unavailable keeps its ticket and session affinity, but
+the scheduler continues scanning later tickets so work for other sessions can
+use available instances. Reserving a turn clears that session's ticket. The
+next ticket is assigned only after the active task is confirmed finished and
+the next queued task becomes eligible. Tickets define candidate order, not
+completion order; the scheduler does not preempt a running task and does not
+offer a public priority field.
 
 | Method and path | Permission | Request | Success |
 |---|---|---|---|
@@ -760,12 +797,35 @@ For queued tasks, `queue_reason` is null when runnable or one of
 enterprise queue reaches `CONDUCTOR_SERVICE_ENTERPRISE_MAX_QUEUED_TASKS`, new
 tasks return 429 `queue_full` with `Retry-After: 1`.
 
-Cancellation records intent before contacting Podium. Capacity and ownership
-remain reserved until the runtime confirms process termination and checkpoint
-handling. An unreachable runtime uses `runtime_unconfirmed`; Site does not treat
-a lost HTTP connection or old observation as proof that execution stopped, and
-it does not automatically rerun a task that may already have changed an
-external system.
+Cancellation and deadlines have these public meanings:
+
+- Cancelling a queued task that has no capacity reservation changes it directly
+  to `cancelled` with `error.code: "user_cancelled"`, activates the next queued
+  task for that session, and does not call Podium because the task was never
+  delivered.
+- Cancelling a task in `dispatching`, `accepted`, `running`, `waiting_input`, or
+  `runtime_unconfirmed` records the cancellation intent and changes the public
+  state to `cancelling`. Site sends `user_cancelled` to Podium and keeps the
+  turn reservation and session owner until Podium confirms termination,
+  process cleanup, and required checkpoint handling. The confirmed public
+  result is `cancelled` with `error.code: "user_cancelled"`.
+- `deadline_at` starts at Site acceptance and includes queue time and time spent
+  waiting for input. A queued task that reaches its deadline changes directly
+  to `timed_out` with `error.code: "deadline_exceeded"` and is never delivered.
+  An admitted task first changes to `cancelling` with the same error code. Site
+  sends `deadline_exceeded`; after Podium reports its private
+  `cancelled/deadline_exceeded` result and processes are cleaned up, Site maps
+  the public state to `timed_out` while retaining the error code.
+- A task already confirmed as `completed`, `failed`, or `incomplete` keeps that
+  result when a later cancellation or deadline check arrives. A task already in
+  `checkpointing` keeps its pending execution result and finishes checkpoint
+  handling rather than discarding the only saved provider state.
+
+Capacity and ownership remain reserved until the runtime confirms process
+termination and checkpoint handling. An unreachable runtime uses
+`runtime_unconfirmed`; Site does not treat a lost HTTP connection or old
+observation as proof that execution stopped, and it does not automatically
+rerun a task that may already have changed an external system.
 
 ### 9.7 Agent questions and answers
 
@@ -809,8 +869,28 @@ same task; changing the token or content returns an idempotency conflict.
 8. Scale through the scale endpoint and poll its operation. Do not start a
    release or remove storage while an operation is draining sessions.
 
-The Kubernetes integration must provide namespace, StatefulSet, Service,
-Secret, Pod, PVC, and storage-probe permissions required by the runtime driver.
+The Site deployment supplies the worker service account and namespace. The
+worker uses its Kubernetes-projected service account token and CA certificate;
+it never uses enterprise IAM or a runtime Pod credential for Kubernetes API
+access. Protected deployment RBAC must allow namespace creation and observation
+only for the configured enterprise prefix. A deployment-owned RoleBinding
+template or admission policy must grant the worker namespace-scoped access to
+StatefulSets, Services, PVCs, Secrets, ConfigMaps, NetworkPolicies, service
+accounts, and the required RoleBindings, plus Pod creation, deletion, and
+observation for storage checks and runtime status. The binding must be active
+before runtime resources are created in a new enterprise namespace. It must
+not grant unrestricted cluster administrator, Pod exec, node modification, or
+arbitrary role-binding permissions.
+
+The runtime driver creates a `podium-runtime` service account with API-token
+automount disabled and does not grant it Kubernetes API permissions. The driver
+also creates the namespace-local `podium-runtime` Opaque Secret. Its
+`managed-token` is a random Site-generated Bearer credential and its
+`database-url` comes from protected Site configuration; they provide private
+Site-to-Podium authentication and managed PostgreSQL access. This Secret is
+separate from enterprise IAM, LLM endpoint tokens, and registry pull
+credentials.
+
 The storage class must provide RWX filesystem claims with durable write and
 rename behavior. The registry integration must restrict upload and pull
 credentials to one repository. Managed instance resolution must use the

@@ -250,6 +250,7 @@ group is required.
 | `CONDUCTOR_SERVICE_ENTERPRISE_NAMESPACE_PREFIX` | Lowercase DNS label prefix, 1–40 characters |
 | `PODIUM_STATE_STORAGE_CLASS` | Kubernetes storage class used for the default RWX state volume |
 | `PODIUM_STATE_STORAGE_SIZE_GIB` | Positive size in GiB for the default state volume |
+| `PODIUM_STATE_ACCESS_MODE` | Protected deployment contract value fixed to `ReadWriteMany`; the public API cannot change it |
 | `PODIUM_CPU_REQUEST_MILLICORES`, `PODIUM_CPU_LIMIT_MILLICORES` | Positive CPU request and limit; the request must not exceed the limit |
 | `PODIUM_MEMORY_REQUEST_MIB`, `PODIUM_MEMORY_LIMIT_MIB` | Positive memory request and limit; the request must not exceed the limit |
 
@@ -267,6 +268,28 @@ runtime credentials, and either the configured default RWX claim or a
 registered claim. Grant that service account only the resource permissions
 needed by these objects. The backing storage must support `ReadWriteMany`,
 filesystem mode, durable writes, and `Retain` behavior.
+
+The Site deployment manifest supplies the worker `serviceAccountName` and the
+Site namespace. Kubernetes projects the worker token, CA certificate, and
+namespace into the Site Pod; enterprise IAM and runtime Pod credentials are
+not used to call the Kubernetes API. The deployment's protected RBAC manifests
+must create the cluster permission for namespaces under the configured prefix
+and define the namespace-scoped RoleBinding template or admission policy for
+every generated enterprise namespace. That binding must be effective before
+the worker creates runtime resources in the new namespace. The worker needs
+the resource permissions listed in
+[docs/api.md §9.8](docs/api.md#98-integration-sequence-and-operating-requirements),
+but it must not receive unrestricted cluster administrator access.
+
+The runtime driver creates the `podium-runtime` service account in each
+enterprise namespace and sets `automountServiceAccountToken: false` on both the
+service account and runtime Pods. It also creates an Opaque Secret named
+`podium-runtime`: `managed-token` is a new random Bearer credential generated
+by Site, and `database-url` comes from the protected Site database setting.
+The StatefulSet reads those two values into `PODIUM_MANAGED_TOKEN` and
+`PODIUM_MANAGED_DATABASE_URL`. This Secret is the source of private Site-to-
+Podium authentication; it is separate from enterprise IAM, LLM tokens, and the
+repository-scoped registry pull Secret.
 
 Image upload requires a registry adapter that can issue credentials restricted
 to one repository, inspect OCI manifests and layers, and issue matching pull
