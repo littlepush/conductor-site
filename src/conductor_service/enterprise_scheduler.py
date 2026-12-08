@@ -420,6 +420,8 @@ class EnterpriseScheduler:
             if operation.state in _TERMINAL_STATES - {"timed_out"}:
                 if not operation.processes_reaped:
                     return False
+                # Managed Podium commits this Site session pointer in the same shared
+                # PostgreSQL transaction that makes its terminal operation observable.
                 checkpoint_available = bool(
                     row["checkpoint_generation"] is not None
                     and self._valid_checkpoint_manifest(row["checkpoint_manifest_sha256"])

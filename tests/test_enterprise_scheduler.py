@@ -798,10 +798,23 @@ class _ManagedClient:
     def __init__(self) -> None:
         self.operations: dict[str, RuntimeOperation] = {}
         self.put_attempts = 0
+        self.cancel_attempts = 0
+        self.answer_attempts = 0
         self.created_turns = 0
         self.lose_first_put_response = False
+        self.lose_first_answer_response = False
+        self.blocked_operation_id: str | None = None
+        self.fast_operation_id: str | None = None
+        self.blocked_entered = asyncio.Event()
+        self.release_blocked = asyncio.Event()
+        self.fast_observed = asyncio.Event()
 
     async def get_task(self, _connection, operation_id: str, _boot_id: str) -> RuntimeOperation:
+        if operation_id == self.blocked_operation_id and not self.release_blocked.is_set():
+            self.blocked_entered.set()
+            await self.release_blocked.wait()
+        if operation_id == self.fast_operation_id:
+            self.fast_observed.set()
         operation = self.operations.get(operation_id)
         if operation is None:
             raise ManagedApiError(404, "not_found", "operation not found")
@@ -818,8 +831,8 @@ class _ManagedClient:
                 operation_id=operation_id,
                 site_session_id=body["site_session_id"],
                 session_seq=body["session_seq"],
-                session_id="podium-session-1",
-                turn_id="turn-1",
+                session_id=f"podium-session-{operation_id}",
+                turn_id=f"turn-{operation_id}",
                 state="accepted",
                 boot_id=boot_id,
                 owner_epoch=owner_epoch,
@@ -841,6 +854,7 @@ class _ManagedClient:
     async def cancel_task(
         self, _connection, operation_id: str, boot_id: str, reason: str
     ) -> RuntimeOperation:
+        self.cancel_attempts += 1
         current = self.operations.get(operation_id)
         if current is None:
             current = RuntimeOperation(
@@ -882,6 +896,7 @@ class _ManagedClient:
         _owner_epoch: int,
         _body,
     ) -> RuntimeOperation:
+        self.answer_attempts += 1
         current = self.operations[operation_id]
         operation = RuntimeOperation(
             **{
@@ -892,6 +907,9 @@ class _ManagedClient:
             }
         )
         self.operations[operation_id] = operation
+        if self.lose_first_answer_response:
+            self.lose_first_answer_response = False
+            raise TimeoutError
         return operation
 
 
@@ -969,14 +987,6 @@ async def test_delivery_retries_lost_response_and_releases_only_verified_termina
     assert managed.created_turns == 1
 
     generation = uuid.uuid4()
-    await client.app[KEY_DB].pool.execute(
-        "UPDATE enterprise_agent_sessions"
-        " SET checkpoint_generation = $2, checkpoint_manifest_sha256 = $3,"
-        " checkpoint_bindings = '[]'::jsonb WHERE id = $1",
-        session_id,
-        generation,
-        "a" * 64,
-    )
     current = managed.operations[str(task_id)]
     managed.operations[str(task_id)] = RuntimeOperation(
         **{
@@ -988,6 +998,22 @@ async def test_delivery_retries_lost_response_and_releases_only_verified_termina
             "checkpoint_generation": str(generation),
             "response": "done",
         }
+    )
+    await delivery.run_once(datetime.now(UTC))
+    unverified = await delivery.get_task(str(context.enterprise_id), str(task_id))
+    assert unverified is not None
+    assert (unverified["state"], unverified["admitted"]) == (
+        "runtime_unconfirmed",
+        True,
+    )
+
+    await client.app[KEY_DB].pool.execute(
+        "UPDATE enterprise_agent_sessions"
+        " SET checkpoint_generation = $2, checkpoint_manifest_sha256 = $3,"
+        " checkpoint_bindings = '[]'::jsonb WHERE id = $1",
+        session_id,
+        generation,
+        "a" * 64,
     )
     await delivery.run_once(datetime.now(UTC))
     completed = await delivery.get_task(str(context.enterprise_id), str(task_id))
@@ -1052,6 +1078,28 @@ async def test_delivery_persists_cancel_and_answer_results(client: TestClient) -
         now=datetime.now(UTC),
     )
     assert status == "pending"
+    managed.lose_first_answer_response = True
+    await delivery.run_once(datetime.now(UTC))
+    pending = await client.app[KEY_DB].pool.fetchrow(
+        "SELECT state, result_code FROM enterprise_task_answers WHERE id = $1",
+        uuid.UUID(answer_id),
+    )
+    assert pending is not None and tuple(pending) == ("pending", None)
+    assert managed.answer_attempts == 1
+
+    await client.app[KEY_DB].pool.execute("CREATE SCHEMA podium_runtime")
+    await client.app[KEY_DB].pool.execute(
+        "CREATE TABLE podium_runtime.managed_answers("
+        " enterprise_id UUID NOT NULL, answer_id UUID NOT NULL, result_json JSONB NOT NULL,"
+        " PRIMARY KEY(enterprise_id, answer_id))"
+    )
+    await client.app[KEY_DB].pool.execute(
+        "INSERT INTO podium_runtime.managed_answers(enterprise_id, answer_id, result_json)"
+        " VALUES ($1, $2, $3)",
+        context.enterprise_id,
+        uuid.UUID(answer_id),
+        json.dumps({"accepted": True, "code": None, "message": None}),
+    )
     await delivery.run_once(datetime.now(UTC))
     answer = await client.app[KEY_DB].pool.fetchrow(
         "SELECT state, result_code FROM enterprise_task_answers WHERE id = $1",
@@ -1060,6 +1108,7 @@ async def test_delivery_persists_cancel_and_answer_results(client: TestClient) -
     task = await delivery.get_task(str(context.enterprise_id), str(task_id))
     assert answer is not None and tuple(answer) == ("accepted", None)
     assert task is not None and task["state"] == "running"
+    assert managed.answer_attempts == 1
 
     assert (
         await delivery.request_cancel(
@@ -1104,6 +1153,8 @@ async def test_cancel_before_put_persists_private_cancel_record(client: TestClie
     )
     managed = _ManagedClient()
     delivery = await _delivery(client, managed)
+    claims = await delivery.claim_dispatches(datetime.now(UTC))
+    assert len(claims) == 1
     assert (
         await delivery.request_cancel(
             enterprise_id=str(context.enterprise_id),
@@ -1113,7 +1164,7 @@ async def test_cancel_before_put_persists_private_cancel_record(client: TestClie
         )
         == "cancelling"
     )
-    await delivery.run_once(datetime.now(UTC))
+    await delivery._deliver_claim(claims[0])
     task = await delivery.get_task(str(context.enterprise_id), str(task_id))
     assert task is not None
     assert (task["state"], task["admitted"], task["ever_spawned"]) == (
@@ -1122,6 +1173,53 @@ async def test_cancel_before_put_persists_private_cancel_record(client: TestClie
         False,
     )
     assert managed.put_attempts == 0
+    assert managed.cancel_attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_runtime_observations_do_not_wait_for_an_unreachable_task(
+    client: TestClient,
+) -> None:
+    context = await _create_context(client, instance_count=1, capacity=2)
+    session_ids = [await _create_session(client, context) for _ in range(2)]
+    for session_id in session_ids:
+        await _set_valid_session_secret(client, context, session_id)
+    task_ids = []
+    for session_id in session_ids:
+        task_id, _ = await _enqueue(
+            client.app[KEY_ENTERPRISE_SCHEDULER],
+            context,
+            session_id,
+            deadline_at=datetime.now(UTC) + timedelta(hours=1),
+        )
+        task_ids.append(task_id)
+    await client.app[KEY_ENTERPRISE_SCHEDULER].reserve_ready_turns(
+        str(context.enterprise_id), datetime.now(UTC)
+    )
+    managed = _ManagedClient()
+    delivery = await _delivery(client, managed)
+    await delivery.run_once(datetime.now(UTC))
+
+    blocked_id, fast_id = (str(task_id) for task_id in task_ids)
+    managed.blocked_operation_id = blocked_id
+    managed.fast_operation_id = fast_id
+    await client.app[KEY_DB].pool.execute(
+        "UPDATE enterprise_agent_tasks SET observed_at = $2 WHERE id = $1",
+        uuid.UUID(blocked_id),
+        datetime(2000, 1, 1, tzinfo=UTC),
+    )
+    await client.app[KEY_DB].pool.execute(
+        "UPDATE enterprise_agent_tasks SET observed_at = $2 WHERE id = $1",
+        uuid.UUID(fast_id),
+        datetime(2001, 1, 1, tzinfo=UTC),
+    )
+    observation = asyncio.create_task(delivery.run_once(datetime.now(UTC)))
+    try:
+        await asyncio.wait_for(managed.blocked_entered.wait(), timeout=1)
+        await asyncio.wait_for(managed.fast_observed.wait(), timeout=1)
+    finally:
+        managed.release_blocked.set()
+        await observation
 
 
 @pytest.mark.asyncio

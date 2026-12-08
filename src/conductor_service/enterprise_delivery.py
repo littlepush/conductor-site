@@ -7,7 +7,7 @@ import json
 import logging
 import uuid
 from collections.abc import Awaitable, Callable
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import PurePosixPath
@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 
 _CLAIM_LIFETIME = timedelta(seconds=15)
 _CLAIM_RENEWAL_SECONDS = 5.0
+_MAX_OBSERVATION_TARGETS = 1000
 _TERMINAL_STATES = frozenset({"completed", "failed", "cancelled", "timed_out", "incomplete"})
 
 
@@ -134,7 +135,10 @@ class ManagedPodiumClient:
     ) -> dict[str, Any]:
         if self._session is None:
             timeout = aiohttp.ClientTimeout(total=10, connect=2)
-            self._session = aiohttp.ClientSession(timeout=timeout, raise_for_status=False)
+            connector = aiohttp.TCPConnector(limit=_MAX_OBSERVATION_TARGETS)
+            self._session = aiohttp.ClientSession(
+                timeout=timeout, connector=connector, raise_for_status=False
+            )
         request_headers = {
             "Authorization": f"Bearer {connection.token}",
             "X-Podium-Boot-ID": boot_id,
@@ -229,23 +233,36 @@ class EnterpriseDelivery:
         self._resolve_instance = resolve_instance
 
     async def run(self, *, poll_interval: float = 2.0) -> None:
-        while True:
-            try:
-                await self.run_once(datetime.now(UTC))
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("enterprise delivery iteration failed")
-            await asyncio.sleep(poll_interval)
+        rounds: set[asyncio.Task[None]] = set()
+        try:
+            while True:
+                for finished in {task for task in rounds if task.done()}:
+                    rounds.remove(finished)
+                    try:
+                        finished.result()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.exception("enterprise delivery iteration failed")
+                round_task = asyncio.create_task(
+                    self.run_once(datetime.now(UTC)), name="enterprise-delivery-round"
+                )
+                rounds.add(round_task)
+                await asyncio.sleep(poll_interval)
+        finally:
+            for task in rounds:
+                task.cancel()
+            await asyncio.gather(*rounds, return_exceptions=True)
 
     async def run_once(self, now: datetime) -> None:
         claims = await self.claim_dispatches(now)
         await asyncio.gather(*(self._deliver_claim(claim) for claim in claims))
         claimed_task_ids = {claim.task_id for claim in claims}
-        for context in await self._observation_targets(claimed_task_ids):
-            await self._observe_context(context)
-        for answer in await self._pending_answers():
-            await self._deliver_answer(answer)
+        observations = await self._observation_targets(claimed_task_ids)
+        await asyncio.gather(*(self._observe_context(context) for context in observations))
+        await self._reconcile_answer_results()
+        answers = await self._pending_answers()
+        await asyncio.gather(*(self._deliver_answer(answer) for answer in answers))
 
     async def claim_dispatches(self, now: datetime, *, limit: int = 100) -> list[DispatchClaim]:
         if not 1 <= limit <= 100:
@@ -298,6 +315,10 @@ class EnterpriseDelivery:
         target = "timed_out" if reason == "deadline_exceeded" else "cancelled"
         async with self._db.pool.acquire() as connection, connection.transaction():
             await EnterpriseScheduler._lock_enterprise(connection, enterprise_uuid)
+            await connection.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                self._task_lock_name(task_uuid),
+            )
             row = await connection.fetchrow(
                 "SELECT session_id, state, admitted, phase FROM enterprise_agent_tasks"
                 " WHERE enterprise_id = $1 AND id = $2 FOR UPDATE",
@@ -456,29 +477,43 @@ class EnterpriseDelivery:
                     context, "runtime_unreachable", "runtime is unavailable"
                 )
                 return
-            try:
-                operation = await self._client.get_task(
-                    connection, context.task_id, context.boot_id
-                )
-            except ManagedApiError as exc:
-                if exc.status != 404:
-                    await self._mark_unconfirmed(context, exc.code, str(exc))
+            async with self._task_http_lock(context.task_id):
+                current = await self._delivery_context(claim.task_id, claim.claim_id)
+                if current is None:
                     return
-                operation = await self._client.put_task(
-                    connection,
-                    context.task_id,
-                    context.boot_id,
-                    context.owner_epoch,
-                    self._task_payload(context),
-                )
-            if operation.state == "accepted" and not operation.ever_spawned:
-                operation = await self._client.put_task(
-                    connection,
-                    context.task_id,
-                    context.boot_id,
-                    context.owner_epoch,
-                    self._task_payload(context),
-                )
+                context = current
+                if context.terminal_target is not None:
+                    reason: Literal["user_cancelled", "deadline_exceeded"] = (
+                        "deadline_exceeded"
+                        if context.terminal_target == "timed_out"
+                        else "user_cancelled"
+                    )
+                    operation = await self._client.cancel_task(
+                        connection, context.task_id, context.boot_id, reason
+                    )
+                else:
+                    try:
+                        operation = await self._client.get_task(
+                            connection, context.task_id, context.boot_id
+                        )
+                    except ManagedApiError as exc:
+                        if exc.status != 404:
+                            raise
+                        operation = await self._client.put_task(
+                            connection,
+                            context.task_id,
+                            context.boot_id,
+                            context.owner_epoch,
+                            self._task_payload(context),
+                        )
+                    if operation.state == "accepted" and not operation.ever_spawned:
+                        operation = await self._client.put_task(
+                            connection,
+                            context.task_id,
+                            context.boot_id,
+                            context.owner_epoch,
+                            self._task_payload(context),
+                        )
             await self._record(context, operation)
         except (aiohttp.ClientError, TimeoutError, ManagedApiError) as exc:
             code = exc.code if isinstance(exc, ManagedApiError) else "runtime_unreachable"
@@ -643,7 +678,8 @@ class EnterpriseDelivery:
         rows = await self._db.pool.fetch(
             "SELECT id FROM enterprise_agent_tasks"
             " WHERE admitted AND (accepted_boot_id IS NOT NULL OR state = 'cancelling')"
-            " ORDER BY observed_at NULLS FIRST, updated_at LIMIT 1000"
+            " ORDER BY observed_at NULLS FIRST, updated_at LIMIT $1",
+            _MAX_OBSERVATION_TARGETS,
         )
         result: list[DeliveryContext] = []
         for row in rows:
@@ -657,13 +693,16 @@ class EnterpriseDelivery:
     async def _pending_answers(self) -> list[PendingAnswer]:
         rows = await self._db.pool.fetch(
             "SELECT a.enterprise_id, a.id AS answer_id, a.task_id, a.waiting_revision,"
-            " a.answer, t.instance_id, t.owner_epoch, s.owner_boot_id"
+            " a.answer, t.instance_id, t.owner_epoch,"
+            " COALESCE(s.owner_boot_id, t.accepted_boot_id) AS delivery_boot_id"
             " FROM enterprise_task_answers a"
             " JOIN enterprise_agent_tasks t"
             "   ON t.enterprise_id = a.enterprise_id AND t.id = a.task_id"
             " JOIN enterprise_agent_sessions s"
             "   ON s.enterprise_id = t.enterprise_id AND s.id = t.session_id"
-            " WHERE a.state = 'pending' AND t.state = 'waiting_input' AND t.admitted"
+            " WHERE a.state = 'pending' AND t.instance_id IS NOT NULL"
+            "   AND t.owner_epoch IS NOT NULL"
+            "   AND COALESCE(s.owner_boot_id, t.accepted_boot_id) IS NOT NULL"
             " ORDER BY a.created_at LIMIT 1000"
         )
         return [
@@ -672,13 +711,44 @@ class EnterpriseDelivery:
                 answer_id=str(row["answer_id"]),
                 task_id=str(row["task_id"]),
                 instance_id=str(row["instance_id"]),
-                boot_id=str(row["owner_boot_id"]),
+                boot_id=str(row["delivery_boot_id"]),
                 owner_epoch=int(row["owner_epoch"]),
                 waiting_revision=str(row["waiting_revision"]),
                 answer=_json_object(row["answer"]) or {},
             )
             for row in rows
         ]
+
+    async def _reconcile_answer_results(self) -> None:
+        exists = await self._db.pool.fetchval(
+            "SELECT to_regclass('podium_runtime.managed_answers') IS NOT NULL"
+        )
+        if not exists:
+            return
+        rows = await self._db.pool.fetch(
+            "SELECT a.enterprise_id, a.id, managed.result_json"
+            " FROM enterprise_task_answers a"
+            " JOIN podium_runtime.managed_answers managed"
+            "   ON managed.enterprise_id = a.enterprise_id AND managed.answer_id = a.id"
+            " WHERE a.state = 'pending'"
+        )
+        now = datetime.now(UTC)
+        for row in rows:
+            result = _json_object(row["result_json"])
+            if result is None or not isinstance(result.get("accepted"), bool):
+                continue
+            accepted = result["accepted"] is True
+            code = result.get("code")
+            await self._db.pool.execute(
+                "UPDATE enterprise_task_answers"
+                " SET state = $3, result_code = $4, updated_at = $5"
+                " WHERE enterprise_id = $1 AND id = $2 AND state = 'pending'",
+                row["enterprise_id"],
+                row["id"],
+                "accepted" if accepted else "rejected",
+                code if isinstance(code, str) else None,
+                now,
+            )
 
     async def _finish_answer(
         self, answer: PendingAnswer, state: Literal["accepted", "rejected"], code: str | None
@@ -692,6 +762,23 @@ class EnterpriseDelivery:
             code,
             datetime.now(UTC),
         )
+
+    @asynccontextmanager
+    async def _task_http_lock(self, task_id: str):
+        task_uuid = uuid.UUID(task_id)
+        lock_name = self._task_lock_name(task_uuid)
+        async with self._db.pool.acquire() as connection:
+            await connection.execute("SELECT pg_advisory_lock(hashtextextended($1, 0))", lock_name)
+            try:
+                yield
+            finally:
+                await connection.execute(
+                    "SELECT pg_advisory_unlock(hashtextextended($1, 0))", lock_name
+                )
+
+    @staticmethod
+    def _task_lock_name(task_id: uuid.UUID) -> str:
+        return f"enterprise-task-http:{task_id}"
 
     def _task_payload(self, context: DeliveryContext) -> dict[str, object]:
         snapshot = EndpointSnapshot(context.endpoint_snapshot, context.encrypted_api_key)
