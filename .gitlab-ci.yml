@@ -8,8 +8,8 @@ workflow:
 # separate reviewed change.
 include:
   - project: pushlab/conductor-shell
-    ref: 417a31e9da36b57044f61c7f85fa489a6f508314
+    ref: e57b62e1e821739dacf3af2f69068a37a796f4c6
     file: /ci/site.yml
   - project: pushlab/conductor-shell
-    ref: 417a31e9da36b57044f61c7f85fa489a6f508314
+    ref: e57b62e1e821739dacf3af2f69068a37a796f4c6
     file: /ci/candidate-combination.yml
