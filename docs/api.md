@@ -679,7 +679,7 @@ count; `desired_replicas` is the requested count during scaling.
   "mode": "enterprise_shared",
   "persistent": true,
   "claim_name": "string",
-  "claim_uid": "string or null",
+  "claim_uid": null,
   "storage_class": "string",
   "size_gib": 1,
   "access_mode": "ReadWriteMany",
@@ -874,13 +874,14 @@ worker uses its Kubernetes-projected service account token and CA certificate;
 it never uses enterprise IAM or a runtime Pod credential for Kubernetes API
 access. Protected deployment RBAC must allow namespace creation and observation
 only for the configured enterprise prefix. A deployment-owned RoleBinding
-template or admission policy must grant the worker namespace-scoped access to
-StatefulSets, Services, PVCs, Secrets, ConfigMaps, NetworkPolicies, service
-accounts, and the required RoleBindings, plus Pod creation, deletion, and
-observation for storage checks and runtime status. The binding must be active
-before runtime resources are created in a new enterprise namespace. It must
-not grant unrestricted cluster administrator, Pod exec, node modification, or
-arbitrary role-binding permissions.
+template or admission policy must grant the worker `get`, `list`, `watch`,
+`create`, `update`, and `patch` access to StatefulSets, Services, PVCs, Secrets,
+NetworkPolicies, service accounts, and the required RoleBindings in each
+enterprise namespace. Pods and Pod status allow only `get`, `list`, and `watch`
+for readiness and termination diagnostics. The binding must be active before
+runtime resources are created in a new enterprise namespace. It must not grant
+unrestricted cluster administrator, Pod exec, node modification, or arbitrary
+role-binding permissions.
 
 The runtime driver creates a `podium-runtime` service account with API-token
 automount disabled and does not grant it Kubernetes API permissions. The driver
