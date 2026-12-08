@@ -28,6 +28,14 @@ from conductor_service.config import (
     ENV_OIDC_DISPLAY_NAME,
     ENV_OIDC_ENABLED,
     ENV_OIDC_ISSUER,
+    ENV_RUNTIME_CPU_LIMIT_MILLICORES,
+    ENV_RUNTIME_CPU_REQUEST_MILLICORES,
+    ENV_RUNTIME_DEFAULT_IMAGE_ID,
+    ENV_RUNTIME_MEMORY_LIMIT_MIB,
+    ENV_RUNTIME_MEMORY_REQUEST_MIB,
+    ENV_RUNTIME_NAMESPACE_PREFIX,
+    ENV_RUNTIME_STORAGE_CLASS,
+    ENV_RUNTIME_STORAGE_SIZE_GIB,
     load_config,
     public_origin_of,
     validate_public_url,
@@ -48,6 +56,14 @@ PROVIDER_ENV_NAMES = (
     ENV_ENTERPRISE_PROVISIONER_USER_IDS,
     ENV_ENDPOINT_ENCRYPTION_KEYS,
     ENV_ENDPOINT_ENCRYPTION_ACTIVE_KEY_ID,
+    ENV_RUNTIME_DEFAULT_IMAGE_ID,
+    ENV_RUNTIME_NAMESPACE_PREFIX,
+    ENV_RUNTIME_STORAGE_CLASS,
+    ENV_RUNTIME_STORAGE_SIZE_GIB,
+    ENV_RUNTIME_CPU_REQUEST_MILLICORES,
+    ENV_RUNTIME_CPU_LIMIT_MILLICORES,
+    ENV_RUNTIME_MEMORY_REQUEST_MIB,
+    ENV_RUNTIME_MEMORY_LIMIT_MIB,
 )
 
 
@@ -343,6 +359,35 @@ def test_enterprise_security_configuration_is_validated_and_redacted(monkeypatch
     assert config.endpoint_encryption is not None
     assert config.endpoint_encryption.keys["current"] == bytes(range(32))
     assert encoded_key not in repr(config)
+
+
+def test_enterprise_runtime_configuration_requires_complete_protected_values(monkeypatch) -> None:
+    image_id = "30df2ab8-3c7b-4018-95cf-fd4d1222c87f"
+    values = {
+        ENV_RUNTIME_DEFAULT_IMAGE_ID: image_id,
+        ENV_RUNTIME_NAMESPACE_PREFIX: "conductor-enterprise",
+        ENV_RUNTIME_STORAGE_CLASS: "rwx-storage",
+        ENV_RUNTIME_STORAGE_SIZE_GIB: "20",
+        ENV_RUNTIME_CPU_REQUEST_MILLICORES: "500",
+        ENV_RUNTIME_CPU_LIMIT_MILLICORES: "1000",
+        ENV_RUNTIME_MEMORY_REQUEST_MIB: "512",
+        ENV_RUNTIME_MEMORY_LIMIT_MIB: "1024",
+    }
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+
+    runtime = load_config().enterprise_runtime
+
+    assert runtime is not None
+    assert runtime.default_image_id == image_id
+    assert runtime.storage_class == "rwx-storage"
+    assert runtime.storage_size_gib == 20
+
+
+def test_enterprise_runtime_configuration_rejects_partial_values(monkeypatch) -> None:
+    monkeypatch.setenv(ENV_RUNTIME_STORAGE_CLASS, "")
+    with pytest.raises(ValueError, match=ENV_RUNTIME_DEFAULT_IMAGE_ID):
+        load_config()
 
 
 @pytest.mark.parametrize(

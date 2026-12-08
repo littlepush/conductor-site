@@ -15,12 +15,13 @@ from conductor_service.api.common import (
     bearer_token,
     current_web_or_bearer_user,
 )
+from conductor_service.enterprise_resources import EnterpriseResources, RuntimeResourceError
 from conductor_service.enterprise_security import (
     is_iam_credential_token,
     new_iam_credential_token,
 )
 from conductor_service.errors import bad_request, forbidden, not_found, unauthorized
-from conductor_service.keys import KEY_CONFIG, KEY_ENTERPRISE_STORE
+from conductor_service.keys import KEY_CONFIG, KEY_ENTERPRISE_RESOURCES, KEY_ENTERPRISE_STORE
 from conductor_service.security import sha256_digest
 
 ENTERPRISE_API_PREFIX = "/api/conductor/enterprise/v1"
@@ -111,6 +112,65 @@ def _endpoint_json(row) -> dict[str, object]:
         "enabled": row["enabled"],
         "revision": row["revision"],
         "has_api_key": True,
+        "created_at": _timestamp(row["created_at"]),
+        "updated_at": _timestamp(row["updated_at"]),
+    }
+
+
+def _runtime_cluster_json(row) -> dict[str, object]:
+    state_storage = row["state_storage"]
+    if isinstance(state_storage, str):
+        state_storage = json.loads(state_storage)
+    return {
+        "id": str(row["id"]),
+        "enterprise_id": str(row["enterprise_id"]),
+        "image_id": str(row["image_id"]),
+        "replicas": row["replicas"],
+        "desired_replicas": row["desired_replicas"],
+        "max_baton_processes": row["max_baton_processes"],
+        "shared_volume_id": str(row["shared_volume_id"]) if row["shared_volume_id"] else None,
+        "state_storage": dict(state_storage),
+        "state": row["state"],
+        "failure_code": row["failure_code"],
+        "created_at": _timestamp(row["created_at"]),
+        "updated_at": _timestamp(row["updated_at"]),
+    }
+
+
+def _runtime_instance_json(row) -> dict[str, object]:
+    return {
+        "id": str(row["id"]),
+        "cluster_id": str(row["cluster_id"]),
+        "ordinal": row["ordinal"],
+        "boot_id": str(row["boot_id"]) if row["boot_id"] else None,
+        "admission_state": row["admission_state"],
+        "state": row["state"],
+        "failure_code": row["failure_code"],
+        "max_baton_processes": row["max_baton_processes"],
+        "reserved_turns": row["reserved_turns"],
+        "live_baton_processes": row["observed_live_baton"],
+        "spawn_reservations": row["observed_spawn_reservations"],
+        "waiting_jobs": row["observed_waiting_jobs"],
+        "bound_sessions": row["bound_sessions"],
+        "observed_at": _timestamp(row["observed_at"]) if row["observed_at"] else None,
+    }
+
+
+def _scale_operation_json(row) -> dict[str, object]:
+    error = None
+    if row["error_code"] is not None:
+        error = {"code": row["error_code"], "message": row["error_message"] or ""}
+    return {
+        "id": str(row["id"]),
+        "enterprise_id": str(row["enterprise_id"]),
+        "cluster_id": str(row["cluster_id"]),
+        "from_replicas": row["from_replicas"],
+        "target_replicas": row["target_replicas"],
+        "state": row["state"],
+        "retiring_instance_ids": [str(value) for value in row["retiring_instance_ids"]],
+        "blocked_sessions": row.get("blocked_sessions", 0),
+        "active_tasks": row.get("active_tasks", 0),
+        "error": error,
         "created_at": _timestamp(row["created_at"]),
         "updated_at": _timestamp(row["updated_at"]),
     }
@@ -573,6 +633,156 @@ async def handle_update_endpoint(request: web.Request) -> web.Response:
     return _response(_endpoint_json(row))
 
 
+def _runtime_resources(request: web.Request) -> EnterpriseResources | None:
+    return request.app.get(KEY_ENTERPRISE_RESOURCES)
+
+
+def _resource_error(error: RuntimeResourceError) -> web.Response:
+    status = 404 if error.code.endswith("_not_found") else 409
+    return _error(status, error.code, str(error))
+
+
+async def handle_create_runtime_cluster(request: web.Request) -> web.Response:
+    enterprise_id = _enterprise_id(request)
+    if enterprise_id is None:
+        return not_found("enterprise not found")
+    _principal, reject = await _actor(request, enterprise_id, "config:write")
+    if reject is not None:
+        return reject
+    resources = _runtime_resources(request)
+    if resources is None:
+        return _error(503, "resource_reconcile_unavailable", "runtime resources are not configured")
+    body = await _json_object(
+        request,
+        {"image_id", "replicas", "max_baton_processes", "shared_volume_id"},
+        set(),
+    )
+    if body is None:
+        return bad_request("runtime cluster request fields are invalid")
+    replicas = body.get("replicas", 5)
+    maximum = body.get("max_baton_processes", 10)
+    if (
+        isinstance(replicas, bool)
+        or not isinstance(replicas, int)
+        or not 1 <= replicas <= 100
+        or isinstance(maximum, bool)
+        or not isinstance(maximum, int)
+        or not 1 <= maximum <= 100
+    ):
+        return bad_request("replicas and max_baton_processes must be integers from 1 to 100")
+    image_id = body.get("image_id")
+    shared_volume_id = body.get("shared_volume_id")
+    if image_id is not None and (
+        not isinstance(image_id, str) or _canonical_uuid(image_id) is None
+    ):
+        return bad_request("image_id must be a UUID")
+    if shared_volume_id is not None and (
+        not isinstance(shared_volume_id, str) or _canonical_uuid(shared_volume_id) is None
+    ):
+        return bad_request("shared_volume_id must be a UUID")
+    try:
+        row = await resources.create_cluster(
+            enterprise_id=enterprise_id,
+            image_id=image_id,
+            replicas=replicas,
+            max_baton_processes=maximum,
+            shared_volume_id=shared_volume_id,
+            now=datetime.now(UTC),
+        )
+    except RuntimeResourceError as exc:
+        return _resource_error(exc)
+    return _response(_runtime_cluster_json(row), 201)
+
+
+async def handle_get_runtime_cluster(request: web.Request) -> web.Response:
+    enterprise_id = _enterprise_id(request)
+    if enterprise_id is None:
+        return not_found("runtime cluster not found")
+    _principal, reject = await _actor(request, enterprise_id, "config:read")
+    if reject is not None:
+        return reject
+    resources = _runtime_resources(request)
+    if resources is None:
+        return _error(503, "resource_reconcile_unavailable", "runtime resources are not configured")
+    row = await resources.get_cluster(enterprise_id)
+    return (
+        not_found("runtime cluster not found")
+        if row is None
+        else _response(_runtime_cluster_json(row))
+    )
+
+
+async def handle_list_runtime_instances(request: web.Request) -> web.Response:
+    enterprise_id = _enterprise_id(request)
+    if enterprise_id is None:
+        return not_found("runtime cluster not found")
+    _principal, reject = await _actor(request, enterprise_id, "config:read")
+    if reject is not None:
+        return reject
+    resources = _runtime_resources(request)
+    if resources is None:
+        return _error(503, "resource_reconcile_unavailable", "runtime resources are not configured")
+    pagination = _pagination(request)
+    if isinstance(pagination, web.Response):
+        return pagination
+    if await resources.get_cluster(enterprise_id) is None:
+        return not_found("runtime cluster not found")
+    rows, total = await resources.list_instances(enterprise_id, *pagination)
+    return _response({"items": [_runtime_instance_json(row) for row in rows], "total": total})
+
+
+async def handle_scale_runtime_cluster(request: web.Request) -> web.Response:
+    enterprise_id = _enterprise_id(request)
+    if enterprise_id is None:
+        return not_found("runtime cluster not found")
+    _principal, reject = await _actor(request, enterprise_id, "config:write")
+    if reject is not None:
+        return reject
+    resources = _runtime_resources(request)
+    if resources is None:
+        return _error(503, "resource_reconcile_unavailable", "runtime resources are not configured")
+    request_key = request.headers.get("Idempotency-Key", "")
+    if not 1 <= len(request_key) <= 255:
+        return bad_request("Idempotency-Key is required and must contain 1 to 255 characters")
+    body = await _json_object(request, {"replicas"}, {"replicas"})
+    if body is None:
+        return bad_request("replicas is required")
+    replicas = body["replicas"]
+    if isinstance(replicas, bool) or not isinstance(replicas, int) or not 1 <= replicas <= 100:
+        return bad_request("replicas must be an integer from 1 to 100")
+    try:
+        row, completed = await resources.request_scale(
+            enterprise_id=enterprise_id,
+            replicas=replicas,
+            request_key=request_key,
+            now=datetime.now(UTC),
+        )
+    except RuntimeResourceError as exc:
+        return _resource_error(exc)
+    stored = await resources.get_scale_operation(enterprise_id, str(row["id"]))
+    assert stored is not None
+    return _response(_scale_operation_json(stored), 200 if completed else 202)
+
+
+async def handle_get_scale_operation(request: web.Request) -> web.Response:
+    enterprise_id = _enterprise_id(request)
+    operation_id = _canonical_uuid(request.match_info["operation_id"])
+    if enterprise_id is None or operation_id is None:
+        return not_found("scale operation not found")
+    _principal, reject = await _actor(request, enterprise_id, "config:read")
+    if reject is not None:
+        return reject
+    resources = _runtime_resources(request)
+    if resources is None:
+        return _error(503, "resource_reconcile_unavailable", "runtime resources are not configured")
+    row = await resources.get_scale_operation(enterprise_id, operation_id)
+    return (
+        not_found("scale operation not found")
+        if row is None
+        else _response(_scale_operation_json(row))
+    )
+
+
 def register_enterprise_routes(app: web.Application) -> None:
     router = app.router
     prefix = ENTERPRISE_API_PREFIX
@@ -598,3 +808,9 @@ def register_enterprise_routes(app: web.Application) -> None:
     router.add_get(endpoint_path, handle_list_endpoints)
     router.add_get(f"{endpoint_path}/{{endpoint_id}}", handle_get_endpoint)
     router.add_patch(f"{endpoint_path}/{{endpoint_id}}", handle_update_endpoint)
+    cluster_path = f"{prefix}/enterprises/{{enterprise_id}}/runtime-cluster"
+    router.add_post(cluster_path, handle_create_runtime_cluster)
+    router.add_get(cluster_path, handle_get_runtime_cluster)
+    router.add_get(f"{cluster_path}/instances", handle_list_runtime_instances)
+    router.add_post(f"{cluster_path}/scale", handle_scale_runtime_cluster)
+    router.add_get(f"{cluster_path}/scale-operations/{{operation_id}}", handle_get_scale_operation)

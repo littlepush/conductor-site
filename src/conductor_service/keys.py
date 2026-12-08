@@ -12,6 +12,7 @@ from aiohttp import web
 from conductor_service.config import Config
 from conductor_service.db import Database
 from conductor_service.enterprise_delivery import EnterpriseDelivery
+from conductor_service.enterprise_resources import EnterpriseResources
 from conductor_service.enterprise_scheduler import EnterpriseScheduler
 from conductor_service.enterprise_store import EnterpriseStore
 from conductor_service.presence import ServicePresence
@@ -26,3 +27,4 @@ KEY_DB = web.AppKey("database", Database)
 KEY_ENTERPRISE_STORE = web.AppKey("enterprise_store", EnterpriseStore)
 KEY_ENTERPRISE_SCHEDULER = web.AppKey("enterprise_scheduler", EnterpriseScheduler)
 KEY_ENTERPRISE_DELIVERY = web.AppKey("enterprise_delivery", EnterpriseDelivery)
+KEY_ENTERPRISE_RESOURCES = web.AppKey("enterprise_resources", EnterpriseResources)

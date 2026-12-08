@@ -47,6 +47,14 @@ ENV_OIDC_DISPLAY_NAME = "CONDUCTOR_SERVICE_OIDC_DISPLAY_NAME"
 ENV_ENTERPRISE_PROVISIONER_USER_IDS = "CONDUCTOR_SERVICE_ENTERPRISE_PROVISIONER_USER_IDS"
 ENV_ENDPOINT_ENCRYPTION_KEYS = "CONDUCTOR_SERVICE_ENDPOINT_ENCRYPTION_KEYS"
 ENV_ENDPOINT_ENCRYPTION_ACTIVE_KEY_ID = "CONDUCTOR_SERVICE_ENDPOINT_ENCRYPTION_ACTIVE_KEY_ID"
+ENV_RUNTIME_DEFAULT_IMAGE_ID = "CONDUCTOR_SERVICE_DEFAULT_RUNTIME_IMAGE_ID"
+ENV_RUNTIME_NAMESPACE_PREFIX = "CONDUCTOR_SERVICE_ENTERPRISE_NAMESPACE_PREFIX"
+ENV_RUNTIME_STORAGE_CLASS = "PODIUM_STATE_STORAGE_CLASS"
+ENV_RUNTIME_STORAGE_SIZE_GIB = "PODIUM_STATE_STORAGE_SIZE_GIB"
+ENV_RUNTIME_CPU_REQUEST_MILLICORES = "PODIUM_CPU_REQUEST_MILLICORES"
+ENV_RUNTIME_CPU_LIMIT_MILLICORES = "PODIUM_CPU_LIMIT_MILLICORES"
+ENV_RUNTIME_MEMORY_REQUEST_MIB = "PODIUM_MEMORY_REQUEST_MIB"
+ENV_RUNTIME_MEMORY_LIMIT_MIB = "PODIUM_MEMORY_LIMIT_MIB"
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8420
@@ -72,6 +80,20 @@ class OIDCClientConfig:
 
 
 @dataclass(frozen=True)
+class EnterpriseRuntimeConfig:
+    """Protected defaults used to declare one enterprise runtime cluster."""
+
+    default_image_id: str
+    namespace_prefix: str
+    storage_class: str
+    storage_size_gib: int
+    cpu_request_millicores: int
+    cpu_limit_millicores: int
+    memory_request_mib: int
+    memory_limit_mib: int
+
+
+@dataclass(frozen=True)
 class Config:
     """Immutable runtime settings for one service process."""
 
@@ -84,6 +106,7 @@ class Config:
     oidc: OIDCClientConfig | None = None
     enterprise_provisioner_user_ids: frozenset[str] = frozenset()
     endpoint_encryption: EndpointEncryptionConfig | None = field(default=None, repr=False)
+    enterprise_runtime: EnterpriseRuntimeConfig | None = None
 
     @property
     def public_origin(self) -> str:
@@ -264,6 +287,65 @@ def _endpoint_encryption_from_env() -> EndpointEncryptionConfig | None:
         raise ValueError("invalid endpoint encryption configuration") from exc
 
 
+def _positive_int_env(name: str) -> int:
+    raw = _required_env(name)
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a positive integer") from exc
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+def _enterprise_runtime_from_env() -> EnterpriseRuntimeConfig | None:
+    names = (
+        ENV_RUNTIME_DEFAULT_IMAGE_ID,
+        ENV_RUNTIME_NAMESPACE_PREFIX,
+        ENV_RUNTIME_STORAGE_CLASS,
+        ENV_RUNTIME_STORAGE_SIZE_GIB,
+        ENV_RUNTIME_CPU_REQUEST_MILLICORES,
+        ENV_RUNTIME_CPU_LIMIT_MILLICORES,
+        ENV_RUNTIME_MEMORY_REQUEST_MIB,
+        ENV_RUNTIME_MEMORY_LIMIT_MIB,
+    )
+    if not any(name in os.environ for name in names):
+        return None
+    default_image = _required_env(ENV_RUNTIME_DEFAULT_IMAGE_ID)
+    try:
+        default_image_id = str(uuid.UUID(default_image))
+    except ValueError as exc:
+        raise ValueError(f"{ENV_RUNTIME_DEFAULT_IMAGE_ID} must be a UUID") from exc
+    namespace_prefix = _required_env(ENV_RUNTIME_NAMESPACE_PREFIX)
+    if (
+        not 1 <= len(namespace_prefix) <= 40
+        or namespace_prefix.strip("abcdefghijklmnopqrstuvwxyz0123456789-")
+        or not namespace_prefix[0].isalnum()
+        or not namespace_prefix[-1].isalnum()
+    ):
+        raise ValueError(f"{ENV_RUNTIME_NAMESPACE_PREFIX} must be a lowercase DNS label prefix")
+    storage_class = _required_env(ENV_RUNTIME_STORAGE_CLASS)
+    storage_size_gib = _positive_int_env(ENV_RUNTIME_STORAGE_SIZE_GIB)
+    cpu_request = _positive_int_env(ENV_RUNTIME_CPU_REQUEST_MILLICORES)
+    cpu_limit = _positive_int_env(ENV_RUNTIME_CPU_LIMIT_MILLICORES)
+    memory_request = _positive_int_env(ENV_RUNTIME_MEMORY_REQUEST_MIB)
+    memory_limit = _positive_int_env(ENV_RUNTIME_MEMORY_LIMIT_MIB)
+    if cpu_request > cpu_limit:
+        raise ValueError("runtime CPU request must not exceed its limit")
+    if memory_request > memory_limit:
+        raise ValueError("runtime memory request must not exceed its limit")
+    return EnterpriseRuntimeConfig(
+        default_image_id=default_image_id,
+        namespace_prefix=namespace_prefix,
+        storage_class=storage_class,
+        storage_size_gib=storage_size_gib,
+        cpu_request_millicores=cpu_request,
+        cpu_limit_millicores=cpu_limit,
+        memory_request_mib=memory_request,
+        memory_limit_mib=memory_limit,
+    )
+
+
 def validate_oidc_issuer(issuer: str) -> None:
     """Require an absolute HTTPS issuer without user information, query or fragment."""
     try:
@@ -304,6 +386,7 @@ def load_config(
     oidc = _oidc_client_from_env()
     enterprise_provisioner_user_ids = _enterprise_provisioner_ids_from_env()
     endpoint_encryption = _endpoint_encryption_from_env()
+    enterprise_runtime = _enterprise_runtime_from_env()
     database_url = os.environ.get(ENV_DATABASE_URL)
     if database_url is None or not database_url.strip():
         raise ValueError(f"{ENV_DATABASE_URL} is required")
@@ -337,4 +420,5 @@ def load_config(
         oidc=oidc,
         enterprise_provisioner_user_ids=enterprise_provisioner_user_ids,
         endpoint_encryption=endpoint_encryption,
+        enterprise_runtime=enterprise_runtime,
     )

@@ -32,6 +32,7 @@ from conductor_service.enterprise_delivery import (
     ManagedInstanceResolver,
     ManagedPodiumClient,
 )
+from conductor_service.enterprise_resources import EnterpriseResources, RuntimeResourceDriver
 from conductor_service.enterprise_scheduler import EnterpriseScheduler
 from conductor_service.enterprise_security import EndpointCipher
 from conductor_service.enterprise_store import EnterpriseStore
@@ -40,6 +41,7 @@ from conductor_service.keys import (
     KEY_CONFIG,
     KEY_DB,
     KEY_ENTERPRISE_DELIVERY,
+    KEY_ENTERPRISE_RESOURCES,
     KEY_ENTERPRISE_SCHEDULER,
     KEY_ENTERPRISE_STORE,
     KEY_PRESENCE,
@@ -64,6 +66,7 @@ _KEY_START_ENTERPRISE_SCHEDULER = web.AppKey("start_enterprise_scheduler", bool)
 _KEY_MANAGED_INSTANCE_RESOLVER = web.AppKey(
     "managed_instance_resolver", ManagedInstanceResolver | None
 )
+_KEY_RUNTIME_RESOURCE_DRIVER = web.AppKey("runtime_resource_driver", RuntimeResourceDriver | None)
 
 
 @web.middleware
@@ -148,6 +151,7 @@ async def _persistence(app: web.Application) -> AsyncIterator[None]:
     managed_client = ManagedPodiumClient()
     resolver = app[_KEY_MANAGED_INSTANCE_RESOLVER]
     enterprise_delivery = None
+    enterprise_resources = None
     if resolver is not None:
         enterprise_delivery = EnterpriseDelivery(
             database,
@@ -157,9 +161,17 @@ async def _persistence(app: web.Application) -> AsyncIterator[None]:
             resolver,
         )
         app[KEY_ENTERPRISE_DELIVERY] = enterprise_delivery
+    runtime_config = app[KEY_CONFIG].enterprise_runtime
+    resource_driver = app[_KEY_RUNTIME_RESOURCE_DRIVER]
+    if runtime_config is not None and resource_driver is not None:
+        enterprise_resources = EnterpriseResources(
+            database, enterprise_scheduler, runtime_config, resource_driver
+        )
+        app[KEY_ENTERPRISE_RESOURCES] = enterprise_resources
     app[KEY_RATE_LIMITER] = RateLimiter(store)
     scheduler_task = None
     delivery_task = None
+    resources_task = None
     if app[_KEY_START_ENTERPRISE_SCHEDULER]:
         scheduler_task = asyncio.create_task(
             enterprise_scheduler.run(), name="enterprise-task-scheduler"
@@ -167,6 +179,10 @@ async def _persistence(app: web.Application) -> AsyncIterator[None]:
         if enterprise_delivery is not None:
             delivery_task = asyncio.create_task(
                 enterprise_delivery.run(), name="enterprise-task-delivery"
+            )
+        if enterprise_resources is not None:
+            resources_task = asyncio.create_task(
+                enterprise_resources.run(), name="enterprise-runtime-resources"
             )
     try:
         yield
@@ -179,6 +195,10 @@ async def _persistence(app: web.Application) -> AsyncIterator[None]:
             delivery_task.cancel()
             with suppress(asyncio.CancelledError):
                 await delivery_task
+        if resources_task is not None:
+            resources_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await resources_task
         await managed_client.close()
         await app[KEY_CLIENT_FLOWS].close()
         await database.close()
@@ -190,6 +210,7 @@ def create_app(
     *,
     start_enterprise_scheduler: bool = True,
     resolve_managed_instance: ManagedInstanceResolver | None = None,
+    runtime_resource_driver: RuntimeResourceDriver | None = None,
 ) -> web.Application:
     """Assemble the aiohttp application route table, middleware, and lifecycle."""
     app = web.Application(
@@ -202,6 +223,7 @@ def create_app(
     app[KEY_CONFIG] = config
     app[_KEY_START_ENTERPRISE_SCHEDULER] = start_enterprise_scheduler
     app[_KEY_MANAGED_INSTANCE_RESOLVER] = resolve_managed_instance
+    app[_KEY_RUNTIME_RESOURCE_DRIVER] = runtime_resource_driver
     app[KEY_PRESENCE] = presence if presence is not None else ServicePresence()
     app[KEY_TUNNELS] = {}
     app[KEY_DEVICE_LOCKS] = DeviceLocks()
