@@ -7,10 +7,16 @@ rule is enforced at load_config, the single write entry of the configuration.
 
 from __future__ import annotations
 
+import base64
+import json
+
 import pytest
 
 from conductor_service.config import (
     ENV_DATABASE_URL,
+    ENV_ENDPOINT_ENCRYPTION_ACTIVE_KEY_ID,
+    ENV_ENDPOINT_ENCRYPTION_KEYS,
+    ENV_ENTERPRISE_PROVISIONER_USER_IDS,
     ENV_GITHUB_CLIENT_ID,
     ENV_GITHUB_CLIENT_SECRET,
     ENV_GITHUB_ENABLED,
@@ -22,6 +28,15 @@ from conductor_service.config import (
     ENV_OIDC_DISPLAY_NAME,
     ENV_OIDC_ENABLED,
     ENV_OIDC_ISSUER,
+    ENV_RUNTIME_CPU_LIMIT_MILLICORES,
+    ENV_RUNTIME_CPU_REQUEST_MILLICORES,
+    ENV_RUNTIME_DEFAULT_IMAGE_ID,
+    ENV_RUNTIME_MEMORY_LIMIT_MIB,
+    ENV_RUNTIME_MEMORY_REQUEST_MIB,
+    ENV_RUNTIME_NAMESPACE_PREFIX,
+    ENV_RUNTIME_OFFICIAL_IMAGES,
+    ENV_RUNTIME_STORAGE_CLASS,
+    ENV_RUNTIME_STORAGE_SIZE_GIB,
     load_config,
     public_origin_of,
     validate_public_url,
@@ -39,7 +54,42 @@ PROVIDER_ENV_NAMES = (
     ENV_OIDC_CLIENT_ID,
     ENV_OIDC_CLIENT_SECRET,
     ENV_OIDC_DISPLAY_NAME,
+    ENV_ENTERPRISE_PROVISIONER_USER_IDS,
+    ENV_ENDPOINT_ENCRYPTION_KEYS,
+    ENV_ENDPOINT_ENCRYPTION_ACTIVE_KEY_ID,
+    ENV_RUNTIME_DEFAULT_IMAGE_ID,
+    ENV_RUNTIME_OFFICIAL_IMAGES,
+    ENV_RUNTIME_NAMESPACE_PREFIX,
+    ENV_RUNTIME_STORAGE_CLASS,
+    ENV_RUNTIME_STORAGE_SIZE_GIB,
+    ENV_RUNTIME_CPU_REQUEST_MILLICORES,
+    ENV_RUNTIME_CPU_LIMIT_MILLICORES,
+    ENV_RUNTIME_MEMORY_REQUEST_MIB,
+    ENV_RUNTIME_MEMORY_LIMIT_MIB,
 )
+
+
+def _official_images(image_id: str) -> str:
+    return json.dumps(
+        [
+            {
+                "id": image_id,
+                "name": "Official amd64",
+                "reference": "registry.example.test/runtime@sha256:" + "a" * 64,
+                "architecture": "amd64",
+                "runtime_contract_version": 1,
+                "podium_version": "1.0.0",
+                "baton_version": "1.0.0",
+                "provider_versions": {"codex": "1.0.0", "opencode": "2.0.0"},
+                "layer_digests": ["sha256:" + "b" * 64],
+                "rootfs_diff_ids": ["sha256:" + "c" * 64],
+                "entrypoint": ["/opt/conductor/bin/runtime-start"],
+                "user": "10001:10001",
+                "env": {"PATH": "/opt/conductor/providers:/usr/bin"},
+                "volumes": [],
+            }
+        ]
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -318,4 +368,70 @@ def test_oidc_display_name_rejects_invalid_text(tmp_path, monkeypatch, display_n
     monkeypatch.setenv(ENV_OIDC_CLIENT_SECRET, "secret")
     monkeypatch.setenv(ENV_OIDC_DISPLAY_NAME, display_name)
     with pytest.raises(ValueError, match=ENV_OIDC_DISPLAY_NAME):
+        load_config()
+
+
+def test_enterprise_security_configuration_is_validated_and_redacted(monkeypatch) -> None:
+    provisioner_id = "30df2ab8-3c7b-4018-95cf-fd4d1222c87f"
+    encoded_key = base64.urlsafe_b64encode(bytes(range(32))).rstrip(b"=").decode()
+    monkeypatch.setenv(ENV_ENTERPRISE_PROVISIONER_USER_IDS, provisioner_id)
+    monkeypatch.setenv(ENV_ENDPOINT_ENCRYPTION_KEYS, json.dumps({"current": encoded_key}))
+    monkeypatch.setenv(ENV_ENDPOINT_ENCRYPTION_ACTIVE_KEY_ID, "current")
+
+    config = load_config()
+
+    assert config.enterprise_provisioner_user_ids == frozenset({provisioner_id})
+    assert config.endpoint_encryption is not None
+    assert config.endpoint_encryption.keys["current"] == bytes(range(32))
+    assert encoded_key not in repr(config)
+
+
+def test_enterprise_runtime_configuration_requires_complete_protected_values(monkeypatch) -> None:
+    image_id = "30df2ab8-3c7b-4018-95cf-fd4d1222c87f"
+    values = {
+        ENV_RUNTIME_DEFAULT_IMAGE_ID: image_id,
+        ENV_RUNTIME_OFFICIAL_IMAGES: _official_images(image_id),
+        ENV_RUNTIME_NAMESPACE_PREFIX: "conductor-enterprise",
+        ENV_RUNTIME_STORAGE_CLASS: "rwx-storage",
+        ENV_RUNTIME_STORAGE_SIZE_GIB: "20",
+        ENV_RUNTIME_CPU_REQUEST_MILLICORES: "500",
+        ENV_RUNTIME_CPU_LIMIT_MILLICORES: "1000",
+        ENV_RUNTIME_MEMORY_REQUEST_MIB: "512",
+        ENV_RUNTIME_MEMORY_LIMIT_MIB: "1024",
+    }
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+
+    runtime = load_config().enterprise_runtime
+
+    assert runtime is not None
+    assert runtime.default_image_id == image_id
+    assert runtime.storage_class == "rwx-storage"
+    assert runtime.storage_size_gib == 20
+    assert runtime.official_images[0].provider_versions["codex"] == "1.0.0"
+
+
+def test_enterprise_runtime_configuration_rejects_partial_values(monkeypatch) -> None:
+    monkeypatch.setenv(ENV_RUNTIME_STORAGE_CLASS, "")
+    with pytest.raises(ValueError, match=ENV_RUNTIME_DEFAULT_IMAGE_ID):
+        load_config()
+
+
+@pytest.mark.parametrize(
+    ("keys", "active"),
+    [
+        (None, "current"),
+        ("{}", None),
+        ("{}", "current"),
+        ('{"current":"invalid"}', "current"),
+    ],
+)
+def test_invalid_endpoint_encryption_configuration_is_rejected(
+    monkeypatch, keys: str | None, active: str | None
+) -> None:
+    if keys is not None:
+        monkeypatch.setenv(ENV_ENDPOINT_ENCRYPTION_KEYS, keys)
+    if active is not None:
+        monkeypatch.setenv(ENV_ENDPOINT_ENCRYPTION_ACTIVE_KEY_ID, active)
+    with pytest.raises(ValueError, match="ENCRYPTION|endpoint encryption"):
         load_config()

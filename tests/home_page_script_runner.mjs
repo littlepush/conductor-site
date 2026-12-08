@@ -81,6 +81,7 @@ async function waitUntilFinished(accountState) {
 }
 
 function controlledFetch(mode) {
+  if (mode === "idempotency") return async () => makeResponse(500, {});
   if (mode === "pending") return () => new Promise(() => {});
   if (mode === "unauthorized") {
     return async () => makeResponse(401, {
@@ -134,6 +135,12 @@ async function run() {
     HTMLElement: TestElement,
     clearInterval,
     console,
+    crypto: {
+      randomUUID: (() => {
+        let value = 0;
+        return () => `request-key-${++value}`;
+      })(),
+    },
     document,
     fetch: fetchImplementation,
     setInterval,
@@ -142,6 +149,15 @@ async function run() {
 
   const source = await readFile(scriptPath, "utf8");
   vm.runInNewContext(source, context, { filename: scriptPath });
+  if (mode === "idempotency") {
+    const state = { fingerprint: null, key: null };
+    const first = context.requestKeyFor(state, { text: "same" });
+    const retry = context.requestKeyFor(state, { text: "same" });
+    const changed = context.requestKeyFor(state, { text: "changed" });
+    context.clearRequestKey(state);
+    const afterSuccess = context.requestKeyFor(state, { text: "changed" });
+    return { first, retry, changed, afterSuccess };
+  }
   const domContentLoaded = documentListeners.get("DOMContentLoaded");
   if (!domContentLoaded) throw new Error("site.js did not register DOMContentLoaded");
   domContentLoaded();

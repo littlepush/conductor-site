@@ -1,4 +1,4 @@
--- Complete conductor_site schema (service schema version 3).
+-- Complete conductor_site schema (service schema version 4).
 -- This file documents the full baseline after every applied change script.
 -- The release db-migrate job applies database/changes/; the service verifies
 -- the resulting schema at startup and never creates schema objects itself.
@@ -144,3 +144,6 @@ INSERT INTO meta(key, value) VALUES ('schema_version', '3');
 INSERT INTO schema_migrations(name) VALUES ('20261129_0001_initial_schema.sql');
 INSERT INTO schema_migrations(name) VALUES ('20261201_0002_app_login_codes.sql');
 INSERT INTO schema_migrations(name) VALUES ('20261201_0003_service_tokens.sql');
+
+-- Keep the enterprise foundation identical to the release change script.
+\ir ../changes/20261208_0004_enterprise_foundation.sql
