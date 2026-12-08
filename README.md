@@ -287,9 +287,9 @@ service account and runtime Pods. It also creates an Opaque Secret named
 `podium-runtime`: `managed-token` is a new random Bearer credential generated
 by Site, and `database-url` comes from the protected Site database setting.
 The StatefulSet reads those two values into `PODIUM_MANAGED_TOKEN` and
-`PODIUM_MANAGED_DATABASE_URL`. This Secret is the source of private Site-to-
-Podium authentication; it is separate from enterprise IAM, LLM tokens, and the
-repository-scoped registry pull Secret.
+`PODIUM_MANAGED_DATABASE_URL`. This Secret is the source of private
+Site-to-Podium authentication; it is separate from enterprise IAM, LLM tokens,
+and the repository-scoped registry pull Secret.
 
 Image upload requires a registry adapter that can issue credentials restricted
 to one repository, inspect OCI manifests and layers, and issue matching pull

@@ -49,7 +49,7 @@ This document describes all external behaviors of the conductor service: website
 | Personal Access Token (PAT) | `Authorization: Bearer <token>` | 30 days after password, external-login, or approved device-login issuance | Account API (`/me`, `/services`), reverse-token issuance, client-token issuance, current PAT revocation |
 | Reverse Token | `Authorization: Bearer <token>` | Valid until replaced or the device is deleted | `/connect/v1`, `DELETE /api/conductor/devices/{device_id}` (device self-deletion) |
 | Client Token | `Authorization: Bearer <token>` | The earlier of one hour after issuance and the parent PAT expiry | Proxy paths for exactly one service |
-| Enterprise IAM Credential | `Authorization: Bearer ei_<credential-uuid>.<random>` | The configured expiry, or earlier revocation or IAM account disablement | Enterprise API operations allowed by the credential permissions for exactly one enterprise |
+| Enterprise IAM Credential | `Authorization: Bearer ei_<credential-uuid>.<random>` | The configured expiration time, unless the credential is revoked earlier or the IAM account is disabled | Enterprise API operations allowed by the credential permissions for exactly one enterprise |
 - Account APIs accept the credential types stated by their endpoint. Proxy requests with an `Authorization` header validate only a client token and never fall back to a Cookie or PAT. Proxy requests without that header may use the website Cookie.
 - Website users obtain only the session Cookie. Podium obtains a PAT from the device-code process, uses that PAT to register, and stores the returned reverse token for the tunnel. Native clients obtain a PAT from password or external App sign-in, list services with it, and request a separate client token for each service they open.
 - When a proxy request supplies an `Authorization` header and Site rejects that Bearer credential as expired, revoked, the wrong type, or otherwise invalid, the 401 response includes `WWW-Authenticate: Bearer realm="conductor-proxy"`. A request without an `Authorization` header uses website Cookie authentication and does not receive this marker when its website session is rejected. Native clients use the marker to distinguish Site authentication failure from a 401 returned by the proxied Podium API.
@@ -612,7 +612,7 @@ and reserved environment settings.
 | `GET /enterprises/{enterprise_id}/volumes` | `config:read` | Pagination | 200 list |
 | `PATCH /enterprises/{enterprise_id}/volumes/{volume_id}` | `config:write` | `enabled` | 200 Volume |
 
-The upload-create response is
+The image upload creation response is
 `{"upload":Upload,"registry_url":string,"repository":string,"username":string,"password":string}`.
 Credentials expire after one hour and apply only to
 `enterprise/{enterprise_id}/{upload_id}`. Push through the standard OCI
