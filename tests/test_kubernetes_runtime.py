@@ -201,23 +201,61 @@ async def test_terminated_deleting_pod_confirms_stop_before_finalizer_removal(mo
             "containerStatuses": [{"name": "podium", "state": {"terminated": {"exitCode": 0}}}]
         },
     }
-    removals: list[int] = []
+    patches: list[tuple[str, dict[str, object]]] = []
 
-    async def remove(
-        _declaration: RuntimeClusterDeclaration,
-        ordinal: int,
-        _pod: dict[str, object],
-    ) -> None:
-        removals.append(ordinal)
+    async def patch(path: str, body: dict[str, object]) -> dict[str, object]:
+        patches.append((path, body))
+        return body
 
-    monkeypatch.setattr(driver, "_remove_stop_confirmation_finalizer", remove)
+    monkeypatch.setattr(driver, "_patch", patch)
 
     observed = await driver._observe_instance(
         declaration, target, {"podium-1": pod}, "runtime-token"
     )
 
-    assert removals == [1]
+    assert patches == [
+        (
+            "/api/v1/namespaces/conductor-enterprise-bb28b9bb97324e0ba4b3/"
+            "configmaps/podium-stop-confirmations",
+            {"data": {"1": target.boot_id}},
+        ),
+        (
+            "/api/v1/namespaces/conductor-enterprise-bb28b9bb97324e0ba4b3/pods/podium-1",
+            {"metadata": {"finalizers": []}},
+        ),
+    ]
     assert observed.ready is False
+    assert observed.confirmed_stopped_boot_id == target.boot_id
+
+
+@pytest.mark.asyncio
+async def test_stored_stop_confirmation_is_reported_after_old_pod_disappears(monkeypatch) -> None:
+    driver = _driver()
+    target = RuntimeInstanceTarget(
+        "85fb83fe-a9d1-471e-841a-291ffb1980e8",
+        1,
+        "a90b1c4c-fcad-403e-8103-d239f00e5e33",
+        "3bc6359d-c001-4865-bbb9-e80a59935844",
+    )
+    declaration = dataclasses.replace(_declaration(), instances=(target,))
+
+    async def get(_path: str) -> dict[str, object]:
+        return {"data": {"1": target.boot_id}}
+
+    monkeypatch.setattr(driver, "_get", get)
+
+    confirmations = await driver._stop_confirmations(declaration)
+    observed = await driver._observe_instance(
+        declaration,
+        target,
+        {},
+        "runtime-token",
+        confirmations.get(target.ordinal),
+    )
+
+    assert confirmations == {1: target.boot_id}
+    assert observed.ready is False
+    assert observed.boot_id is None
     assert observed.confirmed_stopped_boot_id == target.boot_id
 
 

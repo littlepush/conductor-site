@@ -30,6 +30,7 @@ _FIELD_MANAGER = "conductor-site"
 _RUNTIME_PORT = 4099
 _BOOT_INFO_PORT = 4100
 _STOP_CONFIRMATION_FINALIZER = "conductor.pushlab.dev/runtime-stop-confirmation"
+_STOP_CONFIRMATIONS_CONFIG_MAP = "podium-stop-confirmations"
 
 
 class KubernetesRuntimeResourceDriver:
@@ -110,6 +111,7 @@ class KubernetesRuntimeResourceDriver:
         self, declaration: RuntimeClusterDeclaration, replicas: int
     ) -> RuntimeResourceObservation:
         token = await self._ensure_runtime_resources(declaration, replicas)
+        stop_confirmations = await self._stop_confirmations(declaration)
         query = urlencode({"labelSelector": self._cluster_label(declaration)})
         pod_list = await self._request(
             "GET", f"/api/v1/namespaces/{declaration.namespace}/pods?{query}"
@@ -124,7 +126,13 @@ class KubernetesRuntimeResourceDriver:
         }
         observations = await asyncio.gather(
             *(
-                self._observe_instance(declaration, target, by_name, token)
+                self._observe_instance(
+                    declaration,
+                    target,
+                    by_name,
+                    token,
+                    stop_confirmations.get(target.ordinal),
+                )
                 for target in declaration.instances
             )
         )
@@ -198,6 +206,7 @@ class KubernetesRuntimeResourceDriver:
                 },
             },
         )
+        await self._ensure_stop_confirmations_config_map(declaration)
         await self._ensure_object(
             f"/api/v1/namespaces/{declaration.namespace}/services",
             f"/api/v1/namespaces/{declaration.namespace}/services/podium",
@@ -271,14 +280,29 @@ class KubernetesRuntimeResourceDriver:
         target: RuntimeInstanceTarget,
         pods: dict[str, dict[str, object]],
         token: str,
+        durable_stopped_boot_id: str | None = None,
     ) -> RuntimeInstanceObservation:
+        confirmed_stopped_boot_id = (
+            target.boot_id
+            if target.boot_id is not None and durable_stopped_boot_id == target.boot_id
+            else None
+        )
         pod = pods.get(self._pod_name(target.ordinal))
         if pod is None:
-            return RuntimeInstanceObservation(target.ordinal, None, None, False)
+            return RuntimeInstanceObservation(
+                target.ordinal,
+                None,
+                None,
+                False,
+                confirmed_stopped_boot_id=confirmed_stopped_boot_id,
+            )
         metadata = self._metadata(pod)
         pod_uid = metadata.get("uid")
         pod_uid = str(pod_uid) if isinstance(pod_uid, str) else None
         if metadata.get("deletionTimestamp") is not None and self._podium_terminated(pod):
+            if target.boot_id is not None:
+                await self._record_stop_confirmation(declaration, target.ordinal, target.boot_id)
+                confirmed_stopped_boot_id = target.boot_id
             await self._remove_stop_confirmation_finalizer(declaration, target.ordinal, pod)
             return RuntimeInstanceObservation(
                 target.ordinal,
@@ -286,11 +310,10 @@ class KubernetesRuntimeResourceDriver:
                 pod_uid,
                 False,
                 "runtime_not_ready",
-                confirmed_stopped_boot_id=target.boot_id,
+                confirmed_stopped_boot_id=confirmed_stopped_boot_id,
             )
         await self._ensure_stop_confirmation_finalizer(declaration, target.ordinal, pod)
         boot_id = await self._boot_id(declaration, target.ordinal)
-        confirmed_stopped_boot_id = None
         if (
             target.boot_id is not None
             and boot_id is not None
@@ -369,6 +392,53 @@ class KubernetesRuntimeResourceDriver:
             return str(uuid.UUID(value)) if isinstance(value, str) else None
         except ValueError:
             return None
+
+    async def _ensure_stop_confirmations_config_map(
+        self, declaration: RuntimeClusterDeclaration
+    ) -> None:
+        path = self._stop_confirmations_path(declaration)
+        current = await self._get(path)
+        if current is None:
+            await self._create(
+                f"/api/v1/namespaces/{declaration.namespace}/configmaps",
+                {
+                    "apiVersion": "v1",
+                    "kind": "ConfigMap",
+                    "metadata": {
+                        "name": _STOP_CONFIRMATIONS_CONFIG_MAP,
+                        "labels": self._labels(declaration),
+                    },
+                    "data": {},
+                },
+            )
+            return
+        await self._patch(path, {"metadata": {"labels": self._labels(declaration)}})
+
+    async def _stop_confirmations(self, declaration: RuntimeClusterDeclaration) -> dict[int, str]:
+        config_map = await self._get(self._stop_confirmations_path(declaration))
+        if config_map is None:
+            return {}
+        data = config_map.get("data")
+        if not isinstance(data, dict):
+            return {}
+        confirmations: dict[int, str] = {}
+        for target in declaration.instances:
+            value = data.get(str(target.ordinal))
+            if not isinstance(value, str):
+                continue
+            try:
+                confirmations[target.ordinal] = str(uuid.UUID(value))
+            except ValueError:
+                continue
+        return confirmations
+
+    async def _record_stop_confirmation(
+        self, declaration: RuntimeClusterDeclaration, ordinal: int, boot_id: str
+    ) -> None:
+        await self._patch(
+            self._stop_confirmations_path(declaration),
+            {"data": {str(ordinal): boot_id}},
+        )
 
     async def _ensure_stop_confirmation_finalizer(
         self,
@@ -960,4 +1030,11 @@ http.server.ThreadingHTTPServer(("0.0.0.0", {_BOOT_INFO_PORT}), Handler).serve_f
         return (
             f"/api/v1/namespaces/{declaration.namespace}/pods/"
             f"{KubernetesRuntimeResourceDriver._pod_name(ordinal)}"
+        )
+
+    @staticmethod
+    def _stop_confirmations_path(declaration: RuntimeClusterDeclaration) -> str:
+        return (
+            f"/api/v1/namespaces/{declaration.namespace}/configmaps/"
+            f"{_STOP_CONFIRMATIONS_CONFIG_MAP}"
         )
