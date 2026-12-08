@@ -178,7 +178,7 @@ async def _owner(
 
 
 async def _actor(
-    request: web.Request, enterprise_id: str, required_permission: str
+    request: web.Request, enterprise_id: str, required_permission: str | None
 ) -> tuple[EnterpriseActor | None, web.Response | None]:
     user = await current_web_or_bearer_user(request)
     store = request.app[KEY_ENTERPRISE_STORE]
@@ -196,7 +196,7 @@ async def _actor(
     if str(credential["enterprise_id"]) != enterprise_id:
         return None, not_found("enterprise not found")
     permissions = frozenset(credential["permissions"])
-    if required_permission not in permissions:
+    if required_permission is not None and required_permission not in permissions:
         return None, forbidden("IAM account does not have the required permission")
     return (
         EnterpriseActor(
@@ -252,7 +252,7 @@ async def handle_get_enterprise(request: web.Request) -> web.Response:
     enterprise_id = _enterprise_id(request)
     if enterprise_id is None:
         return not_found("enterprise not found")
-    _principal, reject = await _actor(request, enterprise_id, "config:read")
+    _principal, reject = await _actor(request, enterprise_id, None)
     if reject is not None:
         return reject
     row = await request.app[KEY_ENTERPRISE_STORE].get_enterprise(enterprise_id)

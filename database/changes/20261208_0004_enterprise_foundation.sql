@@ -10,6 +10,22 @@ AS $$
     SELECT COUNT(*) = COUNT(DISTINCT value) FROM unnest(values_to_check) AS value
 $$;
 
+CREATE FUNCTION enterprise_models_are_valid(models_to_check TEXT[])
+RETURNS BOOLEAN
+LANGUAGE SQL
+IMMUTABLE
+STRICT
+AS $$
+    SELECT COALESCE(
+        bool_and(
+            length(model) BETWEEN 1 AND 200
+            AND model !~ '[[:cntrl:]]'
+        ),
+        false
+    )
+    FROM unnest(models_to_check) AS model
+$$;
+
 CREATE TABLE enterprises (
     id            UUID PRIMARY KEY,
     name          TEXT COLLATE "C" NOT NULL CHECK(length(name) BETWEEN 1 AND 80),
@@ -70,6 +86,7 @@ CREATE TABLE enterprise_llm_endpoints (
     models           TEXT[] NOT NULL CHECK(
         cardinality(models) BETWEEN 1 AND 100
         AND enterprise_text_array_is_unique(models)
+        AND enterprise_models_are_valid(models)
     ),
     encrypted_api_key BYTEA NOT NULL,
     revision         BIGINT NOT NULL DEFAULT 1 CHECK(revision > 0),
@@ -239,6 +256,7 @@ CREATE TABLE enterprise_runtime_instances (
     created_at                  TIMESTAMPTZ NOT NULL,
     updated_at                  TIMESTAMPTZ NOT NULL,
     UNIQUE(enterprise_id, id),
+    UNIQUE(enterprise_id, cluster_id, id),
     UNIQUE(cluster_id, ordinal),
     FOREIGN KEY(enterprise_id, cluster_id)
         REFERENCES enterprise_runtime_clusters(enterprise_id, id) ON DELETE RESTRICT
@@ -276,10 +294,10 @@ CREATE TABLE enterprise_agent_sessions (
     UNIQUE(ready_ticket),
     FOREIGN KEY(enterprise_id, cluster_id)
         REFERENCES enterprise_runtime_clusters(enterprise_id, id) ON DELETE RESTRICT,
-    FOREIGN KEY(enterprise_id, home_instance_id)
-        REFERENCES enterprise_runtime_instances(enterprise_id, id) ON DELETE RESTRICT,
-    FOREIGN KEY(enterprise_id, owner_instance_id)
-        REFERENCES enterprise_runtime_instances(enterprise_id, id) ON DELETE RESTRICT,
+    FOREIGN KEY(enterprise_id, cluster_id, home_instance_id)
+        REFERENCES enterprise_runtime_instances(enterprise_id, cluster_id, id) ON DELETE RESTRICT,
+    FOREIGN KEY(enterprise_id, cluster_id, owner_instance_id)
+        REFERENCES enterprise_runtime_instances(enterprise_id, cluster_id, id) ON DELETE RESTRICT,
     FOREIGN KEY(enterprise_id, endpoint_id)
         REFERENCES enterprise_llm_endpoints(enterprise_id, id) ON DELETE RESTRICT
 );

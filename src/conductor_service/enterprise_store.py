@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -25,6 +26,17 @@ class RequestKeyResult:
 
 
 @dataclass(frozen=True)
+class RequestResourceIds:
+    session_id: str | None = None
+    task_id: str | None = None
+    answer_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.session_id is None and self.task_id is None and self.answer_id is None:
+            raise ValueError("an idempotent request must create or reference a business resource")
+
+
+@dataclass(frozen=True)
 class EndpointSnapshot:
     value: dict[str, object]
     encrypted_api_key: bytes
@@ -40,6 +52,10 @@ def canonical_request_hash(value: object) -> bytes:
         separators=(",", ":"),
     )
     return hashlib.sha256(serialized.encode("utf-8")).digest()
+
+
+class _ConcurrentRequestKey(Exception):
+    pass
 
 
 class EnterpriseStore:
@@ -397,7 +413,7 @@ class EnterpriseStore:
             int(snapshot.value["revision"]),
         )
 
-    async def record_request_key(
+    async def execute_idempotent_request(
         self,
         *,
         enterprise_id: str,
@@ -405,56 +421,92 @@ class EnterpriseStore:
         parent_id: str,
         key: str,
         request_hash: bytes,
-        session_id: str | None = None,
-        task_id: str | None = None,
-        answer_id: str | None = None,
+        create_resource: Callable[[asyncpg.Connection], Awaitable[RequestResourceIds]],
     ) -> RequestKeyResult:
-        request_id = uuid.uuid4()
+        """Create a business resource and its request key in one database transaction.
+
+        The callback must use the supplied connection. A concurrent request-key
+        winner rolls back this callback's writes before returning the stored result.
+        """
         enterprise_uuid = uuid.UUID(enterprise_id)
-        now = datetime.now(UTC)
         async with self._db.pool.acquire() as connection, connection.transaction():
-            row = await connection.fetchrow(
-                "INSERT INTO enterprise_request_keys("
-                " enterprise_id, id, operation, parent_id, key, request_hash,"
-                " session_id, task_id, answer_id, created_at)"
-                " VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)"
-                " ON CONFLICT(enterprise_id, operation, parent_id, key) DO NOTHING"
-                " RETURNING id, request_hash, session_id, task_id, answer_id",
-                enterprise_uuid,
-                request_id,
-                operation,
-                parent_id,
-                key,
-                request_hash,
-                uuid.UUID(session_id) if session_id else None,
-                uuid.UUID(task_id) if task_id else None,
-                uuid.UUID(answer_id) if answer_id else None,
-                now,
+            row = await self._request_key_row(
+                connection, enterprise_uuid, operation, parent_id, key
             )
-            status = "created"
-            if row is None:
-                row = await connection.fetchrow(
-                    "SELECT id, request_hash, session_id, task_id, answer_id"
-                    " FROM enterprise_request_keys"
-                    " WHERE enterprise_id = $1 AND operation = $2 AND parent_id = $3 AND key = $4",
-                    enterprise_uuid,
-                    operation,
-                    parent_id,
-                    key,
+            if row is not None:
+                return self._request_key_result(row, request_hash)
+
+            try:
+                async with connection.transaction():
+                    resources = await create_resource(connection)
+                    request_id = uuid.uuid4()
+                    row = await connection.fetchrow(
+                        "INSERT INTO enterprise_request_keys("
+                        " enterprise_id, id, operation, parent_id, key, request_hash,"
+                        " session_id, task_id, answer_id, created_at)"
+                        " VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)"
+                        " ON CONFLICT(enterprise_id, operation, parent_id, key) DO NOTHING"
+                        " RETURNING id, request_hash, session_id, task_id, answer_id",
+                        enterprise_uuid,
+                        request_id,
+                        operation,
+                        parent_id,
+                        key,
+                        request_hash,
+                        uuid.UUID(resources.session_id) if resources.session_id else None,
+                        uuid.UUID(resources.task_id) if resources.task_id else None,
+                        uuid.UUID(resources.answer_id) if resources.answer_id else None,
+                        datetime.now(UTC),
+                    )
+                    if row is None:
+                        raise _ConcurrentRequestKey
+            except _ConcurrentRequestKey:
+                row = await self._request_key_row(
+                    connection, enterprise_uuid, operation, parent_id, key
                 )
                 assert row is not None
-                status = (
-                    "replayed"
-                    if hmac.compare_digest(bytes(row["request_hash"]), request_hash)
-                    else "conflict"
-                )
-            return RequestKeyResult(
-                status=status,
-                id=str(row["id"]),
-                session_id=str(row["session_id"]) if row["session_id"] else None,
-                task_id=str(row["task_id"]) if row["task_id"] else None,
-                answer_id=str(row["answer_id"]) if row["answer_id"] else None,
+                return self._request_key_result(row, request_hash)
+
+            assert row is not None
+            return self._request_key_result(row, request_hash, created=True)
+
+    @staticmethod
+    async def _request_key_row(
+        connection: asyncpg.Connection,
+        enterprise_id: uuid.UUID,
+        operation: str,
+        parent_id: str,
+        key: str,
+    ) -> asyncpg.Record | None:
+        return await connection.fetchrow(
+            "SELECT id, request_hash, session_id, task_id, answer_id"
+            " FROM enterprise_request_keys"
+            " WHERE enterprise_id = $1 AND operation = $2 AND parent_id = $3 AND key = $4",
+            enterprise_id,
+            operation,
+            parent_id,
+            key,
+        )
+
+    @staticmethod
+    def _request_key_result(
+        row: asyncpg.Record, request_hash: bytes, *, created: bool = False
+    ) -> RequestKeyResult:
+        if created:
+            status = "created"
+        else:
+            status = (
+                "replayed"
+                if hmac.compare_digest(bytes(row["request_hash"]), request_hash)
+                else "conflict"
             )
+        return RequestKeyResult(
+            status=status,
+            id=str(row["id"]),
+            session_id=str(row["session_id"]) if row["session_id"] else None,
+            task_id=str(row["task_id"]) if row["task_id"] else None,
+            answer_id=str(row["answer_id"]) if row["answer_id"] else None,
+        )
 
     def _require_cipher(self) -> EndpointCipher:
         if self._endpoint_cipher is None:

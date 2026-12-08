@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import hashlib
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -18,7 +19,7 @@ from tests.helpers import (
     register_user,
 )
 
-from conductor_service.enterprise_store import canonical_request_hash
+from conductor_service.enterprise_store import RequestResourceIds, canonical_request_hash
 from conductor_service.keys import KEY_CONFIG, KEY_DB, KEY_ENTERPRISE_STORE
 
 PREFIX = "/api/conductor/enterprise/v1"
@@ -65,14 +66,85 @@ async def _create_iam(
     return account["id"], credential["token"]
 
 
+async def _create_session_foundation(
+    client: TestClient, enterprise_id: str
+) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID]:
+    image_id = uuid.uuid4()
+    endpoint_id = uuid.uuid4()
+    cluster_id = uuid.uuid4()
+    now = datetime.now(UTC)
+    await client.app[KEY_DB].pool.execute(
+        "INSERT INTO enterprise_images("
+        " id, enterprise_id, base_image_id, name, reference, architecture,"
+        " runtime_contract_version, podium_version, baton_version, provider_versions,"
+        " enabled, created_at)"
+        " VALUES ($1, NULL, NULL, 'Official', $2, 'amd64', 1, '1.0', '1.0', $3, true, $4)",
+        image_id,
+        f"registry.example.test/runtime@sha256:{image_id.hex}",
+        json.dumps({"codex": "1.0", "opencode": "1.0"}),
+        now,
+    )
+    await client.app[KEY_DB].pool.execute(
+        "INSERT INTO enterprise_llm_endpoints("
+        " enterprise_id, id, name, provider, auth_mode, protocol, base_url, models,"
+        " encrypted_api_key, revision, enabled, created_at, updated_at)"
+        " VALUES ($1, $2, 'Endpoint', 'codex', 'token', 'openai_responses',"
+        " 'https://llm.example.test/v1', ARRAY['model-a'], $3, 1, true, $4, $4)",
+        uuid.UUID(enterprise_id),
+        endpoint_id,
+        b"encrypted-test-value",
+        now,
+    )
+    await client.app[KEY_DB].pool.execute(
+        "INSERT INTO enterprise_runtime_clusters("
+        " enterprise_id, id, image_id, replicas, desired_replicas, max_baton_processes,"
+        " shared_volume_id, state_storage, state, failure_code, created_at, updated_at)"
+        " VALUES ($1, $2, $3, 1, 1, 10, NULL, $4, 'ready', NULL, $5, $5)",
+        uuid.UUID(enterprise_id),
+        cluster_id,
+        image_id,
+        json.dumps({"mode": "enterprise_shared"}),
+        now,
+    )
+    return image_id, endpoint_id, cluster_id
+
+
+async def _insert_session(
+    connection: asyncpg.Connection,
+    *,
+    enterprise_id: str,
+    session_id: uuid.UUID,
+    cluster_id: uuid.UUID,
+    endpoint_id: uuid.UUID,
+    home_instance_id: uuid.UUID | None = None,
+    owner_instance_id: uuid.UUID | None = None,
+) -> None:
+    now = datetime.now(UTC)
+    await connection.execute(
+        "INSERT INTO enterprise_agent_sessions("
+        " enterprise_id, id, cluster_id, home_instance_id, owner_instance_id, provider, model,"
+        " endpoint_id, endpoint_revision, endpoint_snapshot, encrypted_api_key, workspace,"
+        " created_at, updated_at)"
+        " VALUES ($1, $2, $3, $4, $5, 'codex', 'model-a', $6, 1, $7, $8, $9, $10, $10)",
+        uuid.UUID(enterprise_id),
+        session_id,
+        cluster_id,
+        home_instance_id,
+        owner_instance_id,
+        endpoint_id,
+        json.dumps({"endpoint_id": str(endpoint_id), "revision": 1}),
+        b"encrypted-test-value",
+        json.dumps({"kind": "private"}),
+        now,
+    )
+
+
 @pytest.mark.asyncio
 async def test_iam_expiry_revocation_permissions_and_cross_enterprise_isolation(
     client: TestClient,
 ) -> None:
     enterprise_id, cookie = await _create_enterprise(client)
-    account_id, token = await _create_iam(
-        client, enterprise_id, cookie, ["config:read", "config:write"]
-    )
+    account_id, token = await _create_iam(client, enterprise_id, cookie, ["tasks:read"])
 
     response = await client.get(
         f"{PREFIX}/enterprises/{enterprise_id}", headers=bearer_headers(token)
@@ -229,27 +301,42 @@ async def test_endpoint_token_is_encrypted_snapshotted_and_never_returned(
 @pytest.mark.asyncio
 async def test_concurrent_request_keys_are_single_and_detect_conflicts(client: TestClient) -> None:
     enterprise_id, _cookie = await _create_enterprise(client)
+    _image_id, endpoint_id, cluster_id = await _create_session_foundation(client, enterprise_id)
     store = client.app[KEY_ENTERPRISE_STORE]
     request_hash = canonical_request_hash({"text": "same request", "model": "model-a"})
 
+    async def create_session(connection: asyncpg.Connection) -> RequestResourceIds:
+        session_id = uuid.uuid4()
+        await _insert_session(
+            connection,
+            enterprise_id=enterprise_id,
+            session_id=session_id,
+            cluster_id=cluster_id,
+            endpoint_id=endpoint_id,
+        )
+        return RequestResourceIds(session_id=str(session_id))
+
     first, second = await asyncio.gather(
-        store.record_request_key(
+        store.execute_idempotent_request(
             enterprise_id=enterprise_id,
             operation="create_session",
             parent_id="",
             key="same-key",
             request_hash=request_hash,
+            create_resource=create_session,
         ),
-        store.record_request_key(
+        store.execute_idempotent_request(
             enterprise_id=enterprise_id,
             operation="create_session",
             parent_id="",
             key="same-key",
             request_hash=request_hash,
+            create_resource=create_session,
         ),
     )
     assert {first.status, second.status} == {"created", "replayed"}
     assert first.id == second.id
+    assert first.session_id == second.session_id
     assert (
         await client.app[KEY_DB].pool.fetchval(
             "SELECT COUNT(*) FROM enterprise_request_keys WHERE enterprise_id = $1",
@@ -257,16 +344,76 @@ async def test_concurrent_request_keys_are_single_and_detect_conflicts(client: T
         )
         == 1
     )
+    assert (
+        await client.app[KEY_DB].pool.fetchval(
+            "SELECT COUNT(*) FROM enterprise_agent_sessions WHERE enterprise_id = $1",
+            uuid.UUID(enterprise_id),
+        )
+        == 1
+    )
 
-    conflict = await store.record_request_key(
+    async def must_not_create(_connection: asyncpg.Connection) -> RequestResourceIds:
+        raise AssertionError("an existing request key must be checked before creating a resource")
+
+    conflict = await store.execute_idempotent_request(
         enterprise_id=enterprise_id,
         operation="create_session",
         parent_id="",
         key="same-key",
         request_hash=canonical_request_hash({"text": "different request"}),
+        create_resource=must_not_create,
     )
     assert conflict.status == "conflict"
     assert conflict.id == first.id
+
+    async def fail_after_session_insert(connection: asyncpg.Connection) -> RequestResourceIds:
+        session_id = uuid.uuid4()
+        await _insert_session(
+            connection,
+            enterprise_id=enterprise_id,
+            session_id=session_id,
+            cluster_id=cluster_id,
+            endpoint_id=endpoint_id,
+        )
+        raise RuntimeError("simulated resource creation failure")
+
+    with pytest.raises(RuntimeError, match="simulated resource creation failure"):
+        await store.execute_idempotent_request(
+            enterprise_id=enterprise_id,
+            operation="create_session",
+            parent_id="",
+            key="failed-key",
+            request_hash=request_hash,
+            create_resource=fail_after_session_insert,
+        )
+    assert (
+        await client.app[KEY_DB].pool.fetchval(
+            "SELECT COUNT(*) FROM enterprise_agent_sessions WHERE enterprise_id = $1",
+            uuid.UUID(enterprise_id),
+        )
+        == 1
+    )
+    assert (
+        await client.app[KEY_DB].pool.fetchval(
+            "SELECT COUNT(*) FROM enterprise_request_keys"
+            " WHERE enterprise_id = $1 AND key = 'failed-key'",
+            uuid.UUID(enterprise_id),
+        )
+        == 0
+    )
+
+    async def no_resource(_connection: asyncpg.Connection) -> RequestResourceIds:
+        return RequestResourceIds()
+
+    with pytest.raises(ValueError, match="business resource"):
+        await store.execute_idempotent_request(
+            enterprise_id=enterprise_id,
+            operation="create_session",
+            parent_id="",
+            key="empty-key",
+            request_hash=request_hash,
+            create_resource=no_resource,
+        )
 
 
 @pytest.mark.asyncio
@@ -299,6 +446,28 @@ async def test_database_rejects_cross_enterprise_foreign_keys(client: TestClient
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("models", [[""], ["x" * 201], ["line\nbreak"]])
+async def test_database_rejects_invalid_endpoint_models(
+    client: TestClient, models: list[str]
+) -> None:
+    enterprise_id, _cookie = await _create_enterprise(client)
+    now = datetime.now(UTC)
+    with pytest.raises(asyncpg.CheckViolationError):
+        await client.app[KEY_DB].pool.execute(
+            "INSERT INTO enterprise_llm_endpoints("
+            " enterprise_id, id, name, provider, auth_mode, protocol, base_url, models,"
+            " encrypted_api_key, revision, enabled, created_at, updated_at)"
+            " VALUES ($1, $2, 'Invalid Model', 'codex', 'token', 'openai_responses',"
+            " 'https://llm.example.test/v1', $3, $4, 1, true, $5, $5)",
+            uuid.UUID(enterprise_id),
+            uuid.uuid4(),
+            models,
+            b"encrypted-test-value",
+            now,
+        )
+
+
+@pytest.mark.asyncio
 async def test_all_tenant_resource_references_use_composite_foreign_keys(
     client: TestClient,
 ) -> None:
@@ -309,26 +478,31 @@ async def test_all_tenant_resource_references_use_composite_foreign_keys(
     )
     definitions = {(row["table_name"], row["definition"]) for row in rows}
     expected = {
-        ("enterprise_iam_credentials", "iam_account_id"),
-        ("enterprise_image_uploads", "image_id"),
-        ("enterprise_runtime_clusters", "shared_volume_id"),
-        ("enterprise_runtime_instances", "cluster_id"),
-        ("enterprise_agent_sessions", "cluster_id"),
-        ("enterprise_agent_sessions", "home_instance_id"),
-        ("enterprise_agent_sessions", "owner_instance_id"),
-        ("enterprise_agent_sessions", "endpoint_id"),
-        ("enterprise_agent_sessions", "active_task_id"),
-        ("enterprise_agent_tasks", "session_id"),
-        ("enterprise_agent_tasks", "instance_id"),
-        ("enterprise_task_answers", "task_id"),
-        ("enterprise_request_keys", "session_id"),
-        ("enterprise_request_keys", "task_id"),
-        ("enterprise_request_keys", "answer_id"),
-        ("enterprise_scale_operations", "cluster_id"),
+        ("enterprise_iam_credentials", "enterprise_id, iam_account_id"),
+        ("enterprise_image_uploads", "enterprise_id, image_id"),
+        ("enterprise_runtime_clusters", "enterprise_id, shared_volume_id"),
+        ("enterprise_runtime_instances", "enterprise_id, cluster_id"),
+        ("enterprise_agent_sessions", "enterprise_id, cluster_id"),
+        (
+            "enterprise_agent_sessions",
+            "enterprise_id, cluster_id, home_instance_id",
+        ),
+        (
+            "enterprise_agent_sessions",
+            "enterprise_id, cluster_id, owner_instance_id",
+        ),
+        ("enterprise_agent_sessions", "enterprise_id, endpoint_id"),
+        ("enterprise_agent_sessions", "enterprise_id, active_task_id"),
+        ("enterprise_agent_tasks", "enterprise_id, session_id"),
+        ("enterprise_agent_tasks", "enterprise_id, instance_id"),
+        ("enterprise_task_answers", "enterprise_id, task_id"),
+        ("enterprise_request_keys", "enterprise_id, session_id"),
+        ("enterprise_request_keys", "enterprise_id, task_id"),
+        ("enterprise_request_keys", "enterprise_id, answer_id"),
+        ("enterprise_scale_operations", "enterprise_id, cluster_id"),
     }
-    for table_name, column_name in expected:
+    for table_name, column_names in expected:
         assert any(
-            table == table_name
-            and definition.startswith(f"FOREIGN KEY (enterprise_id, {column_name}")
+            table == table_name and definition.startswith(f"FOREIGN KEY ({column_names}")
             for table, definition in definitions
-        ), (table_name, column_name)
+        ), (table_name, column_names)
