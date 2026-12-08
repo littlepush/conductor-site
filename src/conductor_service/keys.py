@@ -11,6 +11,7 @@ from aiohttp import web
 
 from conductor_service.config import Config
 from conductor_service.db import Database
+from conductor_service.enterprise_scheduler import EnterpriseScheduler
 from conductor_service.enterprise_store import EnterpriseStore
 from conductor_service.presence import ServicePresence
 from conductor_service.ratelimit import RateLimiter
@@ -22,3 +23,4 @@ KEY_RATE_LIMITER = web.AppKey("rate_limiter", RateLimiter)
 KEY_PRESENCE = web.AppKey("presence", ServicePresence)
 KEY_DB = web.AppKey("database", Database)
 KEY_ENTERPRISE_STORE = web.AppKey("enterprise_store", EnterpriseStore)
+KEY_ENTERPRISE_SCHEDULER = web.AppKey("enterprise_scheduler", EnterpriseScheduler)

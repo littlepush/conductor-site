@@ -26,12 +26,14 @@ from conductor_service.access import (
 from conductor_service.api import register_api_routes
 from conductor_service.config import Config, same_origin
 from conductor_service.db import Database
+from conductor_service.enterprise_scheduler import EnterpriseScheduler
 from conductor_service.enterprise_security import EndpointCipher
 from conductor_service.enterprise_store import EnterpriseStore
 from conductor_service.errors import error_code_for_status, error_response
 from conductor_service.keys import (
     KEY_CONFIG,
     KEY_DB,
+    KEY_ENTERPRISE_SCHEDULER,
     KEY_ENTERPRISE_STORE,
     KEY_PRESENCE,
     KEY_RATE_LIMITER,
@@ -130,6 +132,7 @@ async def _persistence(app: web.Application) -> AsyncIterator[None]:
     endpoint_encryption = app[KEY_CONFIG].endpoint_encryption
     endpoint_cipher = EndpointCipher(endpoint_encryption) if endpoint_encryption else None
     app[KEY_ENTERPRISE_STORE] = EnterpriseStore(database, endpoint_cipher)
+    app[KEY_ENTERPRISE_SCHEDULER] = EnterpriseScheduler(database)
     app[KEY_RATE_LIMITER] = RateLimiter(store)
     try:
         yield
