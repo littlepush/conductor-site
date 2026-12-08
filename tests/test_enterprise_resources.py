@@ -17,7 +17,7 @@ from conductor_service.enterprise_resources import (
     RuntimeResourceObservation,
     StorageObservation,
 )
-from conductor_service.keys import KEY_DB, KEY_ENTERPRISE_RESOURCES
+from conductor_service.keys import KEY_DB, KEY_ENTERPRISE_DELIVERY, KEY_ENTERPRISE_RESOURCES
 from conductor_service.kubernetes_runtime import KubernetesRuntimeResourceDriver
 from conductor_service.server import create_app
 from helpers import cookie_origin_headers, register_user
@@ -170,6 +170,8 @@ async def test_runtime_configuration_installs_in_cluster_driver(service_config: 
     ) as client:
         resources = client.app[KEY_ENTERPRISE_RESOURCES]
         assert isinstance(resources.driver, KubernetesRuntimeResourceDriver)
+        delivery = client.app[KEY_ENTERPRISE_DELIVERY]
+        assert delivery._resolve_instance == resources.driver.resolve_managed_instance
 
 
 @pytest.mark.asyncio

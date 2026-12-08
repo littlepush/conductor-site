@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from conductor_service.config import EnterpriseRuntimeConfig
 from conductor_service.enterprise_artifacts import RegistryCredentials
 from conductor_service.enterprise_resources import (
     ResourceReconcileError,
@@ -53,10 +54,54 @@ def _driver() -> KubernetesRuntimeResourceDriver:
     )
 
 
+def _runtime_config() -> EnterpriseRuntimeConfig:
+    return EnterpriseRuntimeConfig(
+        default_image_id="fc6edba7-409a-4c8d-bd7a-62143ba07ce4",
+        namespace_prefix="conductor-enterprise",
+        storage_class="rwx-storage",
+        storage_size_gib=20,
+        cpu_request_millicores=500,
+        cpu_limit_millicores=1000,
+        memory_request_mib=512,
+        memory_limit_mib=1024,
+    )
+
+
 class PullRegistry:
     async def issue_pull_credentials(self, repository: str) -> RegistryCredentials:
         assert repository == "runtime"
         return RegistryCredentials("https://registry.example.test", "pull-user", "pull-pass")
+
+
+@pytest.mark.asyncio
+async def test_managed_instance_resolves_to_stable_pod_address(monkeypatch) -> None:
+    driver = KubernetesRuntimeResourceDriver(
+        "postgresql://runtime@database.example.test/podium",
+        api_url="https://kubernetes.example.test",
+        token_path=Path("/not-used/token"),
+        ca_path=Path("/not-used/ca"),
+        site_namespace_path=Path("/not-used/namespace"),
+        runtime_config=_runtime_config(),
+    )
+    instance_id = "3b929ccb-f6f5-4be7-9f2c-ea64ed3a625a"
+
+    async def get(path: str) -> dict[str, object] | None:
+        if path.endswith("/configmaps/podium-instances"):
+            return {"data": {"0": instance_id}}
+        if path.endswith("/secrets/podium-runtime"):
+            return {"data": {"managed-token": base64.b64encode(b"managed-token").decode()}}
+        return None
+
+    monkeypatch.setattr(driver, "_get", get)
+    connection = await driver.resolve_managed_instance(
+        "ce92a299-9fb2-4ad0-a3ec-011ae85459ae", instance_id
+    )
+
+    assert connection is not None
+    assert connection.base_url == (
+        "http://podium-0.podium.conductor-enterprise-ce92a2999fb24ad0a3ec.svc:4099"
+    )
+    assert connection.token == "managed-token"
 
 
 @pytest.mark.asyncio

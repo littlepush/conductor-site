@@ -293,12 +293,14 @@ and the repository-scoped registry pull Secret.
 
 Image upload requires a registry adapter that can issue credentials restricted
 to one repository, inspect OCI manifests and layers, and issue matching pull
-credentials. Managed task delivery also requires an instance resolver that
-returns the private Podium address and credential for the selected instance.
-The command-line `serve` entry point does not configure either external adapter;
-deployments that offer those APIs must provide both integrations when creating
-the application. Without a registry adapter, official images remain available
-but image-upload requests return `image_upload_unavailable`.
+credentials. When enterprise runtime configuration is present, the default
+Kubernetes runtime driver resolves the private Podium address and credential
+for each selected instance and the command-line service runs task delivery.
+The programmatic `serve` entry point also accepts an explicit instance resolver,
+runtime resource driver, and registry adapter. A deployment that offers image
+upload must provide a registry adapter whose repository-scoped credential
+service has been verified. Without that adapter, official images remain
+available but image-upload requests return `image_upload_unavailable`.
 
 Use the enterprise API in this order: create an enterprise, create an IAM
 account and its credential, configure an LLM endpoint, select an official image

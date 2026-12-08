@@ -14,11 +14,14 @@ from urllib.parse import urlencode, urlsplit
 
 import aiohttp
 
+from conductor_service.config import EnterpriseRuntimeConfig
 from conductor_service.enterprise_artifacts import (
     RegistryAdapter,
     RegistryCredentials,
     VolumeObservation,
+    enterprise_namespace,
 )
+from conductor_service.enterprise_delivery import ManagedInstanceConnection
 from conductor_service.enterprise_resources import (
     ResourceReconcileError,
     RuntimeClusterDeclaration,
@@ -51,6 +54,7 @@ class KubernetesRuntimeResourceDriver:
         site_namespace_path: Path = _SERVICE_ACCOUNT_NAMESPACE,
         session: aiohttp.ClientSession | None = None,
         registry_adapter: RegistryAdapter | None = None,
+        runtime_config: EnterpriseRuntimeConfig | None = None,
     ) -> None:
         self._database_url = database_url
         self._api_url = api_url or self._default_api_url()
@@ -60,11 +64,54 @@ class KubernetesRuntimeResourceDriver:
         self._session = session
         self._owns_session = session is None
         self._registry_adapter = registry_adapter
+        self._runtime_config = runtime_config
 
     async def close(self) -> None:
         if self._owns_session and self._session is not None:
             await self._session.close()
             self._session = None
+
+    async def resolve_managed_instance(
+        self, enterprise_id: str, instance_id: str
+    ) -> ManagedInstanceConnection | None:
+        """Resolve one managed instance through its Kubernetes ConfigMap and Secret."""
+
+        if self._runtime_config is None:
+            return None
+        try:
+            canonical_enterprise_id = str(uuid.UUID(enterprise_id))
+            canonical_instance_id = str(uuid.UUID(instance_id))
+        except (ValueError, TypeError):
+            return None
+        namespace = enterprise_namespace(self._runtime_config, canonical_enterprise_id)
+        mapping = await self._get(f"/api/v1/namespaces/{namespace}/configmaps/podium-instances")
+        if mapping is None:
+            return None
+        data = mapping.get("data")
+        if not isinstance(data, dict):
+            raise ResourceReconcileError(
+                "invalid_resource_spec",
+                "the instance ConfigMap has no valid data",
+                permanent=True,
+            )
+        ordinal = next(
+            (
+                int(key)
+                for key, value in data.items()
+                if isinstance(key, str)
+                and key.isdigit()
+                and 0 <= int(key) < 100
+                and value == canonical_instance_id
+            ),
+            None,
+        )
+        if ordinal is None:
+            return None
+        token = await self._runtime_token_for_namespace(namespace)
+        return ManagedInstanceConnection(
+            base_url=f"http://{self._pod_name(ordinal)}.podium.{namespace}.svc:{_RUNTIME_PORT}",
+            token=token,
+        )
 
     async def ensure_storage(self, declaration: RuntimeClusterDeclaration) -> StorageObservation:
         await self._ensure_namespace(declaration)
@@ -338,9 +385,10 @@ class KubernetesRuntimeResourceDriver:
         return token
 
     async def _runtime_token(self, declaration: RuntimeClusterDeclaration) -> str:
-        secret = await self._get(
-            f"/api/v1/namespaces/{declaration.namespace}/secrets/podium-runtime"
-        )
+        return await self._runtime_token_for_namespace(declaration.namespace)
+
+    async def _runtime_token_for_namespace(self, namespace: str) -> str:
+        secret = await self._get(f"/api/v1/namespaces/{namespace}/secrets/podium-runtime")
         if secret is None:
             raise ResourceReconcileError(
                 "resource_temporarily_unavailable", "the runtime Secret does not exist"

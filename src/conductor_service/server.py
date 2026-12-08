@@ -157,6 +157,16 @@ async def _persistence(app: web.Application) -> AsyncIterator[None]:
     app[KEY_ENTERPRISE_SCHEDULER] = enterprise_scheduler
     managed_client = ManagedPodiumClient()
     configured_resolver = app[_KEY_MANAGED_INSTANCE_RESOLVER]
+    runtime_config = app[KEY_CONFIG].enterprise_runtime
+    resource_driver = app[_KEY_RUNTIME_RESOURCE_DRIVER]
+    if runtime_config is not None and resource_driver is None:
+        default_driver = KubernetesRuntimeResourceDriver(
+            app[KEY_CONFIG].database_url,
+            registry_adapter=app[_KEY_REGISTRY_ADAPTER],
+            runtime_config=runtime_config,
+        )
+        resource_driver = default_driver
+        configured_resolver = configured_resolver or default_driver.resolve_managed_instance
 
     async def unavailable_resolver(
         _enterprise_id: str, _instance_id: str
@@ -181,14 +191,8 @@ async def _persistence(app: web.Application) -> AsyncIterator[None]:
     )
     enterprise_resources = None
     enterprise_artifacts = None
-    runtime_config = app[KEY_CONFIG].enterprise_runtime
-    resource_driver = app[_KEY_RUNTIME_RESOURCE_DRIVER]
     if runtime_config is not None:
-        if resource_driver is None:
-            resource_driver = KubernetesRuntimeResourceDriver(
-                app[KEY_CONFIG].database_url,
-                registry_adapter=app[_KEY_REGISTRY_ADAPTER],
-            )
+        assert resource_driver is not None
         enterprise_resources = EnterpriseResources(
             database, enterprise_scheduler, runtime_config, resource_driver
         )
@@ -279,9 +283,21 @@ async def serve(
     presence: ServicePresence | None = None,
     *,
     ready: asyncio.Event | None = None,
+    resolve_managed_instance: ManagedInstanceResolver | None = None,
+    runtime_resource_driver: RuntimeResourceDriver | None = None,
+    registry_adapter: RegistryAdapter | None = None,
 ) -> None:
     """Run the service until cancelled and set ``ready`` after the listener opens."""
-    runner = web.AppRunner(create_app(config, presence), access_log=None)
+    runner = web.AppRunner(
+        create_app(
+            config,
+            presence,
+            resolve_managed_instance=resolve_managed_instance,
+            runtime_resource_driver=runtime_resource_driver,
+            registry_adapter=registry_adapter,
+        ),
+        access_log=None,
+    )
     await runner.setup()
     try:
         site = web.TCPSite(runner, host=config.host, port=config.port)
