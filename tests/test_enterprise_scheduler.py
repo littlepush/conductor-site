@@ -9,10 +9,13 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from aiohttp.test_utils import TestClient
+from aiohttp.test_utils import TestClient, TestServer
 
+from conductor_service.config import Config
+from conductor_service.db import Database
 from conductor_service.enterprise_scheduler import EnterpriseScheduler
 from conductor_service.keys import KEY_DB, KEY_ENTERPRISE_SCHEDULER
+from conductor_service.server import create_app
 
 
 @dataclass(frozen=True)
@@ -111,19 +114,29 @@ async def _create_session(
     context: SchedulerContext,
     *,
     home_instance_id: uuid.UUID | None = None,
+    owner_instance_id: uuid.UUID | None = None,
+    owner_boot_id: uuid.UUID | None = None,
+    checkpoint_generation: uuid.UUID | None = None,
+    checkpoint_manifest_sha256: str | None = None,
 ) -> uuid.UUID:
     session_id = uuid.uuid4()
     now = datetime.now(UTC)
     await client.app[KEY_DB].pool.execute(
         "INSERT INTO enterprise_agent_sessions("
-        " enterprise_id, id, cluster_id, home_instance_id, provider, model, endpoint_id,"
+        " enterprise_id, id, cluster_id, home_instance_id, owner_instance_id, owner_boot_id,"
+        " checkpoint_generation, checkpoint_manifest_sha256, provider, model, endpoint_id,"
         " endpoint_revision, endpoint_snapshot, encrypted_api_key, workspace,"
         " created_at, updated_at)"
-        " VALUES ($1, $2, $3, $4, 'codex', 'model-a', $5, 1, $6, $7, $8, $9, $9)",
+        " VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'codex', 'model-a', $9, 1, $10, $11,"
+        " $12, $13, $13)",
         context.enterprise_id,
         session_id,
         context.cluster_id,
         home_instance_id,
+        owner_instance_id,
+        owner_boot_id,
+        checkpoint_generation,
+        checkpoint_manifest_sha256,
         context.endpoint_id,
         json.dumps({"endpoint_id": str(context.endpoint_id), "revision": 1}),
         b"encrypted-test-value",
@@ -156,6 +169,47 @@ async def _enqueue(
     return task_id, queued.session_seq
 
 
+async def _accept_task(
+    database: Database,
+    task_id: uuid.UUID,
+    *,
+    boot_id: str,
+    ever_spawned: bool = False,
+) -> None:
+    await database.pool.execute(
+        "UPDATE enterprise_agent_tasks"
+        " SET state = 'accepted', accepted_boot_id = $2, ever_spawned = $3"
+        " WHERE id = $1",
+        task_id,
+        uuid.UUID(boot_id),
+        ever_spawned,
+    )
+
+
+async def _insert_execution_history(
+    database: Database, context: SchedulerContext, session_id: uuid.UUID
+) -> None:
+    task_id = uuid.uuid4()
+    now = datetime.now(UTC)
+    await database.pool.execute(
+        "INSERT INTO enterprise_agent_tasks("
+        " enterprise_id, id, session_id, session_seq, created_by_kind, created_by_id,"
+        " request_body, request_hash, state, ever_spawned, processes_reaped, deadline_at,"
+        " created_at, updated_at, finished_at)"
+        " VALUES ($1, $2, $3, 1, 'iam', $4, $5, $6, 'completed', true, true, $7, $7, $7, $7)",
+        context.enterprise_id,
+        task_id,
+        session_id,
+        str(uuid.uuid4()),
+        json.dumps({"text": "completed"}),
+        task_id.bytes + task_id.bytes,
+        now,
+    )
+    await database.pool.execute(
+        "UPDATE enterprise_agent_sessions SET next_seq = 2 WHERE id = $1", session_id
+    )
+
+
 @pytest.mark.asyncio
 async def test_session_fifo_and_ready_ticket_fairness(client: TestClient) -> None:
     context = await _create_context(client, instance_count=1, capacity=1)
@@ -173,22 +227,25 @@ async def test_session_fifo_and_ready_ticket_fairness(client: TestClient) -> Non
 
     first = await scheduler.reserve_ready_turns(str(context.enterprise_id), datetime.now(UTC))
     assert [item.task_id for item in first] == [str(first_task)]
-    assert not await scheduler.finish_reserved_task(
+    await _accept_task(client.app[KEY_DB], first_task, boot_id=first[0].boot_id)
+    assert not await scheduler.finish_confirmed_task(
         enterprise_id=str(context.enterprise_id),
         task_id=str(first_task),
         instance_id=first[0].instance_id,
         boot_id=str(uuid.uuid4()),
         owner_epoch=first[0].owner_epoch,
         state="completed",
+        processes_reaped=True,
         now=datetime.now(UTC),
     )
-    assert await scheduler.finish_reserved_task(
+    assert await scheduler.finish_confirmed_task(
         enterprise_id=str(context.enterprise_id),
         task_id=str(first_task),
         instance_id=first[0].instance_id,
         boot_id=first[0].boot_id,
         owner_epoch=first[0].owner_epoch,
         state="completed",
+        processes_reaped=True,
         now=datetime.now(UTC),
     )
 
@@ -201,13 +258,15 @@ async def test_session_fifo_and_ready_ticket_fairness(client: TestClient) -> Non
 
     second = await scheduler.reserve_ready_turns(str(context.enterprise_id), datetime.now(UTC))
     assert [item.task_id for item in second] == [str(second_task)]
-    assert await scheduler.finish_reserved_task(
+    await _accept_task(client.app[KEY_DB], second_task, boot_id=second[0].boot_id)
+    assert await scheduler.finish_confirmed_task(
         enterprise_id=str(context.enterprise_id),
         task_id=str(second_task),
         instance_id=second[0].instance_id,
         boot_id=second[0].boot_id,
         owner_epoch=second[0].owner_epoch,
         state="completed",
+        processes_reaped=True,
         now=datetime.now(UTC),
     )
     third = await scheduler.reserve_ready_turns(str(context.enterprise_id), datetime.now(UTC))
@@ -270,6 +329,163 @@ async def test_full_home_instance_does_not_move_session_or_stop_other_sessions(
         )
         == "queued"
     )
+
+
+@pytest.mark.asyncio
+async def test_owner_transfer_requires_checkpoint_and_confirmed_old_boot(
+    client: TestClient,
+) -> None:
+    context = await _create_context(client, instance_count=2, capacity=10)
+    database = client.app[KEY_DB]
+    scheduler = client.app[KEY_ENTERPRISE_SCHEDULER]
+    boots = {
+        row["id"]: row["boot_id"]
+        for row in await database.pool.fetch(
+            "SELECT id, boot_id FROM enterprise_runtime_instances WHERE cluster_id = $1",
+            context.cluster_id,
+        )
+    }
+    deadline = datetime.now(UTC) + timedelta(hours=1)
+
+    transferable = await _create_session(
+        client,
+        context,
+        home_instance_id=context.instance_ids[0],
+        owner_instance_id=context.instance_ids[0],
+        owner_boot_id=boots[context.instance_ids[0]],
+        checkpoint_generation=uuid.uuid4(),
+        checkpoint_manifest_sha256="a" * 64,
+    )
+    await _insert_execution_history(database, context, transferable)
+    transferable_task, _ = await _enqueue(scheduler, context, transferable, deadline_at=deadline)
+    await database.pool.execute(
+        "UPDATE enterprise_runtime_instances SET admission_state = 'draining' WHERE id = $1",
+        context.instance_ids[0],
+    )
+    transferred = await scheduler.reserve_ready_turns(str(context.enterprise_id), datetime.now(UTC))
+    assert [item.task_id for item in transferred] == [str(transferable_task)]
+    assert transferred[0].instance_id == str(context.instance_ids[1])
+
+    missing_checkpoint = await _create_session(
+        client,
+        context,
+        home_instance_id=context.instance_ids[0],
+        owner_instance_id=context.instance_ids[0],
+        owner_boot_id=boots[context.instance_ids[0]],
+    )
+    await _insert_execution_history(database, context, missing_checkpoint)
+    missing_task, _ = await _enqueue(scheduler, context, missing_checkpoint, deadline_at=deadline)
+    assert await scheduler.reserve_ready_turns(str(context.enterprise_id), datetime.now(UTC)) == []
+    assert (
+        await database.pool.fetchval(
+            "SELECT state FROM enterprise_agent_tasks WHERE id = $1", missing_task
+        )
+        == "queued"
+    )
+
+    stopped_session = await _create_session(
+        client,
+        context,
+        home_instance_id=context.instance_ids[0],
+        owner_instance_id=context.instance_ids[0],
+        owner_boot_id=boots[context.instance_ids[0]],
+        checkpoint_generation=uuid.uuid4(),
+        checkpoint_manifest_sha256="d" * 64,
+    )
+    await _insert_execution_history(database, context, stopped_session)
+    stopped_task, _ = await _enqueue(scheduler, context, stopped_session, deadline_at=deadline)
+    await database.pool.execute(
+        "UPDATE enterprise_runtime_instances"
+        " SET admission_state = 'stopped', boot_id = NULL, state = 'unavailable' WHERE id = $1",
+        context.instance_ids[0],
+    )
+    stopped = await scheduler.reserve_ready_turns(str(context.enterprise_id), datetime.now(UTC))
+    assert [item.task_id for item in stopped] == [str(stopped_task)]
+    assert stopped[0].instance_id == str(context.instance_ids[1])
+
+    old_boot = boots[context.instance_ids[1]]
+    restarted_session = await _create_session(
+        client,
+        context,
+        home_instance_id=context.instance_ids[1],
+        owner_instance_id=context.instance_ids[1],
+        owner_boot_id=old_boot,
+        checkpoint_generation=uuid.uuid4(),
+        checkpoint_manifest_sha256="b" * 64,
+    )
+    await _insert_execution_history(database, context, restarted_session)
+    restarted_task, _ = await _enqueue(scheduler, context, restarted_session, deadline_at=deadline)
+    new_boot = uuid.uuid4()
+    await database.pool.execute(
+        "UPDATE enterprise_runtime_instances SET boot_id = $2 WHERE id = $1",
+        context.instance_ids[1],
+        new_boot,
+    )
+    assert await scheduler.reserve_ready_turns(str(context.enterprise_id), datetime.now(UTC)) == []
+    assert await scheduler.confirm_session_owner_stopped(
+        enterprise_id=str(context.enterprise_id),
+        session_id=str(restarted_session),
+        instance_id=str(context.instance_ids[1]),
+        boot_id=str(old_boot),
+        now=datetime.now(UTC),
+    )
+    restarted = await scheduler.reserve_ready_turns(str(context.enterprise_id), datetime.now(UTC))
+    assert [item.task_id for item in restarted] == [str(restarted_task)]
+    assert restarted[0].boot_id == str(new_boot)
+
+
+@pytest.mark.asyncio
+async def test_terminal_release_requires_acceptance_cleanup_and_checkpoint(
+    client: TestClient,
+) -> None:
+    context = await _create_context(client, instance_count=1, capacity=1)
+    database = client.app[KEY_DB]
+    scheduler = client.app[KEY_ENTERPRISE_SCHEDULER]
+    session_id = await _create_session(client, context)
+    task_id, _ = await _enqueue(
+        scheduler,
+        context,
+        session_id,
+        deadline_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+    reservation = (
+        await scheduler.reserve_ready_turns(str(context.enterprise_id), datetime.now(UTC))
+    )[0]
+    common = {
+        "enterprise_id": str(context.enterprise_id),
+        "task_id": str(task_id),
+        "instance_id": reservation.instance_id,
+        "boot_id": reservation.boot_id,
+        "owner_epoch": reservation.owner_epoch,
+        "state": "completed",
+        "now": datetime.now(UTC),
+    }
+    assert not await scheduler.finish_confirmed_task(**common, processes_reaped=True)
+    await _accept_task(database, task_id, boot_id=reservation.boot_id, ever_spawned=True)
+    assert not await scheduler.finish_confirmed_task(**common, processes_reaped=False)
+    assert not await scheduler.finish_confirmed_task(**common, processes_reaped=True)
+
+    checkpoint_generation = uuid.uuid4()
+    assert await scheduler.finish_confirmed_task(
+        **common,
+        processes_reaped=True,
+        checkpoint_generation=str(checkpoint_generation),
+        checkpoint_manifest_sha256="c" * 64,
+        checkpoint_bindings=[{"provider": "codex", "conversation": "conversation-1"}],
+    )
+    task = await database.pool.fetchrow(
+        "SELECT state, admitted, processes_reaped FROM enterprise_agent_tasks WHERE id = $1",
+        task_id,
+    )
+    session = await database.pool.fetchrow(
+        "SELECT active_task_id, checkpoint_generation, checkpoint_manifest_sha256"
+        " FROM enterprise_agent_sessions WHERE id = $1",
+        session_id,
+    )
+    assert tuple(task) == ("completed", False, True)
+    assert session["active_task_id"] is None
+    assert session["checkpoint_generation"] == checkpoint_generation
+    assert session["checkpoint_manifest_sha256"] == "c" * 64
 
 
 @pytest.mark.asyncio
@@ -361,3 +577,35 @@ async def test_five_instances_reserve_fifty_turns_once_across_schedulers(
         )
         == 1
     )
+
+
+@pytest.mark.asyncio
+async def test_application_runs_periodic_deadline_and_admission_checks(
+    service_config: Config,
+) -> None:
+    async with TestClient(TestServer(create_app(service_config))) as client:
+        context = await _create_context(client, instance_count=1, capacity=1)
+        scheduler = client.app[KEY_ENTERPRISE_SCHEDULER]
+        expired_session = await _create_session(client, context)
+        ready_session = await _create_session(client, context)
+        now = datetime.now(UTC)
+        expired_task, _ = await _enqueue(
+            scheduler, context, expired_session, deadline_at=now - timedelta(seconds=1)
+        )
+        ready_task, _ = await _enqueue(
+            scheduler, context, ready_session, deadline_at=now + timedelta(hours=1)
+        )
+
+        end_at = asyncio.get_running_loop().time() + 3
+        states: dict[uuid.UUID, str] = {}
+        while asyncio.get_running_loop().time() < end_at:
+            rows = await client.app[KEY_DB].pool.fetch(
+                "SELECT id, state FROM enterprise_agent_tasks WHERE id = ANY($1::uuid[])",
+                [expired_task, ready_task],
+            )
+            states = {row["id"]: row["state"] for row in rows}
+            if states.get(expired_task) == "timed_out" and states.get(ready_task) == "dispatching":
+                break
+            await asyncio.sleep(0.05)
+        assert states[expired_task] == "timed_out"
+        assert states[ready_task] == "dispatching"

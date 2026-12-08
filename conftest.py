@@ -162,5 +162,7 @@ async def service_config(database_url: str) -> Config:
 @pytest_asyncio.fixture
 async def client(service_config: Config) -> AsyncIterator[TestClient]:
     """Run the real application with PostgreSQL and all request middleware."""
-    async with TestClient(TestServer(create_app(service_config))) as test_client:
+    async with TestClient(
+        TestServer(create_app(service_config, start_enterprise_scheduler=False))
+    ) as test_client:
         yield test_client

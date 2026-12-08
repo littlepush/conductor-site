@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import AsyncIterator
+from contextlib import suppress
 
 from aiohttp import web
 
@@ -53,6 +54,7 @@ _API_SCOPE = "/api/conductor/"
 _ENTERPRISE_API_SCOPE = "/api/conductor/enterprise/v1/"
 _SERVICE_PREFIX = "/p/"
 _STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "DELETE", "PATCH"})
+_KEY_START_ENTERPRISE_SCHEDULER = web.AppKey("start_enterprise_scheduler", bool)
 
 
 @web.middleware
@@ -132,16 +134,31 @@ async def _persistence(app: web.Application) -> AsyncIterator[None]:
     endpoint_encryption = app[KEY_CONFIG].endpoint_encryption
     endpoint_cipher = EndpointCipher(endpoint_encryption) if endpoint_encryption else None
     app[KEY_ENTERPRISE_STORE] = EnterpriseStore(database, endpoint_cipher)
-    app[KEY_ENTERPRISE_SCHEDULER] = EnterpriseScheduler(database)
+    enterprise_scheduler = EnterpriseScheduler(database)
+    app[KEY_ENTERPRISE_SCHEDULER] = enterprise_scheduler
     app[KEY_RATE_LIMITER] = RateLimiter(store)
+    scheduler_task = None
+    if app[_KEY_START_ENTERPRISE_SCHEDULER]:
+        scheduler_task = asyncio.create_task(
+            enterprise_scheduler.run(), name="enterprise-task-scheduler"
+        )
     try:
         yield
     finally:
+        if scheduler_task is not None:
+            scheduler_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await scheduler_task
         await app[KEY_CLIENT_FLOWS].close()
         await database.close()
 
 
-def create_app(config: Config, presence: ServicePresence | None = None) -> web.Application:
+def create_app(
+    config: Config,
+    presence: ServicePresence | None = None,
+    *,
+    start_enterprise_scheduler: bool = True,
+) -> web.Application:
     """Assemble the aiohttp application route table, middleware, and lifecycle."""
     app = web.Application(
         middlewares=[
@@ -151,6 +168,7 @@ def create_app(config: Config, presence: ServicePresence | None = None) -> web.A
         ]
     )
     app[KEY_CONFIG] = config
+    app[_KEY_START_ENTERPRISE_SCHEDULER] = start_enterprise_scheduler
     app[KEY_PRESENCE] = presence if presence is not None else ServicePresence()
     app[KEY_TUNNELS] = {}
     app[KEY_DEVICE_LOCKS] = DeviceLocks()
