@@ -362,6 +362,38 @@ async def test_owner_transfer_requires_checkpoint_and_confirmed_old_boot(
         "UPDATE enterprise_runtime_instances SET admission_state = 'draining' WHERE id = $1",
         context.instance_ids[0],
     )
+    assert await scheduler.reserve_ready_turns(str(context.enterprise_id), datetime.now(UTC)) == []
+    assert not await scheduler.confirm_session_owner_stopped(
+        enterprise_id=str(context.enterprise_id),
+        session_id=str(transferable),
+        instance_id=str(context.instance_ids[0]),
+        boot_id=str(boots[context.instance_ids[0]]),
+        now=datetime.now(UTC),
+    )
+    assert not await scheduler.record_instance_boot_stopped(
+        enterprise_id=str(context.enterprise_id),
+        instance_id=str(context.instance_ids[0]),
+        boot_id=str(boots[context.instance_ids[0]]),
+        confirmed_at=datetime.now(UTC),
+    )
+    await database.pool.execute(
+        "UPDATE enterprise_runtime_instances"
+        " SET admission_state = 'stopped', boot_id = NULL, state = 'unavailable' WHERE id = $1",
+        context.instance_ids[0],
+    )
+    assert await scheduler.record_instance_boot_stopped(
+        enterprise_id=str(context.enterprise_id),
+        instance_id=str(context.instance_ids[0]),
+        boot_id=str(boots[context.instance_ids[0]]),
+        confirmed_at=datetime.now(UTC),
+    )
+    assert await scheduler.confirm_session_owner_stopped(
+        enterprise_id=str(context.enterprise_id),
+        session_id=str(transferable),
+        instance_id=str(context.instance_ids[0]),
+        boot_id=str(boots[context.instance_ids[0]]),
+        now=datetime.now(UTC),
+    )
     transferred = await scheduler.reserve_ready_turns(str(context.enterprise_id), datetime.now(UTC))
     assert [item.task_id for item in transferred] == [str(transferable_task)]
     assert transferred[0].instance_id == str(context.instance_ids[1])
@@ -376,6 +408,13 @@ async def test_owner_transfer_requires_checkpoint_and_confirmed_old_boot(
     await _insert_execution_history(database, context, missing_checkpoint)
     missing_task, _ = await _enqueue(scheduler, context, missing_checkpoint, deadline_at=deadline)
     assert await scheduler.reserve_ready_turns(str(context.enterprise_id), datetime.now(UTC)) == []
+    assert not await scheduler.confirm_session_owner_stopped(
+        enterprise_id=str(context.enterprise_id),
+        session_id=str(missing_checkpoint),
+        instance_id=str(context.instance_ids[0]),
+        boot_id=str(boots[context.instance_ids[0]]),
+        now=datetime.now(UTC),
+    )
     assert (
         await database.pool.fetchval(
             "SELECT state FROM enterprise_agent_tasks WHERE id = $1", missing_task
@@ -398,6 +437,14 @@ async def test_owner_transfer_requires_checkpoint_and_confirmed_old_boot(
         "UPDATE enterprise_runtime_instances"
         " SET admission_state = 'stopped', boot_id = NULL, state = 'unavailable' WHERE id = $1",
         context.instance_ids[0],
+    )
+    assert await scheduler.reserve_ready_turns(str(context.enterprise_id), datetime.now(UTC)) == []
+    assert await scheduler.confirm_session_owner_stopped(
+        enterprise_id=str(context.enterprise_id),
+        session_id=str(stopped_session),
+        instance_id=str(context.instance_ids[0]),
+        boot_id=str(boots[context.instance_ids[0]]),
+        now=datetime.now(UTC),
     )
     stopped = await scheduler.reserve_ready_turns(str(context.enterprise_id), datetime.now(UTC))
     assert [item.task_id for item in stopped] == [str(stopped_task)]
@@ -422,6 +469,19 @@ async def test_owner_transfer_requires_checkpoint_and_confirmed_old_boot(
         new_boot,
     )
     assert await scheduler.reserve_ready_turns(str(context.enterprise_id), datetime.now(UTC)) == []
+    assert not await scheduler.confirm_session_owner_stopped(
+        enterprise_id=str(context.enterprise_id),
+        session_id=str(restarted_session),
+        instance_id=str(context.instance_ids[1]),
+        boot_id=str(old_boot),
+        now=datetime.now(UTC),
+    )
+    assert await scheduler.record_instance_boot_stopped(
+        enterprise_id=str(context.enterprise_id),
+        instance_id=str(context.instance_ids[1]),
+        boot_id=str(old_boot),
+        confirmed_at=datetime.now(UTC),
+    )
     assert await scheduler.confirm_session_owner_stopped(
         enterprise_id=str(context.enterprise_id),
         session_id=str(restarted_session),
@@ -441,7 +501,13 @@ async def test_terminal_release_requires_acceptance_cleanup_and_checkpoint(
     context = await _create_context(client, instance_count=1, capacity=1)
     database = client.app[KEY_DB]
     scheduler = client.app[KEY_ENTERPRISE_SCHEDULER]
-    session_id = await _create_session(client, context)
+    previous_checkpoint = uuid.uuid4()
+    session_id = await _create_session(
+        client,
+        context,
+        checkpoint_generation=previous_checkpoint,
+        checkpoint_manifest_sha256="e" * 64,
+    )
     task_id, _ = await _enqueue(
         scheduler,
         context,
@@ -464,7 +530,17 @@ async def test_terminal_release_requires_acceptance_cleanup_and_checkpoint(
     await _accept_task(database, task_id, boot_id=reservation.boot_id, ever_spawned=True)
     assert not await scheduler.finish_confirmed_task(**common, processes_reaped=False)
     assert not await scheduler.finish_confirmed_task(**common, processes_reaped=True)
+    assert not await scheduler.finish_confirmed_task(
+        **common,
+        processes_reaped=True,
+        checkpoint_generation=str(previous_checkpoint),
+        checkpoint_manifest_sha256="e" * 64,
+    )
 
+    await database.pool.execute(
+        "UPDATE enterprise_runtime_instances SET admission_state = 'draining' WHERE id = $1",
+        uuid.UUID(reservation.instance_id),
+    )
     checkpoint_generation = uuid.uuid4()
     assert await scheduler.finish_confirmed_task(
         **common,
@@ -478,12 +554,15 @@ async def test_terminal_release_requires_acceptance_cleanup_and_checkpoint(
         task_id,
     )
     session = await database.pool.fetchrow(
-        "SELECT active_task_id, checkpoint_generation, checkpoint_manifest_sha256"
+        "SELECT active_task_id, owner_instance_id, owner_boot_id,"
+        " checkpoint_generation, checkpoint_manifest_sha256"
         " FROM enterprise_agent_sessions WHERE id = $1",
         session_id,
     )
     assert tuple(task) == ("completed", False, True)
     assert session["active_task_id"] is None
+    assert session["owner_instance_id"] is None
+    assert session["owner_boot_id"] is None
     assert session["checkpoint_generation"] == checkpoint_generation
     assert session["checkpoint_manifest_sha256"] == "c" * 64
 

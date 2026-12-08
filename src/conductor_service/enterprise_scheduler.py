@@ -318,15 +318,18 @@ class EnterpriseScheduler:
         async with self._db.pool.acquire() as connection, connection.transaction():
             await self._lock_enterprise(connection, enterprise_uuid)
             session = await connection.fetchrow(
-                "SELECT owner_instance_id, owner_boot_id, active_task_id, owner_epoch,"
+                "SELECT s.owner_instance_id, s.owner_boot_id, s.active_task_id, s.owner_epoch,"
                 " checkpoint_generation, checkpoint_manifest_sha256,"
+                " i.confirmed_stopped_boot_id, i.confirmed_stopped_at,"
                 " EXISTS("
                 "   SELECT 1 FROM enterprise_agent_tasks history"
                 "   WHERE history.enterprise_id = s.enterprise_id"
                 "     AND history.session_id = s.id AND history.ever_spawned"
                 " ) AS has_execution_history"
                 " FROM enterprise_agent_sessions s"
-                " WHERE enterprise_id = $1 AND id = $2 FOR UPDATE",
+                " JOIN enterprise_runtime_instances i"
+                "   ON i.enterprise_id = s.enterprise_id AND i.id = s.owner_instance_id"
+                " WHERE s.enterprise_id = $1 AND s.id = $2 FOR UPDATE OF s, i",
                 enterprise_uuid,
                 session_uuid,
             )
@@ -335,6 +338,8 @@ class EnterpriseScheduler:
                 or session["active_task_id"] is not None
                 or session["owner_instance_id"] != instance_uuid
                 or session["owner_boot_id"] != boot_uuid
+                or session["confirmed_stopped_boot_id"] != boot_uuid
+                or session["confirmed_stopped_at"] is None
                 or not self._checkpoint_available(session)
             ):
                 return False
@@ -348,6 +353,38 @@ class EnterpriseScheduler:
                 now,
             )
             return True
+
+    async def record_instance_boot_stopped(
+        self,
+        *,
+        enterprise_id: str,
+        instance_id: str,
+        boot_id: str,
+        confirmed_at: datetime,
+    ) -> bool:
+        """Persist a resource checker's independent confirmation that one boot stopped."""
+        enterprise_uuid = uuid.UUID(enterprise_id)
+        instance_uuid = uuid.UUID(instance_id)
+        boot_uuid = uuid.UUID(boot_id)
+        async with self._db.pool.acquire() as connection, connection.transaction():
+            await self._lock_enterprise(connection, enterprise_uuid)
+            updated = await connection.fetchval(
+                "UPDATE enterprise_runtime_instances"
+                " SET confirmed_stopped_boot_id = $3, confirmed_stopped_at = $4, updated_at = $4"
+                " WHERE enterprise_id = $1 AND id = $2"
+                "   AND (boot_id IS DISTINCT FROM $3 OR admission_state = 'stopped')"
+                "   AND EXISTS("
+                "     SELECT 1 FROM enterprise_agent_sessions s"
+                "     WHERE s.enterprise_id = $1 AND s.owner_instance_id = $2"
+                "       AND s.owner_boot_id = $3"
+                "   )"
+                " RETURNING id",
+                enterprise_uuid,
+                instance_uuid,
+                boot_uuid,
+                confirmed_at,
+            )
+            return updated is not None
 
     async def finish_confirmed_task(
         self,
@@ -389,11 +426,13 @@ class EnterpriseScheduler:
                 " t.admitted, t.state AS task_state, t.accepted_boot_id, t.ever_spawned,"
                 " s.active_task_id, s.owner_instance_id, s.owner_boot_id,"
                 " s.owner_epoch AS session_owner_epoch, s.checkpoint_generation,"
-                " s.checkpoint_manifest_sha256"
+                " s.checkpoint_manifest_sha256, i.admission_state"
                 " FROM enterprise_agent_tasks t"
                 " JOIN enterprise_agent_sessions s"
                 "   ON s.enterprise_id = t.enterprise_id AND s.id = t.session_id"
-                " WHERE t.enterprise_id = $1 AND t.id = $2 FOR UPDATE OF t, s",
+                " JOIN enterprise_runtime_instances i"
+                "   ON i.enterprise_id = t.enterprise_id AND i.id = t.instance_id"
+                " WHERE t.enterprise_id = $1 AND t.id = $2 FOR UPDATE OF t, s, i",
                 enterprise_uuid,
                 task_uuid,
             )
@@ -410,11 +449,10 @@ class EnterpriseScheduler:
                 or row["accepted_boot_id"] != boot_uuid
             ):
                 return False
-            effective_checkpoint = checkpoint_uuid or row["checkpoint_generation"]
-            effective_manifest = checkpoint_manifest_sha256 or row["checkpoint_manifest_sha256"]
             if row["ever_spawned"] and (
-                effective_checkpoint is None
-                or not self._valid_checkpoint_manifest(effective_manifest)
+                checkpoint_uuid is None
+                or checkpoint_uuid == row["checkpoint_generation"]
+                or not self._valid_checkpoint_manifest(checkpoint_manifest_sha256)
             ):
                 return False
             if checkpoint_uuid is not None:
@@ -442,7 +480,13 @@ class EnterpriseScheduler:
                 error_message,
                 now,
             )
-            await self._activate_next_head(connection, enterprise_uuid, row["session_id"], now)
+            await self._activate_next_head(
+                connection,
+                enterprise_uuid,
+                row["session_id"],
+                now,
+                release_owner=row["admission_state"] in {"draining", "stopped"},
+            )
             return True
 
     async def _scan_deadlines(
@@ -506,10 +550,15 @@ class EnterpriseScheduler:
         enterprise_id: uuid.UUID,
         session_id: uuid.UUID,
         now: datetime,
+        *,
+        release_owner: bool = False,
     ) -> None:
         await connection.execute(
             "UPDATE enterprise_agent_sessions"
             " SET active_task_id = NULL,"
+            " owner_instance_id = CASE WHEN $4 THEN NULL ELSE owner_instance_id END,"
+            " owner_boot_id = CASE WHEN $4 THEN NULL ELSE owner_boot_id END,"
+            " owner_epoch = owner_epoch + CASE WHEN $4 THEN 1 ELSE 0 END,"
             " ready_ticket = CASE"
             "   WHEN EXISTS("
             "     SELECT 1 FROM enterprise_agent_tasks t"
@@ -521,6 +570,7 @@ class EnterpriseScheduler:
             enterprise_id,
             session_id,
             now,
+            release_owner,
         )
 
     @staticmethod
@@ -574,13 +624,11 @@ class EnterpriseScheduler:
         if owner_id is not None:
             if owner is None or owner.cluster_id != candidate["cluster_id"]:
                 return None
-            if owner.admission_state != "stopped":
-                if candidate["owner_boot_id"] != owner.boot_id:
-                    return None
-                if owner.can_admit(now):
-                    return owner
-                if owner.admission_state != "draining":
-                    return None
+            if candidate["owner_boot_id"] != owner.boot_id:
+                return None
+            if owner.can_admit(now):
+                return owner
+            return None
         elif home_id is not None:
             home = by_id.get(home_id)
             if home is None or home.cluster_id != candidate["cluster_id"]:

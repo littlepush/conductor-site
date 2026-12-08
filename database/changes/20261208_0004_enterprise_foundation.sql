@@ -239,6 +239,8 @@ CREATE TABLE enterprise_runtime_instances (
     admission_state             TEXT COLLATE "C" NOT NULL
         CHECK(admission_state IN ('active', 'draining', 'stopped')),
     boot_id                     UUID,
+    confirmed_stopped_boot_id   UUID,
+    confirmed_stopped_at        TIMESTAMPTZ,
     pod_uid                     TEXT COLLATE "C",
     state                       TEXT COLLATE "C" NOT NULL
         CHECK(state IN ('starting', 'ready', 'unavailable', 'recovery_required')),
@@ -258,6 +260,9 @@ CREATE TABLE enterprise_runtime_instances (
     UNIQUE(enterprise_id, id),
     UNIQUE(enterprise_id, cluster_id, id),
     UNIQUE(cluster_id, ordinal),
+    CHECK(
+        (confirmed_stopped_boot_id IS NULL) = (confirmed_stopped_at IS NULL)
+    ),
     FOREIGN KEY(enterprise_id, cluster_id)
         REFERENCES enterprise_runtime_clusters(enterprise_id, id) ON DELETE RESTRICT
 );
