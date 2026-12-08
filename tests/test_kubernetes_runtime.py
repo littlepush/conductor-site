@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 
 import pytest
 
 from conductor_service.enterprise_resources import (
+    ResourceReconcileError,
     RuntimeClusterDeclaration,
     RuntimeInstanceTarget,
 )
@@ -68,7 +70,22 @@ def test_storage_resources_require_rwx_and_fsync_rename_check() -> None:
     )
 
 
-def test_stateful_set_uses_fixed_instances_pod_uid_boot_and_protected_resources() -> None:
+def test_bound_volume_must_use_retain_and_reference_expected_claim() -> None:
+    pvc = {"metadata": {"uid": "claim-uid"}}
+    persistent_volume = {
+        "spec": {
+            "persistentVolumeReclaimPolicy": "Retain",
+            "claimRef": {"uid": "claim-uid"},
+        }
+    }
+    KubernetesRuntimeResourceDriver._validate_persistent_volume(pvc, persistent_volume)
+
+    persistent_volume["spec"]["persistentVolumeReclaimPolicy"] = "Delete"
+    with pytest.raises(ResourceReconcileError, match="Retain"):
+        KubernetesRuntimeResourceDriver._validate_persistent_volume(pvc, persistent_volume)
+
+
+def test_stateful_set_generates_each_container_boot_and_protects_resources() -> None:
     driver = _driver()
     declaration = _declaration()
 
@@ -82,9 +99,9 @@ def test_stateful_set_uses_fixed_instances_pod_uid_boot_and_protected_resources(
     assert spec["serviceName"] == "podium"
     assert pod_spec["automountServiceAccountToken"] is False
     assert container["command"][-1].endswith("exec /opt/conductor/bin/runtime-start")
-    assert environment["PODIUM_MANAGED_BOOT_ID"]["valueFrom"]["fieldRef"]["fieldPath"] == (
-        "metadata.uid"
-    )
+    assert "PODIUM_MANAGED_BOOT_ID" not in environment
+    assert "uuid.uuid4" in container["command"][-1]
+    assert "export PODIUM_MANAGED_BOOT_ID=${boot_id}" in container["command"][-1]
     assert environment["PODIUM_MANAGED_DATABASE_URL"]["valueFrom"]["secretKeyRef"] == {
         "name": "podium-runtime",
         "key": "database-url",
@@ -100,6 +117,105 @@ def test_stateful_set_uses_fixed_instances_pod_uid_boot_and_protected_resources(
     }
     service = driver._service_manifest(declaration)
     assert service["spec"]["selector"]["app.kubernetes.io/component"] == "runtime"
+    boot_info = pod_spec["containers"][1]
+    assert boot_info["ports"] == [{"name": "boot-info", "containerPort": 4100}]
+    compile(boot_info["command"][2], "boot-info", "exec")
+
+
+@pytest.mark.asyncio
+async def test_container_restart_confirms_old_boot_and_reports_new_boot(monkeypatch) -> None:
+    driver = _driver()
+    old_boot = "a90b1c4c-fcad-403e-8103-d239f00e5e33"
+    new_boot = "190bbf4d-2b61-4218-9d72-da5d89dc3cc1"
+    pod_uid = "3bc6359d-c001-4865-bbb9-e80a59935844"
+    target = RuntimeInstanceTarget(
+        "85fb83fe-a9d1-471e-841a-291ffb1980e8",
+        1,
+        old_boot,
+        pod_uid,
+    )
+    declaration = dataclasses.replace(_declaration(), instances=(target,))
+    pod = {
+        "metadata": {
+            "name": "podium-1",
+            "uid": pod_uid,
+            "finalizers": ["conductor.pushlab.dev/runtime-stop-confirmation"],
+        },
+        "status": {
+            "conditions": [{"type": "Ready", "status": "True"}],
+            "containerStatuses": [{"name": "podium", "state": {"running": {}}}],
+        },
+    }
+
+    async def boot_id(_declaration: RuntimeClusterDeclaration, _ordinal: int) -> str:
+        return new_boot
+
+    async def no_change(*_args) -> None:
+        return None
+
+    async def runtime(*_args, **_kwargs) -> dict[str, object]:
+        return {
+            "instance_id": target.instance_id,
+            "ready": True,
+            "live_baton_processes": 0,
+            "spawn_reservations": 0,
+            "waiting_jobs": 0,
+            "admitted_turns": 0,
+        }
+
+    monkeypatch.setattr(driver, "_boot_id", boot_id)
+    monkeypatch.setattr(driver, "_ensure_stop_confirmation_finalizer", no_change)
+    monkeypatch.setattr(driver, "_podium_request", runtime)
+
+    observed = await driver._observe_instance(
+        declaration, target, {"podium-1": pod}, "runtime-token"
+    )
+
+    assert observed.ready is True
+    assert observed.boot_id == new_boot
+    assert observed.pod_uid == pod_uid
+    assert observed.confirmed_stopped_boot_id == old_boot
+
+
+@pytest.mark.asyncio
+async def test_terminated_deleting_pod_confirms_stop_before_finalizer_removal(monkeypatch) -> None:
+    driver = _driver()
+    target = RuntimeInstanceTarget(
+        "85fb83fe-a9d1-471e-841a-291ffb1980e8",
+        1,
+        "a90b1c4c-fcad-403e-8103-d239f00e5e33",
+        "3bc6359d-c001-4865-bbb9-e80a59935844",
+    )
+    declaration = dataclasses.replace(_declaration(), instances=(target,))
+    pod = {
+        "metadata": {
+            "name": "podium-1",
+            "uid": target.pod_uid,
+            "deletionTimestamp": "2026-12-08T12:00:00Z",
+            "finalizers": ["conductor.pushlab.dev/runtime-stop-confirmation"],
+        },
+        "status": {
+            "containerStatuses": [{"name": "podium", "state": {"terminated": {"exitCode": 0}}}]
+        },
+    }
+    removals: list[int] = []
+
+    async def remove(
+        _declaration: RuntimeClusterDeclaration,
+        ordinal: int,
+        _pod: dict[str, object],
+    ) -> None:
+        removals.append(ordinal)
+
+    monkeypatch.setattr(driver, "_remove_stop_confirmation_finalizer", remove)
+
+    observed = await driver._observe_instance(
+        declaration, target, {"podium-1": pod}, "runtime-token"
+    )
+
+    assert removals == [1]
+    assert observed.ready is False
+    assert observed.confirmed_stopped_boot_id == target.boot_id
 
 
 @pytest.mark.asyncio

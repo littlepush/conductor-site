@@ -53,6 +53,8 @@ class RuntimeInstanceTarget:
     instance_id: str
     ordinal: int
     boot_id: str | None
+    pod_uid: str | None = None
+    confirmed_stopped_boot_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -406,7 +408,8 @@ class EnterpriseResources:
         if row is None:
             return
         instance_rows = await self._db.pool.fetch(
-            "SELECT id, ordinal, boot_id FROM enterprise_runtime_instances"
+            "SELECT id, ordinal, boot_id, pod_uid, confirmed_stopped_boot_id"
+            " FROM enterprise_runtime_instances"
             " WHERE enterprise_id = $1 AND cluster_id = $2 ORDER BY ordinal",
             row["enterprise_id"],
             row["id"],
@@ -611,23 +614,15 @@ class EnterpriseResources:
                 )
                 old_boot_id = instance["boot_id"]
                 new_boot_id = uuid.UUID(observed.boot_id) if observed.boot_id else None
-                if old_boot_id is not None and new_boot_id != old_boot_id:
-                    confirmed_boot_id = (
-                        uuid.UUID(observed.confirmed_stopped_boot_id)
-                        if observed.confirmed_stopped_boot_id
-                        else None
-                    )
-                    if confirmed_boot_id != old_boot_id:
-                        await connection.execute(
-                            "UPDATE enterprise_runtime_instances"
-                            " SET state = 'unavailable', failure_code = 'admission_conflict',"
-                            " observed_at = $3, updated_at = $3"
-                            " WHERE enterprise_id = $1 AND id = $2",
-                            enterprise_id,
-                            instance["id"],
-                            now,
-                        )
-                        continue
+                observed_confirmed_boot_id = (
+                    uuid.UUID(observed.confirmed_stopped_boot_id)
+                    if observed.confirmed_stopped_boot_id
+                    else None
+                )
+                confirmed_boot_id = (
+                    observed_confirmed_boot_id or instance["confirmed_stopped_boot_id"]
+                )
+                if old_boot_id is not None and observed_confirmed_boot_id == old_boot_id:
                     await connection.execute(
                         "UPDATE enterprise_runtime_instances"
                         " SET confirmed_stopped_boot_id = $3, confirmed_stopped_at = $4"
@@ -637,7 +632,23 @@ class EnterpriseResources:
                         old_boot_id,
                         now,
                     )
+                if old_boot_id is not None and confirmed_boot_id == old_boot_id:
                     stopped_owners.append((str(instance["id"]), str(old_boot_id)))
+                if (
+                    old_boot_id is not None
+                    and new_boot_id != old_boot_id
+                    and confirmed_boot_id != old_boot_id
+                ):
+                    await connection.execute(
+                        "UPDATE enterprise_runtime_instances"
+                        " SET state = 'unavailable', failure_code = 'admission_conflict',"
+                        " observed_at = $3, updated_at = $3"
+                        " WHERE enterprise_id = $1 AND id = $2",
+                        enterprise_id,
+                        instance["id"],
+                        now,
+                    )
+                    continue
                 await connection.execute(
                     "UPDATE enterprise_runtime_instances SET boot_id = $3, pod_uid = $4,"
                     " state = $5, failure_code = $6,"
@@ -887,6 +898,12 @@ class EnterpriseResources:
                     instance_id=str(instance["id"]),
                     ordinal=int(instance["ordinal"]),
                     boot_id=str(instance["boot_id"]) if instance["boot_id"] else None,
+                    pod_uid=instance["pod_uid"],
+                    confirmed_stopped_boot_id=(
+                        str(instance["confirmed_stopped_boot_id"])
+                        if instance["confirmed_stopped_boot_id"]
+                        else None
+                    ),
                 )
                 for instance in instances
             ),

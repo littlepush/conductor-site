@@ -8,6 +8,7 @@ import json
 import os
 import secrets
 import ssl
+import uuid
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -27,6 +28,8 @@ _SERVICE_ACCOUNT_CA = Path("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt
 _SERVICE_ACCOUNT_NAMESPACE = Path("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
 _FIELD_MANAGER = "conductor-site"
 _RUNTIME_PORT = 4099
+_BOOT_INFO_PORT = 4100
+_STOP_CONFIRMATION_FINALIZER = "conductor.pushlab.dev/runtime-stop-confirmation"
 
 
 class KubernetesRuntimeResourceDriver:
@@ -75,6 +78,13 @@ class KubernetesRuntimeResourceDriver:
             return StorageObservation(False)
         if self._status(pvc).get("phase") != "Bound":
             return StorageObservation(False, claim_uid)
+        volume_name = pvc.get("spec", {}).get("volumeName")
+        if not isinstance(volume_name, str) or not volume_name:
+            return StorageObservation(False, claim_uid)
+        persistent_volume = await self._get(f"/api/v1/persistentvolumes/{volume_name}")
+        if persistent_volume is None:
+            return StorageObservation(False, claim_uid)
+        self._validate_persistent_volume(pvc, persistent_volume)
 
         probe_name = self._probe_name(declaration)
         probe_path = f"/api/v1/namespaces/{declaration.namespace}/pods/{probe_name}"
@@ -267,14 +277,35 @@ class KubernetesRuntimeResourceDriver:
             return RuntimeInstanceObservation(target.ordinal, None, None, False)
         metadata = self._metadata(pod)
         pod_uid = metadata.get("uid")
-        boot_id = str(pod_uid) if isinstance(pod_uid, str) else None
+        pod_uid = str(pod_uid) if isinstance(pod_uid, str) else None
+        if metadata.get("deletionTimestamp") is not None and self._podium_terminated(pod):
+            await self._remove_stop_confirmation_finalizer(declaration, target.ordinal, pod)
+            return RuntimeInstanceObservation(
+                target.ordinal,
+                target.boot_id,
+                pod_uid,
+                False,
+                "runtime_not_ready",
+                confirmed_stopped_boot_id=target.boot_id,
+            )
+        await self._ensure_stop_confirmation_finalizer(declaration, target.ordinal, pod)
+        boot_id = await self._boot_id(declaration, target.ordinal)
+        confirmed_stopped_boot_id = None
+        if (
+            target.boot_id is not None
+            and boot_id is not None
+            and boot_id != target.boot_id
+            and target.pod_uid == pod_uid
+        ):
+            confirmed_stopped_boot_id = target.boot_id
         if not boot_id or not self._pod_ready(pod):
             return RuntimeInstanceObservation(
                 target.ordinal,
                 boot_id,
-                boot_id,
+                pod_uid,
                 False,
                 self._pod_failure_code(pod),
+                confirmed_stopped_boot_id=confirmed_stopped_boot_id,
             )
         try:
             runtime = await self._podium_request(
@@ -290,22 +321,91 @@ class KubernetesRuntimeResourceDriver:
             if exc.permanent:
                 raise
             return RuntimeInstanceObservation(
-                target.ordinal, boot_id, boot_id, False, "runtime_unreachable"
+                target.ordinal,
+                boot_id,
+                pod_uid,
+                False,
+                "runtime_unreachable",
+                confirmed_stopped_boot_id=confirmed_stopped_boot_id,
             )
         if runtime.get("instance_id") != target.instance_id:
             return RuntimeInstanceObservation(
-                target.ordinal, boot_id, boot_id, False, "state_identity_mismatch"
+                target.ordinal,
+                boot_id,
+                pod_uid,
+                False,
+                "state_identity_mismatch",
+                confirmed_stopped_boot_id=confirmed_stopped_boot_id,
             )
         return RuntimeInstanceObservation(
             ordinal=target.ordinal,
             boot_id=boot_id,
-            pod_uid=boot_id,
+            pod_uid=pod_uid,
             ready=runtime.get("ready") is True,
             failure_code=self._optional_text(runtime.get("failure_code")),
             live_baton_processes=self._optional_count(runtime.get("live_baton_processes")),
             spawn_reservations=self._optional_count(runtime.get("spawn_reservations")),
             waiting_jobs=self._optional_count(runtime.get("waiting_jobs")),
             admitted_turns=self._optional_count(runtime.get("admitted_turns")),
+            confirmed_stopped_boot_id=confirmed_stopped_boot_id,
+        )
+
+    async def _boot_id(self, declaration: RuntimeClusterDeclaration, ordinal: int) -> str | None:
+        session = await self._http_session()
+        url = (
+            f"http://{self._pod_name(ordinal)}.podium.{declaration.namespace}.svc:"
+            f"{_BOOT_INFO_PORT}/"
+        )
+        try:
+            async with session.get(url) as response:
+                if response.status != 200:
+                    await response.read()
+                    return None
+                payload = await response.json(content_type=None)
+        except (aiohttp.ClientError, TimeoutError, json.JSONDecodeError):
+            return None
+        value = payload.get("boot_id") if isinstance(payload, dict) else None
+        try:
+            return str(uuid.UUID(value)) if isinstance(value, str) else None
+        except ValueError:
+            return None
+
+    async def _ensure_stop_confirmation_finalizer(
+        self,
+        declaration: RuntimeClusterDeclaration,
+        ordinal: int,
+        pod: dict[str, object],
+    ) -> None:
+        metadata = self._metadata(pod)
+        finalizers = metadata.get("finalizers")
+        existing = list(finalizers) if isinstance(finalizers, list) else []
+        if _STOP_CONFIRMATION_FINALIZER in existing:
+            return
+        await self._patch(
+            self._pod_path(declaration, ordinal),
+            {"metadata": {"finalizers": [*existing, _STOP_CONFIRMATION_FINALIZER]}},
+        )
+
+    async def _remove_stop_confirmation_finalizer(
+        self,
+        declaration: RuntimeClusterDeclaration,
+        ordinal: int,
+        pod: dict[str, object],
+    ) -> None:
+        metadata = self._metadata(pod)
+        finalizers = metadata.get("finalizers")
+        existing = list(finalizers) if isinstance(finalizers, list) else []
+        if _STOP_CONFIRMATION_FINALIZER not in existing:
+            return
+        await self._patch(
+            self._pod_path(declaration, ordinal),
+            {
+                "metadata": {
+                    "finalizers": [
+                        value for value in existing if value != _STOP_CONFIRMATION_FINALIZER
+                    ]
+                }
+            },
         )
 
     async def _podium_request(
@@ -521,7 +621,14 @@ class KubernetesRuntimeResourceDriver:
                 "clusterIP": "None",
                 "publishNotReadyAddresses": True,
                 "selector": self._pod_labels(declaration),
-                "ports": [{"name": "http", "port": _RUNTIME_PORT, "targetPort": "http"}],
+                "ports": [
+                    {"name": "http", "port": _RUNTIME_PORT, "targetPort": "http"},
+                    {
+                        "name": "boot-info",
+                        "port": _BOOT_INFO_PORT,
+                        "targetPort": "boot-info",
+                    },
+                ],
             },
         }
 
@@ -546,7 +653,10 @@ class KubernetesRuntimeResourceDriver:
                                 }
                             }
                         ],
-                        "ports": [{"protocol": "TCP", "port": _RUNTIME_PORT}],
+                        "ports": [
+                            {"protocol": "TCP", "port": _RUNTIME_PORT},
+                            {"protocol": "TCP", "port": _BOOT_INFO_PORT},
+                        ],
                     }
                 ],
             },
@@ -559,9 +669,39 @@ class KubernetesRuntimeResourceDriver:
         pod_labels = self._pod_labels(declaration)
         wrapper = (
             "ordinal=${HOSTNAME##*-};"
+            "boot_id=$(/usr/bin/python3 -c 'import uuid;print(uuid.uuid4())');"
+            "printf '%s\\n' \"${boot_id}\" > /run/conductor/boot-id.tmp;"
+            "mv /run/conductor/boot-id.tmp /run/conductor/boot-id;"
             "export PODIUM_MANAGED_INSTANCE_ID=$(cat /etc/conductor-instances/${ordinal});"
+            "export PODIUM_MANAGED_BOOT_ID=${boot_id};"
             "exec /opt/conductor/bin/runtime-start"
         )
+        boot_info_script = f"""
+import http.server
+import json
+from pathlib import Path
+
+boot_file = Path("/run/conductor/boot-id")
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        try:
+            payload = json.dumps({{"boot_id": boot_file.read_text().strip()}}).encode()
+            status = 200
+        except OSError:
+            payload = b"{{}}"
+            status = 503
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *_args):
+        return
+
+http.server.ThreadingHTTPServer(("0.0.0.0", {_BOOT_INFO_PORT}), Handler).serve_forever()
+""".strip()
 
         def secret_env(name: str, key: str) -> dict[str, object]:
             return {
@@ -579,7 +719,10 @@ class KubernetesRuntimeResourceDriver:
                 "podManagementPolicy": "Parallel",
                 "selector": {"matchLabels": pod_labels},
                 "template": {
-                    "metadata": {"labels": pod_labels},
+                    "metadata": {
+                        "labels": pod_labels,
+                        "finalizers": [_STOP_CONFIRMATION_FINALIZER],
+                    },
                     "spec": {
                         "serviceAccountName": "podium-runtime",
                         "automountServiceAccountToken": False,
@@ -604,10 +747,6 @@ class KubernetesRuntimeResourceDriver:
                                     {
                                         "name": "PODIUM_MAX_BATON_PROCESSES",
                                         "value": str(declaration.max_baton_processes),
-                                    },
-                                    {
-                                        "name": "PODIUM_MANAGED_BOOT_ID",
-                                        "valueFrom": {"fieldRef": {"fieldPath": "metadata.uid"}},
                                     },
                                 ],
                                 "resources": {
@@ -634,7 +773,24 @@ class KubernetesRuntimeResourceDriver:
                                         "readOnly": True,
                                     },
                                 ],
-                            }
+                            },
+                            {
+                                "name": "boot-info",
+                                "image": declaration.image_reference,
+                                "command": ["/usr/bin/python3", "-c", boot_info_script],
+                                "ports": [{"name": "boot-info", "containerPort": _BOOT_INFO_PORT}],
+                                "resources": {
+                                    "requests": {"cpu": "5m", "memory": "16Mi"},
+                                    "limits": {"cpu": "50m", "memory": "64Mi"},
+                                },
+                                "volumeMounts": [
+                                    {
+                                        "name": "runtime",
+                                        "mountPath": "/run/conductor",
+                                        "readOnly": True,
+                                    }
+                                ],
+                            },
                         ],
                         "volumes": [
                             {
@@ -669,6 +825,30 @@ class KubernetesRuntimeResourceDriver:
             )
 
     @staticmethod
+    def _validate_persistent_volume(
+        pvc: dict[str, object], persistent_volume: dict[str, object]
+    ) -> None:
+        spec = persistent_volume.get("spec")
+        if not isinstance(spec, dict) or spec.get("persistentVolumeReclaimPolicy") != "Retain":
+            raise ResourceReconcileError(
+                "state_storage_incompatible",
+                "the state persistent volume does not use the Retain policy",
+                permanent=True,
+            )
+        claim_reference = spec.get("claimRef")
+        claim_uid = KubernetesRuntimeResourceDriver._metadata(pvc).get("uid")
+        if (
+            not isinstance(claim_reference, dict)
+            or not isinstance(claim_uid, str)
+            or claim_reference.get("uid") != claim_uid
+        ):
+            raise ResourceReconcileError(
+                "state_storage_incompatible",
+                "the persistent volume is not bound to the expected state claim",
+                permanent=True,
+            )
+
+    @staticmethod
     def _pod_ready(pod: dict[str, object]) -> bool:
         conditions = KubernetesRuntimeResourceDriver._status(pod).get("conditions")
         return bool(
@@ -679,6 +859,19 @@ class KubernetesRuntimeResourceDriver:
                 and item.get("status") == "True"
                 for item in conditions
             )
+        )
+
+    @staticmethod
+    def _podium_terminated(pod: dict[str, object]) -> bool:
+        statuses = KubernetesRuntimeResourceDriver._status(pod).get("containerStatuses")
+        if not isinstance(statuses, list):
+            return False
+        return any(
+            isinstance(item, dict)
+            and item.get("name") == "podium"
+            and isinstance(item.get("state"), dict)
+            and isinstance(item["state"].get("terminated"), dict)
+            for item in statuses
         )
 
     @staticmethod
@@ -760,4 +953,11 @@ class KubernetesRuntimeResourceDriver:
         return (
             f"/api/v1/namespaces/{declaration.namespace}"
             f"/persistentvolumeclaims/{declaration.claim_name}"
+        )
+
+    @staticmethod
+    def _pod_path(declaration: RuntimeClusterDeclaration, ordinal: int) -> str:
+        return (
+            f"/api/v1/namespaces/{declaration.namespace}/pods/"
+            f"{KubernetesRuntimeResourceDriver._pod_name(ordinal)}"
         )
