@@ -400,6 +400,16 @@ def test_volume_claim_name_accepts_dns_subdomains(claim_name: str) -> None:
     assert EnterpriseArtifacts.valid_claim_name(claim_name) is True
 
 
+@pytest.mark.parametrize("name", ["GITHUB_PAT", "GH_PAT", "github_pat"])
+def test_image_environment_rejects_personal_access_token_names(name: str) -> None:
+    assert EnterpriseArtifacts._has_authentication_secret_env({name: "secret"}) is True
+
+
+@pytest.mark.parametrize("name", ["PATH", "BUSINESS_PATH", "COMPATIBILITY_MODE"])
+def test_image_environment_allows_noncredential_names(name: str) -> None:
+    assert EnterpriseArtifacts._has_authentication_secret_env({name: "value"}) is False
+
+
 @pytest.mark.asyncio
 async def test_digest_cannot_be_completed_from_another_upload_repository(artifact_client) -> None:
     client, registry, _driver = artifact_client

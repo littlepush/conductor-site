@@ -20,7 +20,7 @@ from conductor_service.db import Database
 _DIGEST_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
 _DNS_LABEL_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _CREDENTIAL_ENV_NAME_PATTERN = re.compile(
-    r"(?:^|_)(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|"
+    r"(?:^|_)(?:API_?KEY|PAT|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|"
     r"PRIVATE_?KEY|ACCESS_?KEY|AUTH_?TOKEN|AUTH_?SECRET)(?:_|$)"
 )
 _CREDENTIAL_ENV_NAMES = frozenset(
