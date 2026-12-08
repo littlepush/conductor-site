@@ -14,6 +14,7 @@ import asyncpg
 
 from conductor_service.config import EnterpriseRuntimeConfig
 from conductor_service.db import Database
+from conductor_service.enterprise_artifacts import enterprise_namespace
 from conductor_service.enterprise_scheduler import EnterpriseScheduler
 from conductor_service.enterprise_store import canonical_request_hash
 
@@ -63,6 +64,7 @@ class RuntimeClusterDeclaration:
     cluster_id: str
     namespace: str
     image_reference: str
+    private_image: bool
     claim_name: str
     storage_class: str
     storage_size_gib: int
@@ -400,7 +402,8 @@ class EnterpriseResources:
 
     async def _reconcile_cluster(self, cluster_id: uuid.UUID, now: datetime) -> None:
         row = await self._db.pool.fetchrow(
-            "SELECT c.*, i.reference AS image_reference"
+            "SELECT c.*, i.reference AS image_reference,"
+            " i.enterprise_id IS NOT NULL AS private_image"
             " FROM enterprise_runtime_clusters c JOIN enterprise_images i ON i.id = c.image_id"
             " WHERE c.id = $1",
             cluster_id,
@@ -905,8 +908,9 @@ class EnterpriseResources:
         return RuntimeClusterDeclaration(
             enterprise_id=str(row["enterprise_id"]),
             cluster_id=cluster_id,
-            namespace=f"{self._config.namespace_prefix}-{cluster_id.replace('-', '')[:20]}",
+            namespace=enterprise_namespace(self._config, str(row["enterprise_id"])),
             image_reference=row["image_reference"],
+            private_image=bool(row["private_image"]),
             claim_name=storage["claim_name"],
             storage_class=storage["storage_class"],
             storage_size_gib=int(storage["size_gib"]),

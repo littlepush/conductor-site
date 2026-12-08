@@ -34,6 +34,7 @@ from conductor_service.config import (
     ENV_RUNTIME_MEMORY_LIMIT_MIB,
     ENV_RUNTIME_MEMORY_REQUEST_MIB,
     ENV_RUNTIME_NAMESPACE_PREFIX,
+    ENV_RUNTIME_OFFICIAL_IMAGES,
     ENV_RUNTIME_STORAGE_CLASS,
     ENV_RUNTIME_STORAGE_SIZE_GIB,
     load_config,
@@ -57,6 +58,7 @@ PROVIDER_ENV_NAMES = (
     ENV_ENDPOINT_ENCRYPTION_KEYS,
     ENV_ENDPOINT_ENCRYPTION_ACTIVE_KEY_ID,
     ENV_RUNTIME_DEFAULT_IMAGE_ID,
+    ENV_RUNTIME_OFFICIAL_IMAGES,
     ENV_RUNTIME_NAMESPACE_PREFIX,
     ENV_RUNTIME_STORAGE_CLASS,
     ENV_RUNTIME_STORAGE_SIZE_GIB,
@@ -65,6 +67,29 @@ PROVIDER_ENV_NAMES = (
     ENV_RUNTIME_MEMORY_REQUEST_MIB,
     ENV_RUNTIME_MEMORY_LIMIT_MIB,
 )
+
+
+def _official_images(image_id: str) -> str:
+    return json.dumps(
+        [
+            {
+                "id": image_id,
+                "name": "Official amd64",
+                "reference": "registry.example.test/runtime@sha256:" + "a" * 64,
+                "architecture": "amd64",
+                "runtime_contract_version": 1,
+                "podium_version": "1.0.0",
+                "baton_version": "1.0.0",
+                "provider_versions": {"codex": "1.0.0", "opencode": "2.0.0"},
+                "layer_digests": ["sha256:" + "b" * 64],
+                "rootfs_diff_ids": ["sha256:" + "c" * 64],
+                "entrypoint": ["/opt/conductor/bin/runtime-start"],
+                "user": "10001:10001",
+                "env": {"PATH": "/opt/conductor/providers:/usr/bin"},
+                "volumes": [],
+            }
+        ]
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -365,6 +390,7 @@ def test_enterprise_runtime_configuration_requires_complete_protected_values(mon
     image_id = "30df2ab8-3c7b-4018-95cf-fd4d1222c87f"
     values = {
         ENV_RUNTIME_DEFAULT_IMAGE_ID: image_id,
+        ENV_RUNTIME_OFFICIAL_IMAGES: _official_images(image_id),
         ENV_RUNTIME_NAMESPACE_PREFIX: "conductor-enterprise",
         ENV_RUNTIME_STORAGE_CLASS: "rwx-storage",
         ENV_RUNTIME_STORAGE_SIZE_GIB: "20",
@@ -382,6 +408,7 @@ def test_enterprise_runtime_configuration_requires_complete_protected_values(mon
     assert runtime.default_image_id == image_id
     assert runtime.storage_class == "rwx-storage"
     assert runtime.storage_size_gib == 20
+    assert runtime.official_images[0].provider_versions["codex"] == "1.0.0"
 
 
 def test_enterprise_runtime_configuration_rejects_partial_values(monkeypatch) -> None:

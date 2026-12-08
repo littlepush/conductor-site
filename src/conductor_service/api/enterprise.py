@@ -15,13 +15,23 @@ from conductor_service.api.common import (
     bearer_token,
     current_web_or_bearer_user,
 )
-from conductor_service.enterprise_resources import EnterpriseResources, RuntimeResourceError
+from conductor_service.enterprise_artifacts import ArtifactError, EnterpriseArtifacts
+from conductor_service.enterprise_resources import (
+    EnterpriseResources,
+    ResourceReconcileError,
+    RuntimeResourceError,
+)
 from conductor_service.enterprise_security import (
     is_iam_credential_token,
     new_iam_credential_token,
 )
 from conductor_service.errors import bad_request, forbidden, not_found, unauthorized
-from conductor_service.keys import KEY_CONFIG, KEY_ENTERPRISE_RESOURCES, KEY_ENTERPRISE_STORE
+from conductor_service.keys import (
+    KEY_CONFIG,
+    KEY_ENTERPRISE_ARTIFACTS,
+    KEY_ENTERPRISE_RESOURCES,
+    KEY_ENTERPRISE_STORE,
+)
 from conductor_service.security import sha256_digest
 
 ENTERPRISE_API_PREFIX = "/api/conductor/enterprise/v1"
@@ -134,6 +144,51 @@ def _runtime_cluster_json(row) -> dict[str, object]:
         "failure_code": row["failure_code"],
         "created_at": _timestamp(row["created_at"]),
         "updated_at": _timestamp(row["updated_at"]),
+    }
+
+
+def _image_json(row) -> dict[str, object]:
+    provider_versions = row["provider_versions"]
+    if isinstance(provider_versions, str):
+        provider_versions = json.loads(provider_versions)
+    return {
+        "id": str(row["id"]),
+        "enterprise_id": str(row["enterprise_id"]) if row["enterprise_id"] else None,
+        "base_image_id": str(row["base_image_id"]) if row["base_image_id"] else None,
+        "name": row["name"],
+        "reference": row["reference"],
+        "architecture": row["architecture"],
+        "runtime_contract_version": row["runtime_contract_version"],
+        "podium_version": row["podium_version"],
+        "baton_version": row["baton_version"],
+        "provider_versions": dict(provider_versions),
+        "enabled": row["enabled"],
+        "created_at": _timestamp(row["created_at"]),
+    }
+
+
+def _upload_json(row) -> dict[str, object]:
+    return {
+        "id": str(row["id"]),
+        "enterprise_id": str(row["enterprise_id"]),
+        "name": row["name"],
+        "repository": row["repository"],
+        "state": row["state"],
+        "expires_at": _timestamp(row["expires_at"]),
+        "image_id": str(row["image_id"]) if row["image_id"] else None,
+        "created_at": _timestamp(row["created_at"]),
+    }
+
+
+def _volume_json(row) -> dict[str, object]:
+    return {
+        "id": str(row["id"]),
+        "enterprise_id": str(row["enterprise_id"]),
+        "name": row["name"],
+        "claim_name": row["claim_name"],
+        "access_mode": row["access_mode"],
+        "enabled": row["enabled"],
+        "created_at": _timestamp(row["created_at"]),
     }
 
 
@@ -633,6 +688,205 @@ async def handle_update_endpoint(request: web.Request) -> web.Response:
     return _response(_endpoint_json(row))
 
 
+def _artifacts(request: web.Request) -> EnterpriseArtifacts | None:
+    return request.app.get(KEY_ENTERPRISE_ARTIFACTS)
+
+
+def _artifact_error(error: ArtifactError) -> web.Response:
+    return _error(error.status, error.code, str(error))
+
+
+async def handle_create_image_upload(request: web.Request) -> web.Response:
+    enterprise_id = _enterprise_id(request)
+    if enterprise_id is None:
+        return not_found("enterprise not found")
+    _principal, reject = await _actor(request, enterprise_id, "config:write")
+    if reject is not None:
+        return reject
+    artifacts = _artifacts(request)
+    if artifacts is None:
+        return _error(503, "image_upload_unavailable", "runtime images are not configured")
+    body = await _json_object(request, {"name"}, {"name"})
+    name = _name(body["name"]) if body is not None else None
+    if name is None:
+        return bad_request("image upload name is invalid")
+    try:
+        upload, credentials = await artifacts.create_upload(enterprise_id, name, datetime.now(UTC))
+    except ArtifactError as exc:
+        return _artifact_error(exc)
+    return _response(
+        {
+            "upload": _upload_json(upload),
+            "registry_url": credentials.registry_url,
+            "repository": upload["repository"],
+            "username": credentials.username,
+            "password": credentials.password,
+        },
+        201,
+    )
+
+
+async def handle_get_image_upload(request: web.Request) -> web.Response:
+    enterprise_id = _enterprise_id(request)
+    upload_id = _canonical_uuid(request.match_info["upload_id"])
+    if enterprise_id is None or upload_id is None:
+        return not_found("image upload not found")
+    _principal, reject = await _actor(request, enterprise_id, "config:read")
+    if reject is not None:
+        return reject
+    artifacts = _artifacts(request)
+    if artifacts is None:
+        return _error(503, "image_upload_unavailable", "runtime images are not configured")
+    row = await artifacts.get_upload(enterprise_id, upload_id, datetime.now(UTC))
+    return not_found("image upload not found") if row is None else _response(_upload_json(row))
+
+
+async def handle_complete_image_upload(request: web.Request) -> web.Response:
+    enterprise_id = _enterprise_id(request)
+    upload_id = _canonical_uuid(request.match_info["upload_id"])
+    if enterprise_id is None or upload_id is None:
+        return not_found("image upload not found")
+    _principal, reject = await _actor(request, enterprise_id, "config:write")
+    if reject is not None:
+        return reject
+    artifacts = _artifacts(request)
+    if artifacts is None:
+        return _error(503, "image_upload_unavailable", "runtime images are not configured")
+    body = await _json_object(
+        request,
+        {"digest", "architecture", "base_image_id"},
+        {"digest", "architecture", "base_image_id"},
+    )
+    if body is None:
+        return bad_request("digest, architecture, and base_image_id are required")
+    digest = body["digest"]
+    architecture = body["architecture"]
+    base_image_id = (
+        _canonical_uuid(body["base_image_id"]) if isinstance(body["base_image_id"], str) else None
+    )
+    if not artifacts.valid_digest(digest):
+        return bad_request("digest must be a lowercase sha256 digest")
+    if architecture not in {"amd64", "arm64"}:
+        return bad_request("architecture must be amd64 or arm64")
+    if base_image_id is None:
+        return bad_request("base_image_id must be a UUID")
+    try:
+        image, created = await artifacts.complete_upload(
+            enterprise_id,
+            upload_id,
+            str(digest),
+            str(architecture),
+            base_image_id,
+            datetime.now(UTC),
+        )
+    except ArtifactError as exc:
+        return _artifact_error(exc)
+    return _response(_image_json(image), 201 if created else 200)
+
+
+async def handle_list_images(request: web.Request) -> web.Response:
+    enterprise_id = _enterprise_id(request)
+    if enterprise_id is None:
+        return not_found("enterprise not found")
+    _principal, reject = await _actor(request, enterprise_id, "config:read")
+    if reject is not None:
+        return reject
+    artifacts = _artifacts(request)
+    if artifacts is None:
+        return _error(503, "image_upload_unavailable", "runtime images are not configured")
+    pagination = _pagination(request)
+    if isinstance(pagination, web.Response):
+        return pagination
+    rows, total = await artifacts.list_images(enterprise_id, *pagination)
+    return _response({"items": [_image_json(row) for row in rows], "total": total})
+
+
+async def handle_update_image(request: web.Request) -> web.Response:
+    enterprise_id = _enterprise_id(request)
+    image_id = _canonical_uuid(request.match_info["image_id"])
+    if enterprise_id is None or image_id is None:
+        return not_found("image not found")
+    _principal, reject = await _actor(request, enterprise_id, "config:write")
+    if reject is not None:
+        return reject
+    artifacts = _artifacts(request)
+    if artifacts is None:
+        return _error(503, "image_upload_unavailable", "runtime images are not configured")
+    body = await _json_object(request, {"enabled"}, {"enabled"})
+    if body is None or not isinstance(body["enabled"], bool):
+        return bad_request("enabled must be a boolean")
+    try:
+        row = await artifacts.update_image(enterprise_id, image_id, body["enabled"])
+    except ArtifactError as exc:
+        return _artifact_error(exc)
+    return _response(_image_json(row))
+
+
+async def handle_create_volume(request: web.Request) -> web.Response:
+    enterprise_id = _enterprise_id(request)
+    if enterprise_id is None:
+        return not_found("enterprise not found")
+    _principal, reject = await _actor(request, enterprise_id, "config:write")
+    if reject is not None:
+        return reject
+    artifacts = _artifacts(request)
+    if artifacts is None:
+        return _error(503, "resource_reconcile_unavailable", "runtime resources are not configured")
+    body = await _json_object(request, {"name", "claim_name"}, {"name", "claim_name"})
+    name = _name(body["name"]) if body is not None else None
+    claim_name = body["claim_name"] if body is not None else None
+    if name is None or not artifacts.valid_claim_name(claim_name):
+        return bad_request("volume name or claim_name is invalid")
+    try:
+        row = await artifacts.register_volume(
+            enterprise_id, name, str(claim_name), datetime.now(UTC)
+        )
+    except ArtifactError as exc:
+        return _artifact_error(exc)
+    except ResourceReconcileError as exc:
+        status = 409 if exc.permanent else 503
+        return _error(status, exc.code, str(exc))
+    return _response(_volume_json(row), 201)
+
+
+async def handle_list_volumes(request: web.Request) -> web.Response:
+    enterprise_id = _enterprise_id(request)
+    if enterprise_id is None:
+        return not_found("enterprise not found")
+    _principal, reject = await _actor(request, enterprise_id, "config:read")
+    if reject is not None:
+        return reject
+    artifacts = _artifacts(request)
+    if artifacts is None:
+        return _error(503, "resource_reconcile_unavailable", "runtime resources are not configured")
+    pagination = _pagination(request)
+    if isinstance(pagination, web.Response):
+        return pagination
+    rows, total = await artifacts.list_volumes(enterprise_id, *pagination)
+    return _response({"items": [_volume_json(row) for row in rows], "total": total})
+
+
+async def handle_update_volume(request: web.Request) -> web.Response:
+    enterprise_id = _enterprise_id(request)
+    volume_id = _canonical_uuid(request.match_info["volume_id"])
+    if enterprise_id is None or volume_id is None:
+        return not_found("volume not found")
+    _principal, reject = await _actor(request, enterprise_id, "config:write")
+    if reject is not None:
+        return reject
+    artifacts = _artifacts(request)
+    if artifacts is None:
+        return _error(503, "resource_reconcile_unavailable", "runtime resources are not configured")
+    body = await _json_object(request, {"enabled"}, {"enabled"})
+    if body is None or not isinstance(body["enabled"], bool):
+        return bad_request("enabled must be a boolean")
+    try:
+        row = await artifacts.update_volume(enterprise_id, volume_id, body["enabled"])
+    except ArtifactError as exc:
+        return _artifact_error(exc)
+    return _response(_volume_json(row))
+
+
 def _runtime_resources(request: web.Request) -> EnterpriseResources | None:
     return request.app.get(KEY_ENTERPRISE_RESOURCES)
 
@@ -808,6 +1062,17 @@ def register_enterprise_routes(app: web.Application) -> None:
     router.add_get(endpoint_path, handle_list_endpoints)
     router.add_get(f"{endpoint_path}/{{endpoint_id}}", handle_get_endpoint)
     router.add_patch(f"{endpoint_path}/{{endpoint_id}}", handle_update_endpoint)
+    upload_path = f"{prefix}/enterprises/{{enterprise_id}}/image-uploads"
+    router.add_post(upload_path, handle_create_image_upload)
+    router.add_get(f"{upload_path}/{{upload_id}}", handle_get_image_upload)
+    router.add_post(f"{upload_path}/{{upload_id}}/complete", handle_complete_image_upload)
+    image_path = f"{prefix}/enterprises/{{enterprise_id}}/images"
+    router.add_get(image_path, handle_list_images)
+    router.add_patch(f"{image_path}/{{image_id}}", handle_update_image)
+    volume_path = f"{prefix}/enterprises/{{enterprise_id}}/volumes"
+    router.add_post(volume_path, handle_create_volume)
+    router.add_get(volume_path, handle_list_volumes)
+    router.add_patch(f"{volume_path}/{{volume_id}}", handle_update_volume)
     cluster_path = f"{prefix}/enterprises/{{enterprise_id}}/runtime-cluster"
     router.add_post(cluster_path, handle_create_runtime_cluster)
     router.add_get(cluster_path, handle_get_runtime_cluster)

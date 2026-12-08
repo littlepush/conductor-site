@@ -27,6 +27,7 @@ from conductor_service.access import (
 from conductor_service.api import register_api_routes
 from conductor_service.config import Config, same_origin
 from conductor_service.db import Database
+from conductor_service.enterprise_artifacts import EnterpriseArtifacts, RegistryAdapter
 from conductor_service.enterprise_delivery import (
     EnterpriseDelivery,
     ManagedInstanceResolver,
@@ -40,6 +41,7 @@ from conductor_service.errors import error_code_for_status, error_response
 from conductor_service.keys import (
     KEY_CONFIG,
     KEY_DB,
+    KEY_ENTERPRISE_ARTIFACTS,
     KEY_ENTERPRISE_DELIVERY,
     KEY_ENTERPRISE_RESOURCES,
     KEY_ENTERPRISE_SCHEDULER,
@@ -68,6 +70,7 @@ _KEY_MANAGED_INSTANCE_RESOLVER = web.AppKey(
     "managed_instance_resolver", ManagedInstanceResolver | None
 )
 _KEY_RUNTIME_RESOURCE_DRIVER = web.AppKey("runtime_resource_driver", RuntimeResourceDriver | None)
+_KEY_REGISTRY_ADAPTER = web.AppKey("registry_adapter", RegistryAdapter | None)
 
 
 @web.middleware
@@ -153,6 +156,7 @@ async def _persistence(app: web.Application) -> AsyncIterator[None]:
     resolver = app[_KEY_MANAGED_INSTANCE_RESOLVER]
     enterprise_delivery = None
     enterprise_resources = None
+    enterprise_artifacts = None
     if resolver is not None:
         enterprise_delivery = EnterpriseDelivery(
             database,
@@ -166,11 +170,22 @@ async def _persistence(app: web.Application) -> AsyncIterator[None]:
     resource_driver = app[_KEY_RUNTIME_RESOURCE_DRIVER]
     if runtime_config is not None:
         if resource_driver is None:
-            resource_driver = KubernetesRuntimeResourceDriver(app[KEY_CONFIG].database_url)
+            resource_driver = KubernetesRuntimeResourceDriver(
+                app[KEY_CONFIG].database_url,
+                registry_adapter=app[_KEY_REGISTRY_ADAPTER],
+            )
         enterprise_resources = EnterpriseResources(
             database, enterprise_scheduler, runtime_config, resource_driver
         )
         app[KEY_ENTERPRISE_RESOURCES] = enterprise_resources
+        enterprise_artifacts = EnterpriseArtifacts(
+            database,
+            runtime_config,
+            app[_KEY_REGISTRY_ADAPTER],
+            resource_driver,
+        )
+        await enterprise_artifacts.initialize()
+        app[KEY_ENTERPRISE_ARTIFACTS] = enterprise_artifacts
     app[KEY_RATE_LIMITER] = RateLimiter(store)
     scheduler_task = None
     delivery_task = None
@@ -204,6 +219,8 @@ async def _persistence(app: web.Application) -> AsyncIterator[None]:
                 await resources_task
         if enterprise_resources is not None:
             await enterprise_resources.close()
+        if enterprise_artifacts is not None:
+            await enterprise_artifacts.close()
         await managed_client.close()
         await app[KEY_CLIENT_FLOWS].close()
         await database.close()
@@ -216,6 +233,7 @@ def create_app(
     start_enterprise_scheduler: bool = True,
     resolve_managed_instance: ManagedInstanceResolver | None = None,
     runtime_resource_driver: RuntimeResourceDriver | None = None,
+    registry_adapter: RegistryAdapter | None = None,
 ) -> web.Application:
     """Assemble the aiohttp application route table, middleware, and lifecycle."""
     app = web.Application(
@@ -229,6 +247,7 @@ def create_app(
     app[_KEY_START_ENTERPRISE_SCHEDULER] = start_enterprise_scheduler
     app[_KEY_MANAGED_INSTANCE_RESOLVER] = resolve_managed_instance
     app[_KEY_RUNTIME_RESOURCE_DRIVER] = runtime_resource_driver
+    app[_KEY_REGISTRY_ADAPTER] = registry_adapter
     app[KEY_PRESENCE] = presence if presence is not None else ServicePresence()
     app[KEY_TUNNELS] = {}
     app[KEY_DEVICE_LOCKS] = DeviceLocks()

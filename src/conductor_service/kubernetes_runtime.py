@@ -10,10 +10,15 @@ import secrets
 import ssl
 import uuid
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import aiohttp
 
+from conductor_service.enterprise_artifacts import (
+    RegistryAdapter,
+    RegistryCredentials,
+    VolumeObservation,
+)
 from conductor_service.enterprise_resources import (
     ResourceReconcileError,
     RuntimeClusterDeclaration,
@@ -45,6 +50,7 @@ class KubernetesRuntimeResourceDriver:
         ca_path: Path = _SERVICE_ACCOUNT_CA,
         site_namespace_path: Path = _SERVICE_ACCOUNT_NAMESPACE,
         session: aiohttp.ClientSession | None = None,
+        registry_adapter: RegistryAdapter | None = None,
     ) -> None:
         self._database_url = database_url
         self._api_url = api_url or self._default_api_url()
@@ -53,6 +59,7 @@ class KubernetesRuntimeResourceDriver:
         self._site_namespace_path = site_namespace_path
         self._session = session
         self._owns_session = session is None
+        self._registry_adapter = registry_adapter
 
     async def close(self) -> None:
         if self._owns_session and self._session is not None:
@@ -143,6 +150,32 @@ class KubernetesRuntimeResourceDriver:
         )
         return RuntimeResourceObservation(actual_replicas, tuple(observations))
 
+    async def inspect_volume(self, namespace: str, claim_name: str) -> VolumeObservation | None:
+        pvc = await self._get(f"/api/v1/namespaces/{namespace}/persistentvolumeclaims/{claim_name}")
+        if pvc is None:
+            return None
+        spec = pvc.get("spec")
+        status = pvc.get("status")
+        if not isinstance(spec, dict) or not isinstance(status, dict):
+            raise ResourceReconcileError(
+                "invalid_resource_spec",
+                "the persistent volume claim has no valid specification",
+                permanent=True,
+            )
+        modes = spec.get("accessModes")
+        if not isinstance(modes, list) or any(not isinstance(mode, str) for mode in modes):
+            raise ResourceReconcileError(
+                "invalid_resource_spec",
+                "the persistent volume claim has invalid access modes",
+                permanent=True,
+            )
+        volume_mode = spec.get("volumeMode", "Filesystem")
+        return VolumeObservation(
+            bound=status.get("phase") == "Bound",
+            volume_mode=str(volume_mode),
+            access_modes=tuple(modes),
+        )
+
     async def set_admission(
         self,
         declaration: RuntimeClusterDeclaration,
@@ -218,12 +251,57 @@ class KubernetesRuntimeResourceDriver:
             "/networkpolicies/podium-site-only",
             self._network_policy_manifest(declaration),
         )
+        pull_secret_name = await self._ensure_registry_secret(declaration)
         await self._ensure_object(
             f"/apis/apps/v1/namespaces/{declaration.namespace}/statefulsets",
             f"/apis/apps/v1/namespaces/{declaration.namespace}/statefulsets/podium",
-            self._stateful_set_manifest(declaration, replicas),
+            self._stateful_set_manifest(declaration, replicas, pull_secret_name),
         )
         return token
+
+    async def _ensure_registry_secret(self, declaration: RuntimeClusterDeclaration) -> str | None:
+        if self._registry_adapter is None:
+            if declaration.private_image:
+                raise ResourceReconcileError(
+                    "image_pull_unavailable",
+                    "repository-scoped image pull credentials are unavailable",
+                    permanent=True,
+                )
+            return None
+        image_name = declaration.image_reference.partition("@")[0]
+        registry_host, separator, repository = image_name.partition("/")
+        if not separator or not repository:
+            raise ResourceReconcileError(
+                "image_contract_invalid", "runtime image reference is invalid", permanent=True
+            )
+        credentials = await self._registry_adapter.issue_pull_credentials(repository)
+        self._validate_pull_credentials(registry_host, credentials)
+        docker_config = {
+            "auths": {
+                credentials.registry_url: {
+                    "username": credentials.username,
+                    "password": credentials.password,
+                    "auth": self._b64(f"{credentials.username}:{credentials.password}"),
+                }
+            }
+        }
+        name = "podium-registry"
+        await self._ensure_object(
+            f"/api/v1/namespaces/{declaration.namespace}/secrets",
+            f"/api/v1/namespaces/{declaration.namespace}/secrets/{name}",
+            {
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {"name": name, "labels": self._labels(declaration)},
+                "type": "kubernetes.io/dockerconfigjson",
+                "data": {
+                    ".dockerconfigjson": self._b64(
+                        json.dumps(docker_config, sort_keys=True, separators=(",", ":"))
+                    )
+                },
+            },
+        )
+        return name
 
     async def _ensure_runtime_secret(self, declaration: RuntimeClusterDeclaration) -> str:
         path = f"/api/v1/namespaces/{declaration.namespace}/secrets/podium-runtime"
@@ -733,7 +811,10 @@ class KubernetesRuntimeResourceDriver:
         }
 
     def _stateful_set_manifest(
-        self, declaration: RuntimeClusterDeclaration, replicas: int
+        self,
+        declaration: RuntimeClusterDeclaration,
+        replicas: int,
+        pull_secret_name: str | None = None,
     ) -> dict[str, object]:
         labels = self._labels(declaration)
         pod_labels = self._pod_labels(declaration)
@@ -779,6 +860,86 @@ http.server.ThreadingHTTPServer(("0.0.0.0", {_BOOT_INFO_PORT}), Handler).serve_f
                 "valueFrom": {"secretKeyRef": {"name": "podium-runtime", "key": key}},
             }
 
+        pod_spec: dict[str, object] = {
+            "serviceAccountName": "podium-runtime",
+            "automountServiceAccountToken": False,
+            "securityContext": {
+                "runAsUser": 10001,
+                "runAsGroup": 10001,
+                "fsGroup": 10001,
+            },
+            "containers": [
+                {
+                    "name": "podium",
+                    "image": declaration.image_reference,
+                    "command": ["/bin/sh", "-ceu", wrapper],
+                    "ports": [{"name": "http", "containerPort": _RUNTIME_PORT}],
+                    "env": [
+                        secret_env("PODIUM_MANAGED_DATABASE_URL", "database-url"),
+                        secret_env("PODIUM_MANAGED_TOKEN", "managed-token"),
+                        {
+                            "name": "PODIUM_MANAGED_ENTERPRISE_ID",
+                            "value": declaration.enterprise_id,
+                        },
+                        {
+                            "name": "PODIUM_MAX_BATON_PROCESSES",
+                            "value": str(declaration.max_baton_processes),
+                        },
+                    ],
+                    "resources": {
+                        "requests": {
+                            "cpu": f"{declaration.cpu_request_millicores}m",
+                            "memory": f"{declaration.memory_request_mib}Mi",
+                        },
+                        "limits": {
+                            "cpu": f"{declaration.cpu_limit_millicores}m",
+                            "memory": f"{declaration.memory_limit_mib}Mi",
+                        },
+                    },
+                    "readinessProbe": {
+                        "tcpSocket": {"port": "http"},
+                        "initialDelaySeconds": 2,
+                        "periodSeconds": 2,
+                    },
+                    "volumeMounts": [
+                        {"name": "state", "mountPath": "/data"},
+                        {"name": "runtime", "mountPath": "/run/conductor"},
+                        {
+                            "name": "instances",
+                            "mountPath": "/etc/conductor-instances",
+                            "readOnly": True,
+                        },
+                    ],
+                },
+                {
+                    "name": "boot-info",
+                    "image": declaration.image_reference,
+                    "command": ["python3", "-c", boot_info_script],
+                    "ports": [{"name": "boot-info", "containerPort": _BOOT_INFO_PORT}],
+                    "resources": {
+                        "requests": {"cpu": "5m", "memory": "16Mi"},
+                        "limits": {"cpu": "50m", "memory": "64Mi"},
+                    },
+                    "volumeMounts": [
+                        {
+                            "name": "runtime",
+                            "mountPath": "/run/conductor",
+                            "readOnly": True,
+                        }
+                    ],
+                },
+            ],
+            "volumes": [
+                {
+                    "name": "state",
+                    "persistentVolumeClaim": {"claimName": declaration.claim_name},
+                },
+                {"name": "runtime", "emptyDir": {}},
+                {"name": "instances", "configMap": {"name": "podium-instances"}},
+            ],
+        }
+        if pull_secret_name is not None:
+            pod_spec["imagePullSecrets"] = [{"name": pull_secret_name}]
         return {
             "apiVersion": "apps/v1",
             "kind": "StatefulSet",
@@ -793,87 +954,28 @@ http.server.ThreadingHTTPServer(("0.0.0.0", {_BOOT_INFO_PORT}), Handler).serve_f
                         "labels": pod_labels,
                         "finalizers": [_STOP_CONFIRMATION_FINALIZER],
                     },
-                    "spec": {
-                        "serviceAccountName": "podium-runtime",
-                        "automountServiceAccountToken": False,
-                        "securityContext": {
-                            "runAsUser": 10001,
-                            "runAsGroup": 10001,
-                            "fsGroup": 10001,
-                        },
-                        "containers": [
-                            {
-                                "name": "podium",
-                                "image": declaration.image_reference,
-                                "command": ["/bin/sh", "-ceu", wrapper],
-                                "ports": [{"name": "http", "containerPort": _RUNTIME_PORT}],
-                                "env": [
-                                    secret_env("PODIUM_MANAGED_DATABASE_URL", "database-url"),
-                                    secret_env("PODIUM_MANAGED_TOKEN", "managed-token"),
-                                    {
-                                        "name": "PODIUM_MANAGED_ENTERPRISE_ID",
-                                        "value": declaration.enterprise_id,
-                                    },
-                                    {
-                                        "name": "PODIUM_MAX_BATON_PROCESSES",
-                                        "value": str(declaration.max_baton_processes),
-                                    },
-                                ],
-                                "resources": {
-                                    "requests": {
-                                        "cpu": f"{declaration.cpu_request_millicores}m",
-                                        "memory": f"{declaration.memory_request_mib}Mi",
-                                    },
-                                    "limits": {
-                                        "cpu": f"{declaration.cpu_limit_millicores}m",
-                                        "memory": f"{declaration.memory_limit_mib}Mi",
-                                    },
-                                },
-                                "readinessProbe": {
-                                    "tcpSocket": {"port": "http"},
-                                    "initialDelaySeconds": 2,
-                                    "periodSeconds": 2,
-                                },
-                                "volumeMounts": [
-                                    {"name": "state", "mountPath": "/data"},
-                                    {"name": "runtime", "mountPath": "/run/conductor"},
-                                    {
-                                        "name": "instances",
-                                        "mountPath": "/etc/conductor-instances",
-                                        "readOnly": True,
-                                    },
-                                ],
-                            },
-                            {
-                                "name": "boot-info",
-                                "image": declaration.image_reference,
-                                "command": ["python3", "-c", boot_info_script],
-                                "ports": [{"name": "boot-info", "containerPort": _BOOT_INFO_PORT}],
-                                "resources": {
-                                    "requests": {"cpu": "5m", "memory": "16Mi"},
-                                    "limits": {"cpu": "50m", "memory": "64Mi"},
-                                },
-                                "volumeMounts": [
-                                    {
-                                        "name": "runtime",
-                                        "mountPath": "/run/conductor",
-                                        "readOnly": True,
-                                    }
-                                ],
-                            },
-                        ],
-                        "volumes": [
-                            {
-                                "name": "state",
-                                "persistentVolumeClaim": {"claimName": declaration.claim_name},
-                            },
-                            {"name": "runtime", "emptyDir": {}},
-                            {"name": "instances", "configMap": {"name": "podium-instances"}},
-                        ],
-                    },
+                    "spec": pod_spec,
                 },
             },
         }
+
+    @staticmethod
+    def _validate_pull_credentials(registry_host: str, credentials: RegistryCredentials) -> None:
+        parts = urlsplit(credentials.registry_url)
+        if (
+            parts.scheme != "https"
+            or parts.hostname is None
+            or parts.netloc != registry_host
+            or parts.username is not None
+            or parts.password is not None
+            or not credentials.username
+            or not credentials.password
+        ):
+            raise ResourceReconcileError(
+                "image_pull_unavailable",
+                "registry pull credentials do not match the runtime image",
+                permanent=True,
+            )
 
     def _validate_pvc(self, declaration: RuntimeClusterDeclaration, pvc: dict[str, object]) -> None:
         spec = pvc.get("spec")

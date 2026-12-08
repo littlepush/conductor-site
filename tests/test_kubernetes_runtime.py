@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import base64
 import dataclasses
+import json
 from pathlib import Path
 
 import pytest
 
+from conductor_service.enterprise_artifacts import RegistryCredentials
 from conductor_service.enterprise_resources import (
     ResourceReconcileError,
     RuntimeClusterDeclaration,
@@ -19,6 +22,7 @@ def _declaration() -> RuntimeClusterDeclaration:
         cluster_id="bb28b9bb-9732-4e0b-a4b3-a55ca2f5d709",
         namespace="conductor-enterprise-bb28b9bb97324e0ba4b3",
         image_reference="registry.example.test/runtime@sha256:" + "a" * 64,
+        private_image=False,
         claim_name="conductor-state-bb28b9bb97324e0ba4b3a55ca2f5d709",
         storage_class="rwx-storage",
         storage_size_gib=20,
@@ -47,6 +51,59 @@ def _driver() -> KubernetesRuntimeResourceDriver:
         ca_path=Path("/not-used/ca"),
         site_namespace_path=Path("/not-used/namespace"),
     )
+
+
+class PullRegistry:
+    async def issue_pull_credentials(self, repository: str) -> RegistryCredentials:
+        assert repository == "runtime"
+        return RegistryCredentials("https://registry.example.test", "pull-user", "pull-pass")
+
+
+@pytest.mark.asyncio
+async def test_private_image_pull_secret_is_repository_scoped(monkeypatch) -> None:
+    driver = KubernetesRuntimeResourceDriver(
+        "postgresql://runtime@database.example.test/podium",
+        api_url="https://kubernetes.example.test",
+        token_path=Path("/not-used/token"),
+        ca_path=Path("/not-used/ca"),
+        site_namespace_path=Path("/not-used/namespace"),
+        registry_adapter=PullRegistry(),
+    )
+    declarations: list[dict] = []
+
+    async def capture(_collection_path: str, _object_path: str, manifest: dict):
+        declarations.append(manifest)
+        return manifest
+
+    monkeypatch.setattr(driver, "_ensure_object", capture)
+    name = await driver._ensure_registry_secret(
+        dataclasses.replace(_declaration(), private_image=True)
+    )
+
+    assert name == "podium-registry"
+    secret = declarations[0]
+    assert secret["type"] == "kubernetes.io/dockerconfigjson"
+    config = json.loads(base64.b64decode(secret["data"][".dockerconfigjson"]))
+    assert config["auths"]["https://registry.example.test"]["username"] == "pull-user"
+    assert "pull-pass" not in repr(driver)
+
+
+@pytest.mark.asyncio
+async def test_registered_volume_inspection_reads_claim_state(monkeypatch) -> None:
+    driver = _driver()
+
+    async def get_claim(_path: str):
+        return {
+            "spec": {"accessModes": ["ReadWriteMany"], "volumeMode": "Filesystem"},
+            "status": {"phase": "Bound"},
+        }
+
+    monkeypatch.setattr(driver, "_get", get_claim)
+    observation = await driver.inspect_volume("enterprise", "shared-data")
+
+    assert observation is not None
+    assert observation.bound is True
+    assert observation.access_modes == ("ReadWriteMany",)
 
 
 def test_storage_resources_require_rwx_and_fsync_rename_check() -> None:
@@ -117,6 +174,11 @@ def test_stateful_set_generates_each_container_boot_and_protects_resources() -> 
         "/run/conductor",
         "/etc/conductor-instances",
     }
+
+    with_pull_secret = driver._stateful_set_manifest(declaration, 2, "podium-registry")
+    assert with_pull_secret["spec"]["template"]["spec"]["imagePullSecrets"] == [
+        {"name": "podium-registry"}
+    ]
     service = driver._service_manifest(declaration)
     assert service["spec"]["selector"]["app.kubernetes.io/component"] == "runtime"
     boot_info = pod_spec["containers"][1]

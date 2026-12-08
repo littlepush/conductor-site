@@ -18,7 +18,9 @@ Usage examples:
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
+import re
 import unicodedata
 import uuid
 from dataclasses import dataclass, field
@@ -48,6 +50,7 @@ ENV_ENTERPRISE_PROVISIONER_USER_IDS = "CONDUCTOR_SERVICE_ENTERPRISE_PROVISIONER_
 ENV_ENDPOINT_ENCRYPTION_KEYS = "CONDUCTOR_SERVICE_ENDPOINT_ENCRYPTION_KEYS"
 ENV_ENDPOINT_ENCRYPTION_ACTIVE_KEY_ID = "CONDUCTOR_SERVICE_ENDPOINT_ENCRYPTION_ACTIVE_KEY_ID"
 ENV_RUNTIME_DEFAULT_IMAGE_ID = "CONDUCTOR_SERVICE_DEFAULT_RUNTIME_IMAGE_ID"
+ENV_RUNTIME_OFFICIAL_IMAGES = "CONDUCTOR_SERVICE_OFFICIAL_RUNTIME_IMAGES"
 ENV_RUNTIME_NAMESPACE_PREFIX = "CONDUCTOR_SERVICE_ENTERPRISE_NAMESPACE_PREFIX"
 ENV_RUNTIME_STORAGE_CLASS = "PODIUM_STATE_STORAGE_CLASS"
 ENV_RUNTIME_STORAGE_SIZE_GIB = "PODIUM_STATE_STORAGE_SIZE_GIB"
@@ -59,6 +62,7 @@ ENV_RUNTIME_MEMORY_LIMIT_MIB = "PODIUM_MEMORY_LIMIT_MIB"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8420
 DEFAULT_PUBLIC_URL_HOST = "127.0.0.1"
+_SHA256_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
 @dataclass(frozen=True)
@@ -80,6 +84,26 @@ class OIDCClientConfig:
 
 
 @dataclass(frozen=True)
+class OfficialRuntimeImage:
+    """One immutable official runtime image and its verified OCI metadata."""
+
+    id: str
+    name: str
+    reference: str
+    architecture: str
+    runtime_contract_version: int
+    podium_version: str
+    baton_version: str
+    provider_versions: dict[str, str]
+    layer_digests: tuple[str, ...]
+    rootfs_diff_ids: tuple[str, ...]
+    entrypoint: tuple[str, ...]
+    user: str
+    env: dict[str, str]
+    volumes: frozenset[str]
+
+
+@dataclass(frozen=True)
 class EnterpriseRuntimeConfig:
     """Protected defaults used to declare one enterprise runtime cluster."""
 
@@ -91,6 +115,7 @@ class EnterpriseRuntimeConfig:
     cpu_limit_millicores: int
     memory_request_mib: int
     memory_limit_mib: int
+    official_images: tuple[OfficialRuntimeImage, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -298,9 +323,151 @@ def _positive_int_env(name: str) -> int:
     return value
 
 
+def _runtime_image_digest(value: object, label: str) -> str:
+    if not isinstance(value, str) or _SHA256_DIGEST.fullmatch(value) is None:
+        raise ValueError(f"{ENV_RUNTIME_OFFICIAL_IMAGES} {label} must be a sha256 digest")
+    return value
+
+
+def _runtime_version(value: object, label: str) -> str:
+    if not isinstance(value, str) or not 1 <= len(value) <= 100:
+        raise ValueError(f"{ENV_RUNTIME_OFFICIAL_IMAGES} {label} must be a version string")
+    return value
+
+
+def _official_runtime_images_from_env() -> tuple[OfficialRuntimeImage, ...]:
+    raw = _required_env(ENV_RUNTIME_OFFICIAL_IMAGES)
+    try:
+        values = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{ENV_RUNTIME_OFFICIAL_IMAGES} must contain valid JSON") from exc
+    if not isinstance(values, list) or not values:
+        raise ValueError(f"{ENV_RUNTIME_OFFICIAL_IMAGES} must contain a non-empty array")
+    images: list[OfficialRuntimeImage] = []
+    expected_fields = {
+        "id",
+        "name",
+        "reference",
+        "architecture",
+        "runtime_contract_version",
+        "podium_version",
+        "baton_version",
+        "provider_versions",
+        "layer_digests",
+        "rootfs_diff_ids",
+        "entrypoint",
+        "user",
+        "env",
+        "volumes",
+    }
+    for index, value in enumerate(values):
+        label = f"item {index}"
+        if not isinstance(value, dict) or set(value) != expected_fields:
+            raise ValueError(
+                f"{ENV_RUNTIME_OFFICIAL_IMAGES} {label} fields do not match the required schema"
+            )
+        try:
+            image_id = str(uuid.UUID(value["id"]))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValueError(f"{ENV_RUNTIME_OFFICIAL_IMAGES} {label} id must be a UUID") from exc
+        name = value["name"]
+        if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80:
+            raise ValueError(f"{ENV_RUNTIME_OFFICIAL_IMAGES} {label} name is invalid")
+        reference = value["reference"]
+        if not isinstance(reference, str) or "@" not in reference:
+            raise ValueError(f"{ENV_RUNTIME_OFFICIAL_IMAGES} {label} reference is invalid")
+        repository, reference_digest = reference.rsplit("@", 1)
+        if (
+            not repository
+            or "/" not in repository
+            or "://" in repository
+            or any(character.isspace() for character in repository)
+            or ":" in repository.rsplit("/", 1)[-1]
+        ):
+            raise ValueError(f"{ENV_RUNTIME_OFFICIAL_IMAGES} {label} reference is invalid")
+        _runtime_image_digest(reference_digest, f"{label} reference digest")
+        architecture = value["architecture"]
+        if architecture not in {"amd64", "arm64"}:
+            raise ValueError(f"{ENV_RUNTIME_OFFICIAL_IMAGES} {label} architecture is invalid")
+        if value["runtime_contract_version"] != 1:
+            raise ValueError(
+                f"{ENV_RUNTIME_OFFICIAL_IMAGES} {label} runtime_contract_version must be 1"
+            )
+        provider_versions = value["provider_versions"]
+        if not isinstance(provider_versions, dict) or set(provider_versions) != {
+            "codex",
+            "opencode",
+        }:
+            raise ValueError(f"{ENV_RUNTIME_OFFICIAL_IMAGES} {label} provider_versions is invalid")
+        normalized_provider_versions = {
+            provider: _runtime_version(version, f"{label} provider_versions.{provider}")
+            for provider, version in provider_versions.items()
+        }
+        layers = value["layer_digests"]
+        diff_ids = value["rootfs_diff_ids"]
+        if (
+            not isinstance(layers, list)
+            or not layers
+            or not isinstance(diff_ids, list)
+            or len(layers) != len(diff_ids)
+        ):
+            raise ValueError(f"{ENV_RUNTIME_OFFICIAL_IMAGES} {label} layer metadata is invalid")
+        normalized_layers = tuple(
+            _runtime_image_digest(item, f"{label} layer_digests") for item in layers
+        )
+        normalized_diff_ids = tuple(
+            _runtime_image_digest(item, f"{label} rootfs_diff_ids") for item in diff_ids
+        )
+        entrypoint = value["entrypoint"]
+        if entrypoint != ["/opt/conductor/bin/runtime-start"]:
+            raise ValueError(f"{ENV_RUNTIME_OFFICIAL_IMAGES} {label} entrypoint is invalid")
+        user = value["user"]
+        if user != "10001:10001":
+            raise ValueError(f"{ENV_RUNTIME_OFFICIAL_IMAGES} {label} user is invalid")
+        environment = value["env"]
+        if not isinstance(environment, dict) or any(
+            not isinstance(key, str) or not key or "=" in key or not isinstance(item, str)
+            for key, item in environment.items()
+        ):
+            raise ValueError(f"{ENV_RUNTIME_OFFICIAL_IMAGES} {label} env is invalid")
+        volumes = value["volumes"]
+        if not isinstance(volumes, list) or any(
+            not isinstance(item, str)
+            or not item.startswith("/")
+            or item in {"/opt", "/opt/conductor", "/data", "/run", "/run/conductor"}
+            or item.startswith(("/opt/conductor/", "/data/", "/run/conductor/"))
+            for item in volumes
+        ):
+            raise ValueError(f"{ENV_RUNTIME_OFFICIAL_IMAGES} {label} volumes is invalid")
+        images.append(
+            OfficialRuntimeImage(
+                id=image_id,
+                name=name.strip(),
+                reference=reference,
+                architecture=architecture,
+                runtime_contract_version=1,
+                podium_version=_runtime_version(value["podium_version"], f"{label} podium_version"),
+                baton_version=_runtime_version(value["baton_version"], f"{label} baton_version"),
+                provider_versions=normalized_provider_versions,
+                layer_digests=normalized_layers,
+                rootfs_diff_ids=normalized_diff_ids,
+                entrypoint=tuple(entrypoint),
+                user=user,
+                env=dict(environment),
+                volumes=frozenset(volumes),
+            )
+        )
+    if len({image.id for image in images}) != len(images):
+        raise ValueError(f"{ENV_RUNTIME_OFFICIAL_IMAGES} contains duplicate image ids")
+    if len({image.reference for image in images}) != len(images):
+        raise ValueError(f"{ENV_RUNTIME_OFFICIAL_IMAGES} contains duplicate references")
+    return tuple(images)
+
+
 def _enterprise_runtime_from_env() -> EnterpriseRuntimeConfig | None:
     names = (
         ENV_RUNTIME_DEFAULT_IMAGE_ID,
+        ENV_RUNTIME_OFFICIAL_IMAGES,
         ENV_RUNTIME_NAMESPACE_PREFIX,
         ENV_RUNTIME_STORAGE_CLASS,
         ENV_RUNTIME_STORAGE_SIZE_GIB,
@@ -317,6 +484,12 @@ def _enterprise_runtime_from_env() -> EnterpriseRuntimeConfig | None:
     except ValueError as exc:
         raise ValueError(f"{ENV_RUNTIME_DEFAULT_IMAGE_ID} must be a UUID") from exc
     namespace_prefix = _required_env(ENV_RUNTIME_NAMESPACE_PREFIX)
+    official_images = _official_runtime_images_from_env()
+    if default_image_id not in {image.id for image in official_images}:
+        raise ValueError(
+            f"{ENV_RUNTIME_DEFAULT_IMAGE_ID} must select an image from"
+            f" {ENV_RUNTIME_OFFICIAL_IMAGES}"
+        )
     if (
         not 1 <= len(namespace_prefix) <= 40
         or namespace_prefix.strip("abcdefghijklmnopqrstuvwxyz0123456789-")
@@ -343,6 +516,7 @@ def _enterprise_runtime_from_env() -> EnterpriseRuntimeConfig | None:
         cpu_limit_millicores=cpu_limit,
         memory_request_mib=memory_request,
         memory_limit_mib=memory_limit,
+        official_images=official_images,
     )
 
 
