@@ -422,6 +422,57 @@ async function run(scriptPath, mode) {
       }
       throw new Error(`Unexpected request: ${path}`);
     };
+  } else if (mode === "enterprise-refresh-switch") {
+    scenario.enterpriseListCalls = 0;
+    scenario.pendingEnterpriseRefresh = deferred();
+    fetchImpl = async (path, options = {}) => {
+      const method = options.method || "GET";
+      requests.push({ path, method });
+      if (path.endsWith("/enterprises?limit=100")) {
+        scenario.enterpriseListCalls += 1;
+        if (scenario.enterpriseListCalls === 2) return scenario.pendingEnterpriseRefresh.promise;
+        return response(200, {
+          items: [
+            { id: "e1", name: "First" },
+            { id: "e2", name: "Second" },
+          ],
+          total: 2,
+        });
+      }
+      const task = taskResponse(path);
+      if (task) return task;
+      if (method === "GET" && path.endsWith("/e1/iam-accounts?limit=100&offset=0")) {
+        return response(200, {
+          items: [{ id: "a1", name: "First account", permissions: ["tasks:read"], enabled: true }],
+          total: 1,
+        });
+      }
+      if (method === "GET" && path.endsWith("/e2/iam-accounts?limit=100&offset=0")) {
+        return response(200, {
+          items: [{ id: "b1", name: "Second account", permissions: ["tasks:read"], enabled: true }],
+          total: 1,
+        });
+      }
+      if (method === "GET" && path.includes("/iam-accounts/a1/credentials")) {
+        return response(200, { items: [], total: 0 });
+      }
+      if (method === "GET" && path.includes("/iam-accounts/b1/credentials")) {
+        return response(200, { items: [], total: 0 });
+      }
+      if (method === "POST" && path.endsWith("/e2/iam-accounts/b1/credentials")) {
+        return response(201, {
+          credential: {
+            id: "d1",
+            iam_account_id: "b1",
+            created_at: "2026-12-10T10:00:00.000Z",
+            expires_at: "2027-01-09T10:00:00.000Z",
+            revoked_at: null,
+          },
+          token: "ei_second-enterprise-token",
+        });
+      }
+      throw new Error(`Unexpected request: ${method} ${path}`);
+    };
   } else if (mode === "same-enterprise-order") {
     scenario.pendingRefresh = deferred();
     scenario.accountListCalls = 0;
@@ -537,6 +588,31 @@ async function run(scriptPath, mode) {
       total: 1,
     }));
     await initial;
+    return {
+      selected: select.value,
+      iamText: document.getElementById("enterprise-iam-list").innerText,
+      tokenHidden: document.getElementById("enterprise-token").hidden,
+      tokenValue: document.getElementById("enterprise-token-value").textContent,
+    };
+  }
+
+  if (mode === "enterprise-refresh-switch") {
+    await context.initEnterpriseTasks();
+    const refresh = document.getElementById("enterprise-refresh").trigger("click");
+    await waitFor(() => scenario.enterpriseListCalls === 2);
+    const select = document.getElementById("enterprise-select");
+    select.value = "e2";
+    await select.trigger("change");
+    const card = accountCard(document.getElementById("enterprise-iam-list"), "Second account");
+    await findByText(card, "button", "Issue credential").click();
+    scenario.pendingEnterpriseRefresh.resolve(response(200, {
+      items: [
+        { id: "e1", name: "First" },
+        { id: "e2", name: "Second" },
+      ],
+      total: 2,
+    }));
+    await refresh;
     return {
       selected: select.value,
       iamText: document.getElementById("enterprise-iam-list").innerText,

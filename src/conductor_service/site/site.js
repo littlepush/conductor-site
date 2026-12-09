@@ -1428,7 +1428,6 @@ async function initEnterpriseTasks() {
 
   async function loadEnterprises() {
     if (credentialRequestPending) return;
-    const previousId = enterpriseSelect.value;
     enterpriseLoading.hidden = false;
     enterpriseError.hidden = true;
     let result;
@@ -1451,9 +1450,10 @@ async function initEnterpriseTasks() {
       enterpriseError.hidden = false;
       return;
     }
-    const keptSelection = result.body.items.some((item) => item.id === previousId);
+    const selectedId = enterpriseSelect.value;
+    const keptSelection = result.body.items.some((item) => item.id === selectedId);
     fillSelect(enterpriseSelect, result.body.items, (item) => item.name);
-    if (keptSelection) enterpriseSelect.value = previousId;
+    if (keptSelection) enterpriseSelect.value = selectedId;
     const hasEnterprise = result.body.items.length !== 0;
     enterpriseEmpty.hidden = hasEnterprise;
     enterpriseContent.hidden = !hasEnterprise;

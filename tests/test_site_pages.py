@@ -381,6 +381,18 @@ async def test_enterprise_switch_ignores_late_iam_response_and_clears_token() ->
 
 
 @pytest.mark.asyncio
+async def test_enterprise_refresh_keeps_current_selection_and_its_token() -> None:
+    """A refresh response keeps the enterprise selected while that request was pending."""
+    state = await run_services_page_script("enterprise-refresh-switch")
+
+    assert state["selected"] == "e2"
+    assert "Second account" in state["iamText"]
+    assert "First account" not in state["iamText"]
+    assert state["tokenHidden"] is False
+    assert state["tokenValue"] == "ei_second-enterprise-token"
+
+
+@pytest.mark.asyncio
 async def test_enterprise_iam_paginates_accounts_and_credentials() -> None:
     """Account and credential entries after the first 100 remain reachable."""
     state = await run_services_page_script("pagination")
