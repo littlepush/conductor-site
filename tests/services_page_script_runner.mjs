@@ -287,7 +287,7 @@ function lifecycleFetch(state, requests) {
     }
     if (method === "POST" && path.endsWith("/e1/iam-accounts")) {
       const payload = JSON.parse(options.body);
-      state.accounts.push({
+      state.accounts.unshift({
         id: "a2",
         enterprise_id: "e1",
         name: payload.name,
@@ -295,7 +295,7 @@ function lifecycleFetch(state, requests) {
         enabled: true,
       });
       state.credentials.a2 = [];
-      return response(201, state.accounts.at(-1));
+      return response(201, state.accounts[0]);
     }
     const accountUpdate = path.match(/\/iam-accounts\/([^/]+)$/);
     if (method === "PATCH" && accountUpdate) {
@@ -573,7 +573,15 @@ async function run(scriptPath, mode) {
       status: document.getElementById("enterprise-iam-page-status").textContent,
       text: iamList.innerText,
     };
-    await document.getElementById("enterprise-iam-previous").click();
+    document.getElementById("enterprise-iam-name").value = "Newest account";
+    document
+      .getElementById("enterprise-iam-create-permissions")
+      .querySelectorAll('input[name="permissions"]')[0].checked = true;
+    await document.getElementById("enterprise-iam-create-form").trigger("submit");
+    const pageAfterCreate = {
+      status: document.getElementById("enterprise-iam-page-status").textContent,
+      text: iamList.innerText,
+    };
     card = accountCard(iamList, "Account 001");
     await findByText(card, "button", "Next").click();
     card = accountCard(iamList, "Account 001");
@@ -582,6 +590,7 @@ async function run(scriptPath, mode) {
     return {
       firstAccountPage,
       secondAccountPage,
+      pageAfterCreate,
       credentialText: card.innerText,
     };
   }
@@ -640,6 +649,11 @@ async function run(scriptPath, mode) {
     hidden: document.getElementById("enterprise-token").hidden,
     value: document.getElementById("enterprise-token-value").textContent,
   };
+  await document.getElementById("enterprise-refresh").click();
+  const tokenAfterEnterpriseRefresh = {
+    hidden: document.getElementById("enterprise-token").hidden,
+    value: document.getElementById("enterprise-token-value").textContent,
+  };
   await document.getElementById("enterprise-token-dismiss").click();
 
   card = accountCard(iamList, "Automation updated");
@@ -650,6 +664,7 @@ async function run(scriptPath, mode) {
     taskErrorVisible,
     finalIamText: iamList.innerText,
     tokenShown,
+    tokenAfterEnterpriseRefresh,
     tokenCleared: document.getElementById("enterprise-token-value").textContent,
     accounts: state.accounts,
     credentials: state.credentials,

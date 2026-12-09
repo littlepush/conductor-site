@@ -1398,9 +1398,9 @@ async function initEnterpriseTasks() {
     renderTaskPagination(taskResult.body.total, taskResult.body.items.length);
   }
 
-  function clearEnterpriseData() {
+  function clearEnterpriseData({ clearToken = true } = {}) {
     iamLoadVersion += 1;
-    clearIssuedToken();
+    if (clearToken) clearIssuedToken();
     clearIamFeedback();
     iamList.replaceChildren();
     iamEmpty.hidden = true;
@@ -1414,12 +1414,14 @@ async function initEnterpriseTasks() {
     fillSelect(sessionSelect, [], (item) => item.id);
   }
 
-  async function loadSelectedEnterprise() {
+  async function loadSelectedEnterprise({ clearToken = true, resetPagination = true } = {}) {
     selectionVersion += 1;
-    taskOffset = 0;
-    iamAccountOffset = 0;
-    credentialOffsets.clear();
-    clearEnterpriseData();
+    if (resetPagination) {
+      taskOffset = 0;
+      iamAccountOffset = 0;
+      credentialOffsets.clear();
+    }
+    clearEnterpriseData({ clearToken });
     const context = selectedContext();
     await Promise.allSettled([loadIamAccounts(context), loadEnterpriseResources(context)]);
   }
@@ -1449,12 +1451,18 @@ async function initEnterpriseTasks() {
       enterpriseError.hidden = false;
       return;
     }
+    const keptSelection = result.body.items.some((item) => item.id === previousId);
     fillSelect(enterpriseSelect, result.body.items, (item) => item.name);
-    if (result.body.items.some((item) => item.id === previousId)) enterpriseSelect.value = previousId;
+    if (keptSelection) enterpriseSelect.value = previousId;
     const hasEnterprise = result.body.items.length !== 0;
     enterpriseEmpty.hidden = hasEnterprise;
     enterpriseContent.hidden = !hasEnterprise;
-    if (hasEnterprise) await loadSelectedEnterprise();
+    if (hasEnterprise) {
+      await loadSelectedEnterprise({
+        clearToken: !keptSelection,
+        resetPagination: !keptSelection,
+      });
+    }
     else {
       selectionVersion += 1;
       clearEnterpriseData();
@@ -1526,6 +1534,7 @@ async function initEnterpriseTasks() {
         input.checked = false;
       }
       iamCreateButton.disabled = false;
+      iamAccountOffset = 0;
       showIamMessage("IAM account created. Issue a credential when the account is ready.");
       await loadIamAccounts(context);
     } catch {

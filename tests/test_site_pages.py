@@ -335,21 +335,25 @@ async def test_enterprise_iam_page_manages_accounts_and_credentials_without_task
     assert "c1" in state["initialIamText"]
     assert state["taskErrorVisible"] is True
     assert state["tokenShown"] == {"hidden": False, "value": "ei_one-time-token"}
+    assert state["tokenAfterEnterpriseRefresh"] == {
+        "hidden": False,
+        "value": "ei_one-time-token",
+    }
     assert state["tokenCleared"] == ""
     assert state["accounts"] == [
-        {
-            "id": "a1",
-            "enterprise_id": "e1",
-            "name": "Automation updated",
-            "permissions": ["tasks:create", "tasks:read"],
-            "enabled": False,
-        },
         {
             "id": "a2",
             "enterprise_id": "e1",
             "name": "Reporter",
             "permissions": ["tasks:create", "tasks:read"],
             "enabled": True,
+        },
+        {
+            "id": "a1",
+            "enterprise_id": "e1",
+            "name": "Automation updated",
+            "permissions": ["tasks:create", "tasks:read"],
+            "enabled": False,
         },
     ]
     assert state["credentials"]["a1"][0]["revoked_at"] == "2026-12-09T11:00:00.000Z"
@@ -387,6 +391,8 @@ async def test_enterprise_iam_paginates_accounts_and_credentials() -> None:
     assert state["secondAccountPage"]["status"] == "101–101 of 101"
     assert "Account 101" in state["secondAccountPage"]["text"]
     assert "Disabled" in state["secondAccountPage"]["text"]
+    assert state["pageAfterCreate"]["status"] == "1–100 of 102"
+    assert "Newest account" in state["pageAfterCreate"]["text"]
     assert "credential-101" in state["credentialText"]
     assert "Revoked 2026-12-09 11:00 UTC" in state["credentialText"]
     assert "101–101 of 101" in state["credentialText"]
