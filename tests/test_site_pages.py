@@ -71,6 +71,9 @@ def test_signed_in_pages_include_mobile_layout_contract() -> None:
     assert 'id="enterprise-iam-create-form"' in services
     assert 'id="enterprise-iam-create-permissions"' in services
     assert 'id="enterprise-iam-list"' in services
+    assert 'id="enterprise-iam-pagination" hidden' in services
+    assert 'id="enterprise-iam-previous"' in services
+    assert 'id="enterprise-iam-next"' in services
     assert 'id="enterprise-token" role="status" hidden' in services
     assert 'id="enterprise-token-value"' in services
     assert 'id="enterprise-token-dismiss"' in services
@@ -371,6 +374,48 @@ async def test_enterprise_switch_ignores_late_iam_response_and_clears_token() ->
     assert "First account" not in state["iamText"]
     assert state["tokenHidden"] is True
     assert state["tokenValue"] == ""
+
+
+@pytest.mark.asyncio
+async def test_enterprise_iam_paginates_accounts_and_credentials() -> None:
+    """Account and credential entries after the first 100 remain reachable."""
+    state = await run_services_page_script("pagination")
+
+    assert state["firstAccountPage"]["status"] == "1–100 of 101"
+    assert "Account 001" in state["firstAccountPage"]["text"]
+    assert "Account 101" not in state["firstAccountPage"]["text"]
+    assert state["secondAccountPage"]["status"] == "101–101 of 101"
+    assert "Account 101" in state["secondAccountPage"]["text"]
+    assert "Disabled" in state["secondAccountPage"]["text"]
+    assert "credential-101" in state["credentialText"]
+    assert "Revoked 2026-12-09 11:00 UTC" in state["credentialText"]
+    assert "101–101 of 101" in state["credentialText"]
+
+
+@pytest.mark.asyncio
+async def test_enterprise_iam_ignores_earlier_refresh_response() -> None:
+    """A slower IAM refresh cannot replace the result of a newer refresh."""
+    state = await run_services_page_script("same-enterprise-order")
+
+    assert "Newest account" in state["iamText"]
+    assert "Older account" not in state["iamText"]
+
+
+@pytest.mark.asyncio
+async def test_enterprise_iam_reports_failure_states_and_session_expiry() -> None:
+    """Validation, server, uncertain response, and expired-session states remain actionable."""
+    state = await run_services_page_script("failure-states")
+
+    assert state["errors"] == [
+        "bad_request · name is invalid",
+        "unavailable · database unavailable",
+        "error · Account creation could not be confirmed. Refresh before retrying.",
+    ]
+    assert state["credentialError"] == (
+        "error · Credential issuance could not be confirmed. Refresh before retrying."
+    )
+    assert state["navigations"] == ["/login?next=%2Fservices"]
+    assert len(state["mutationPaths"]) == 4
 
 
 @pytest.mark.asyncio

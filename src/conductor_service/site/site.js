@@ -747,6 +747,10 @@ async function initEnterpriseTasks() {
   const iamError = document.getElementById("enterprise-iam-error");
   const iamSuccess = document.getElementById("enterprise-iam-success");
   const iamRefresh = document.getElementById("enterprise-iam-refresh");
+  const iamPagination = document.getElementById("enterprise-iam-pagination");
+  const iamPreviousPage = document.getElementById("enterprise-iam-previous");
+  const iamNextPage = document.getElementById("enterprise-iam-next");
+  const iamPageStatus = document.getElementById("enterprise-iam-page-status");
   const tokenPanel = document.getElementById("enterprise-token");
   const tokenValue = document.getElementById("enterprise-token-value");
   const tokenExpiry = document.getElementById("enterprise-token-expiry");
@@ -763,6 +767,7 @@ async function initEnterpriseTasks() {
   const nextPage = document.getElementById("enterprise-tasks-next");
   const pageStatus = document.getElementById("enterprise-task-page-status");
   const taskPageSize = 100;
+  const iamPageSize = 100;
   const iamPermissions = [
     ["tasks:create", "Create tasks"],
     ["tasks:read", "Read tasks"],
@@ -774,9 +779,12 @@ async function initEnterpriseTasks() {
   const sessionRequest = { fingerprint: null, key: null };
   const followupRequest = { fingerprint: null, key: null };
   let taskOffset = 0;
+  let iamAccountOffset = 0;
   let endpoints = [];
   let selectionVersion = 0;
+  let iamLoadVersion = 0;
   let credentialRequestPending = false;
+  const credentialOffsets = new Map();
 
   const enterprisePathFor = (enterpriseId, suffix) =>
     `${prefix}/enterprises/${encodeURIComponent(enterpriseId)}${suffix}`;
@@ -791,6 +799,10 @@ async function initEnterpriseTasks() {
     return (
       context.version === selectionVersion && context.enterpriseId === enterpriseSelect.value
     );
+  }
+
+  function iamLoadIsCurrent(context, loadVersion) {
+    return contextIsCurrent(context) && loadVersion === iamLoadVersion;
   }
 
   function fillSelect(select, items, label) {
@@ -933,7 +945,7 @@ async function initEnterpriseTasks() {
     return row;
   }
 
-  function iamAccountCard(account, credentials, context) {
+  function iamAccountCard(account, credentialPage, context) {
     const card = document.createElement("article");
     card.className = "enterprise-iam-account";
 
@@ -1066,21 +1078,48 @@ async function initEnterpriseTasks() {
     issueControls.append(lifetimeLabel, issue);
     const credentialList = document.createElement("div");
     credentialList.className = "enterprise-credential-list";
-    if (credentials === null) {
+    if (credentialPage === null) {
       issue.disabled = true;
       const unavailable = document.createElement("small");
       unavailable.textContent = "Credential list unavailable. Refresh IAM before issuing another credential.";
       credentialList.appendChild(unavailable);
-    } else if (credentials.length === 0) {
+    } else if (credentialPage.items.length === 0) {
       const noCredentials = document.createElement("small");
       noCredentials.textContent = "No credentials issued.";
       credentialList.appendChild(noCredentials);
     } else {
-      for (const credential of credentials) {
+      for (const credential of credentialPage.items) {
         credentialList.appendChild(credentialRow(account, credential, context));
       }
     }
     credentialSection.append(credentialTitle, issueControls, credentialList);
+    if (credentialPage !== null && credentialPage.total > iamPageSize) {
+      const credentialPagination = document.createElement("div");
+      credentialPagination.className = "enterprise-task-pagination";
+      const previous = document.createElement("button");
+      previous.className = "btn btn-ghost btn-small";
+      previous.type = "button";
+      previous.textContent = "Previous";
+      previous.disabled = credentialPage.offset === 0;
+      const status = document.createElement("span");
+      const first = credentialPage.offset + 1;
+      status.textContent = `${first}–${credentialPage.offset + credentialPage.items.length} of ${credentialPage.total}`;
+      const next = document.createElement("button");
+      next.className = "btn btn-ghost btn-small";
+      next.type = "button";
+      next.textContent = "Next";
+      next.disabled = credentialPage.offset + credentialPage.items.length >= credentialPage.total;
+      previous.addEventListener("click", async () => {
+        credentialOffsets.set(account.id, Math.max(0, credentialPage.offset - iamPageSize));
+        await loadIamAccounts(context);
+      });
+      next.addEventListener("click", async () => {
+        credentialOffsets.set(account.id, credentialPage.offset + iamPageSize);
+        await loadIamAccounts(context);
+      });
+      credentialPagination.append(previous, status, next);
+      credentialSection.appendChild(credentialPagination);
+    }
     card.appendChild(credentialSection);
 
     issue.addEventListener("click", async () => {
@@ -1207,25 +1246,38 @@ async function initEnterpriseTasks() {
     pageStatus.textContent = `${first}–${taskOffset + count} of ${total}`;
   }
 
+  function renderIamPagination(total, count) {
+    iamPagination.hidden = total <= iamPageSize;
+    iamPreviousPage.disabled = iamAccountOffset === 0;
+    iamNextPage.disabled = iamAccountOffset + count >= total;
+    const first = total === 0 ? 0 : iamAccountOffset + 1;
+    iamPageStatus.textContent = `${first}–${iamAccountOffset + count} of ${total}`;
+  }
+
   async function loadIamAccounts(providedContext = null) {
     const context = providedContext || selectedContext();
     if (!context.enterpriseId || !contextIsCurrent(context)) return;
+    const loadVersion = ++iamLoadVersion;
     iamLoading.hidden = false;
     iamEmpty.hidden = true;
     iamError.hidden = true;
+    iamPagination.hidden = true;
     iamList.replaceChildren();
     let accountResult;
     try {
       accountResult = await api(
-        enterprisePathFor(context.enterpriseId, "/iam-accounts?limit=100"),
+        enterprisePathFor(
+          context.enterpriseId,
+          `/iam-accounts?limit=${iamPageSize}&offset=${iamAccountOffset}`,
+        ),
       );
     } catch {
-      if (!contextIsCurrent(context)) return;
+      if (!iamLoadIsCurrent(context, loadVersion)) return;
       iamLoading.hidden = true;
       showIamError(null, "IAM accounts could not be loaded. Check the connection and retry.");
       return;
     }
-    if (!contextIsCurrent(context)) return;
+    if (!iamLoadIsCurrent(context, loadVersion)) return;
     if (responseNeedsLogin(accountResult)) return;
     if (accountResult.status !== 200) {
       iamLoading.hidden = true;
@@ -1234,32 +1286,66 @@ async function initEnterpriseTasks() {
     }
 
     const accountItems = accountResult.body.items;
+    if (iamAccountOffset > 0 && accountResult.body.total > 0 && accountItems.length === 0) {
+      iamAccountOffset =
+        Math.floor((accountResult.body.total - 1) / iamPageSize) * iamPageSize;
+      await loadIamAccounts(context);
+      return;
+    }
+    if (accountResult.body.total === 0) iamAccountOffset = 0;
     const credentialResults = await Promise.all(
       accountItems.map(async (account) => {
+        const offset = credentialOffsets.get(account.id) || 0;
         try {
-          return await api(
-            enterprisePathFor(
-              context.enterpriseId,
-              `/iam-accounts/${encodeURIComponent(account.id)}/credentials?limit=100`,
-            ),
+          const result = await api(
+            enterprisePathFor(context.enterpriseId, `/iam-accounts/${encodeURIComponent(account.id)}/credentials?limit=${iamPageSize}&offset=${offset}`),
           );
+          return { result, offset };
         } catch {
           return null;
         }
       }),
     );
-    if (!contextIsCurrent(context)) return;
+    if (!iamLoadIsCurrent(context, loadVersion)) return;
+
+    let credentialOffsetChanged = false;
+    for (let index = 0; index < accountItems.length; index += 1) {
+      const entry = credentialResults[index];
+      if (
+        entry &&
+        entry.result.status === 200 &&
+        entry.offset > 0 &&
+        entry.result.body.total > 0 &&
+        entry.result.body.items.length === 0
+      ) {
+        credentialOffsets.set(
+          accountItems[index].id,
+          Math.floor((entry.result.body.total - 1) / iamPageSize) * iamPageSize,
+        );
+        credentialOffsetChanged = true;
+      }
+    }
+    if (credentialOffsetChanged) {
+      await loadIamAccounts(context);
+      return;
+    }
+
     iamLoading.hidden = true;
     iamList.replaceChildren();
     let credentialListFailed = false;
     for (let index = 0; index < accountItems.length; index += 1) {
-      const result = credentialResults[index];
+      const entry = credentialResults[index];
+      const result = entry && entry.result;
       if (result && responseNeedsLogin(result)) return;
       if (!result || result.status !== 200) credentialListFailed = true;
-      const credentials = result && result.status === 200 ? result.body.items : null;
-      iamList.appendChild(iamAccountCard(accountItems[index], credentials, context));
+      const credentialPage =
+        result && result.status === 200
+          ? { items: result.body.items, total: result.body.total, offset: entry.offset }
+          : null;
+      iamList.appendChild(iamAccountCard(accountItems[index], credentialPage, context));
     }
     iamEmpty.hidden = accountItems.length !== 0;
+    renderIamPagination(accountResult.body.total, accountItems.length);
     if (credentialListFailed) {
       showIamError(null, "Some credential lists could not be loaded. Refresh before making changes.");
     }
@@ -1313,10 +1399,12 @@ async function initEnterpriseTasks() {
   }
 
   function clearEnterpriseData() {
+    iamLoadVersion += 1;
     clearIssuedToken();
     clearIamFeedback();
     iamList.replaceChildren();
     iamEmpty.hidden = true;
+    iamPagination.hidden = true;
     taskList.replaceChildren();
     pagination.hidden = true;
     taskError.hidden = true;
@@ -1329,6 +1417,8 @@ async function initEnterpriseTasks() {
   async function loadSelectedEnterprise() {
     selectionVersion += 1;
     taskOffset = 0;
+    iamAccountOffset = 0;
+    credentialOffsets.clear();
     clearEnterpriseData();
     const context = selectedContext();
     await Promise.allSettled([loadIamAccounts(context), loadEnterpriseResources(context)]);
@@ -1378,6 +1468,14 @@ async function initEnterpriseTasks() {
   });
   enterpriseRefresh.addEventListener("click", loadEnterprises);
   iamRefresh.addEventListener("click", () => loadIamAccounts());
+  iamPreviousPage.addEventListener("click", async () => {
+    iamAccountOffset = Math.max(0, iamAccountOffset - iamPageSize);
+    await loadIamAccounts();
+  });
+  iamNextPage.addEventListener("click", async () => {
+    iamAccountOffset += iamPageSize;
+    await loadIamAccounts();
+  });
   document.getElementById("enterprise-tasks-refresh").addEventListener("click", loadEnterpriseResources);
   previousPage.addEventListener("click", async () => {
     taskOffset = Math.max(0, taskOffset - taskPageSize);
