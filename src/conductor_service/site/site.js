@@ -732,26 +732,66 @@ async function initServicesPage() {
 async function initEnterpriseTasks() {
   const prefix = "/api/conductor/enterprise/v1";
   const enterpriseSelect = document.getElementById("enterprise-select");
+  const enterpriseContent = document.getElementById("enterprise-content");
+  const enterpriseLoading = document.getElementById("enterprise-loading");
+  const enterpriseEmpty = document.getElementById("enterprise-empty");
+  const enterpriseError = document.getElementById("enterprise-error");
+  const enterpriseRefresh = document.getElementById("enterprise-refresh");
+  const iamCreateForm = document.getElementById("enterprise-iam-create-form");
+  const iamCreateButton = document.getElementById("enterprise-iam-create");
+  const iamName = document.getElementById("enterprise-iam-name");
+  const iamCreatePermissions = document.getElementById("enterprise-iam-create-permissions");
+  const iamList = document.getElementById("enterprise-iam-list");
+  const iamLoading = document.getElementById("enterprise-iam-loading");
+  const iamEmpty = document.getElementById("enterprise-iam-empty");
+  const iamError = document.getElementById("enterprise-iam-error");
+  const iamSuccess = document.getElementById("enterprise-iam-success");
+  const iamRefresh = document.getElementById("enterprise-iam-refresh");
+  const tokenPanel = document.getElementById("enterprise-token");
+  const tokenValue = document.getElementById("enterprise-token-value");
+  const tokenExpiry = document.getElementById("enterprise-token-expiry");
+  const tokenCopy = document.getElementById("enterprise-token-copy");
+  const tokenDismiss = document.getElementById("enterprise-token-dismiss");
   const endpointSelect = document.getElementById("enterprise-endpoint-select");
   const modelSelect = document.getElementById("enterprise-model-select");
   const sessionSelect = document.getElementById("enterprise-session-select");
-  const forms = document.getElementById("enterprise-task-forms");
-  const list = document.getElementById("enterprise-task-list");
-  const loading = document.getElementById("enterprise-tasks-loading");
-  const empty = document.getElementById("enterprise-tasks-empty");
-  const error = document.getElementById("enterprise-tasks-error");
+  const taskList = document.getElementById("enterprise-task-list");
+  const taskLoading = document.getElementById("enterprise-tasks-loading");
+  const taskError = document.getElementById("enterprise-tasks-error");
   const pagination = document.getElementById("enterprise-task-pagination");
   const previousPage = document.getElementById("enterprise-tasks-previous");
   const nextPage = document.getElementById("enterprise-tasks-next");
   const pageStatus = document.getElementById("enterprise-task-page-status");
   const taskPageSize = 100;
+  const iamPermissions = [
+    ["tasks:create", "Create tasks"],
+    ["tasks:read", "Read tasks"],
+    ["tasks:cancel", "Cancel tasks"],
+    ["tasks:answer", "Answer tasks"],
+    ["config:read", "Read configuration"],
+    ["config:write", "Change configuration"],
+  ];
   const sessionRequest = { fingerprint: null, key: null };
   const followupRequest = { fingerprint: null, key: null };
   let taskOffset = 0;
   let endpoints = [];
+  let selectionVersion = 0;
+  let credentialRequestPending = false;
 
-  const enterprisePath = (suffix) =>
-    `${prefix}/enterprises/${encodeURIComponent(enterpriseSelect.value)}${suffix}`;
+  const enterprisePathFor = (enterpriseId, suffix) =>
+    `${prefix}/enterprises/${encodeURIComponent(enterpriseId)}${suffix}`;
+
+  const enterprisePath = (suffix) => enterprisePathFor(enterpriseSelect.value, suffix);
+
+  function selectedContext() {
+    return { enterpriseId: enterpriseSelect.value, version: selectionVersion };
+  }
+
+  function contextIsCurrent(context) {
+    return (
+      context.version === selectionVersion && context.enterpriseId === enterpriseSelect.value
+    );
+  }
 
   function fillSelect(select, items, label) {
     select.replaceChildren();
@@ -764,9 +804,324 @@ async function initEnterpriseTasks() {
     select.disabled = items.length === 0;
   }
 
-  function showError(body, fallback) {
-    error.textContent = errorText(body, fallback);
-    error.hidden = false;
+  function showTaskError(body, fallback) {
+    taskError.textContent = errorText(body, fallback);
+    taskError.hidden = false;
+  }
+
+  function clearIamFeedback() {
+    iamError.hidden = true;
+    iamError.textContent = "";
+    iamSuccess.hidden = true;
+    iamSuccess.textContent = "";
+  }
+
+  function showIamError(body, fallback) {
+    iamSuccess.hidden = true;
+    iamError.textContent = errorText(body, fallback);
+    iamError.hidden = false;
+  }
+
+  function showIamMessage(message) {
+    iamError.hidden = true;
+    iamSuccess.textContent = message;
+    iamSuccess.hidden = false;
+  }
+
+  function clearIssuedToken() {
+    tokenPanel.hidden = true;
+    tokenValue.textContent = "";
+    tokenExpiry.textContent = "";
+  }
+
+  function showIssuedToken(token, credential) {
+    tokenValue.textContent = token;
+    tokenExpiry.textContent = `Expires ${formatLastSeen(credential.expires_at)}`;
+    tokenPanel.hidden = false;
+    tokenCopy.focus();
+  }
+
+  function selectedPermissions(container) {
+    return Array.from(container.querySelectorAll('input[name="permissions"]:checked')).map(
+      (input) => input.value,
+    );
+  }
+
+  function permissionFields(selected) {
+    const fieldset = document.createElement("fieldset");
+    fieldset.className = "enterprise-permissions";
+    const legend = document.createElement("legend");
+    legend.textContent = "Permissions";
+    fieldset.appendChild(legend);
+    const selectedSet = new Set(selected);
+    for (const [value, text] of iamPermissions) {
+      const label = document.createElement("label");
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.name = "permissions";
+      input.value = value;
+      input.checked = selectedSet.has(value);
+      label.append(input, document.createTextNode(` ${text}`));
+      fieldset.appendChild(label);
+    }
+    return fieldset;
+  }
+
+  function setCredentialRequestPending(pending) {
+    credentialRequestPending = pending;
+    enterpriseSelect.disabled = pending;
+    enterpriseRefresh.disabled = pending;
+    iamRefresh.disabled = pending;
+  }
+
+  function responseNeedsLogin(result) {
+    if (result.status !== 401) return false;
+    goToLogin();
+    return true;
+  }
+
+  function credentialRow(account, credential, context) {
+    const row = document.createElement("div");
+    row.className = "enterprise-credential-row";
+
+    const details = document.createElement("div");
+    const identifier = document.createElement("code");
+    identifier.textContent = credential.id;
+    const metadata = document.createElement("small");
+    metadata.textContent = credential.revoked_at
+      ? `Revoked ${formatLastSeen(credential.revoked_at)}`
+      : `Expires ${formatLastSeen(credential.expires_at)}`;
+    details.append(identifier, metadata);
+    row.appendChild(details);
+
+    if (!credential.revoked_at) {
+      const revoke = document.createElement("button");
+      revoke.className = "btn btn-danger btn-small";
+      revoke.type = "button";
+      revoke.textContent = "Revoke";
+      revoke.addEventListener("click", async () => {
+        if (!window.confirm("Revoke this credential? Programs using it will lose access immediately.")) {
+          return;
+        }
+        revoke.disabled = true;
+        clearIamFeedback();
+        try {
+          const result = await api(
+            enterprisePathFor(
+              context.enterpriseId,
+              `/iam-accounts/${encodeURIComponent(account.id)}/credentials/${encodeURIComponent(credential.id)}`,
+            ),
+            { method: "DELETE" },
+          );
+          if (!contextIsCurrent(context)) return;
+          if (responseNeedsLogin(result)) return;
+          if (result.status !== 204) {
+            revoke.disabled = false;
+            showIamError(result.body, "The credential could not be revoked.");
+            return;
+          }
+          showIamMessage("Credential revoked.");
+          await loadIamAccounts(context);
+        } catch {
+          if (!contextIsCurrent(context)) return;
+          revoke.disabled = false;
+          showIamError(null, "The credential revocation could not be confirmed. Refresh before retrying.");
+        }
+      });
+      row.appendChild(revoke);
+    }
+    return row;
+  }
+
+  function iamAccountCard(account, credentials, context) {
+    const card = document.createElement("article");
+    card.className = "enterprise-iam-account";
+
+    const heading = document.createElement("div");
+    heading.className = "enterprise-iam-account-heading";
+    const title = document.createElement("strong");
+    title.textContent = account.name;
+    const state = document.createElement("span");
+    state.className = account.enabled ? "enterprise-state enabled" : "enterprise-state disabled";
+    state.textContent = account.enabled ? "Enabled" : "Disabled";
+    heading.append(title, state);
+    card.appendChild(heading);
+
+    const editForm = document.createElement("form");
+    editForm.className = "enterprise-iam-edit";
+    const nameLabel = document.createElement("label");
+    nameLabel.className = "enterprise-field";
+    const nameText = document.createElement("span");
+    nameText.textContent = "Account name";
+    const nameInput = document.createElement("input");
+    nameInput.maxLength = 80;
+    nameInput.required = true;
+    nameInput.value = account.name;
+    nameLabel.append(nameText, nameInput);
+    const permissions = permissionFields(account.permissions);
+    const editActions = document.createElement("div");
+    editActions.className = "enterprise-inline-actions";
+    const save = document.createElement("button");
+    save.className = "btn btn-primary btn-small";
+    save.type = "submit";
+    save.textContent = "Save changes";
+    const toggle = document.createElement("button");
+    toggle.className = account.enabled ? "btn btn-danger btn-small" : "btn btn-ghost btn-small";
+    toggle.type = "button";
+    toggle.textContent = account.enabled ? "Disable account" : "Enable account";
+    editActions.append(save, toggle);
+    editForm.append(nameLabel, permissions, editActions);
+    card.appendChild(editForm);
+
+    editForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const chosen = selectedPermissions(permissions);
+      if (chosen.length === 0) {
+        showIamError(null, "Select at least one permission.");
+        return;
+      }
+      save.disabled = true;
+      clearIamFeedback();
+      try {
+        const result = await api(
+          enterprisePathFor(context.enterpriseId, `/iam-accounts/${encodeURIComponent(account.id)}`),
+          {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ name: nameInput.value, permissions: chosen }),
+          },
+        );
+        if (!contextIsCurrent(context)) return;
+        if (responseNeedsLogin(result)) return;
+        if (result.status !== 200) {
+          save.disabled = false;
+          showIamError(result.body, "The IAM account changes were not accepted.");
+          return;
+        }
+        showIamMessage("IAM account updated.");
+        await loadIamAccounts(context);
+      } catch {
+        if (!contextIsCurrent(context)) return;
+        save.disabled = false;
+        showIamError(null, "The account update could not be confirmed. Refresh before retrying.");
+      }
+    });
+
+    toggle.addEventListener("click", async () => {
+      toggle.disabled = true;
+      clearIamFeedback();
+      try {
+        const result = await api(
+          enterprisePathFor(context.enterpriseId, `/iam-accounts/${encodeURIComponent(account.id)}`),
+          {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ enabled: !account.enabled }),
+          },
+        );
+        if (!contextIsCurrent(context)) return;
+        if (responseNeedsLogin(result)) return;
+        if (result.status !== 200) {
+          toggle.disabled = false;
+          showIamError(result.body, "The IAM account state could not be changed.");
+          return;
+        }
+        showIamMessage(account.enabled ? "IAM account disabled." : "IAM account enabled.");
+        await loadIamAccounts(context);
+      } catch {
+        if (!contextIsCurrent(context)) return;
+        toggle.disabled = false;
+        showIamError(null, "The account state change could not be confirmed. Refresh before retrying.");
+      }
+    });
+
+    const credentialSection = document.createElement("section");
+    credentialSection.className = "enterprise-credentials";
+    const credentialTitle = document.createElement("h3");
+    credentialTitle.textContent = "Credentials";
+    const issueControls = document.createElement("div");
+    issueControls.className = "enterprise-credential-issue";
+    const lifetimeLabel = document.createElement("label");
+    lifetimeLabel.className = "enterprise-field";
+    const lifetimeText = document.createElement("span");
+    lifetimeText.textContent = "Lifetime";
+    const lifetime = document.createElement("select");
+    for (const [value, text] of [
+      ["3600", "1 hour"],
+      ["86400", "1 day"],
+      ["2592000", "30 days"],
+      ["7776000", "90 days"],
+    ]) {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = text;
+      if (value === "2592000") option.selected = true;
+      lifetime.appendChild(option);
+    }
+    lifetimeLabel.append(lifetimeText, lifetime);
+    const issue = document.createElement("button");
+    issue.className = "btn btn-primary btn-small";
+    issue.type = "button";
+    issue.textContent = "Issue credential";
+    issueControls.append(lifetimeLabel, issue);
+    const credentialList = document.createElement("div");
+    credentialList.className = "enterprise-credential-list";
+    if (credentials === null) {
+      issue.disabled = true;
+      const unavailable = document.createElement("small");
+      unavailable.textContent = "Credential list unavailable. Refresh IAM before issuing another credential.";
+      credentialList.appendChild(unavailable);
+    } else if (credentials.length === 0) {
+      const noCredentials = document.createElement("small");
+      noCredentials.textContent = "No credentials issued.";
+      credentialList.appendChild(noCredentials);
+    } else {
+      for (const credential of credentials) {
+        credentialList.appendChild(credentialRow(account, credential, context));
+      }
+    }
+    credentialSection.append(credentialTitle, issueControls, credentialList);
+    card.appendChild(credentialSection);
+
+    issue.addEventListener("click", async () => {
+      if (credentialRequestPending) return;
+      clearIamFeedback();
+      clearIssuedToken();
+      issue.disabled = true;
+      setCredentialRequestPending(true);
+      try {
+        const result = await postJson(
+          enterprisePathFor(
+            context.enterpriseId,
+            `/iam-accounts/${encodeURIComponent(account.id)}/credentials`,
+          ),
+          { ttl_seconds: Number(lifetime.value) },
+        );
+        if (!contextIsCurrent(context)) return;
+        if (responseNeedsLogin(result)) return;
+        if (
+          result.status !== 201 ||
+          !result.body ||
+          typeof result.body.token !== "string" ||
+          !result.body.credential
+        ) {
+          issue.disabled = false;
+          showIamError(result.body, "The credential was not issued.");
+          return;
+        }
+        showIssuedToken(result.body.token, result.body.credential);
+        showIamMessage("Credential issued. Copy the Token before closing it.");
+        await loadIamAccounts(context);
+      } catch {
+        if (!contextIsCurrent(context)) return;
+        issue.disabled = false;
+        showIamError(null, "Credential issuance could not be confirmed. Refresh before retrying.");
+      } finally {
+        if (contextIsCurrent(context)) setCredentialRequestPending(false);
+      }
+    });
+
+    return card;
   }
 
   function syncModels() {
@@ -780,21 +1135,26 @@ async function initEnterpriseTasks() {
   }
 
   async function showTaskDetail(taskId, target) {
-    const result = await api(enterprisePath(`/tasks/${encodeURIComponent(taskId)}`));
-    if (result.status !== 200) {
-      target.textContent = errorText(result.body, "Task details are unavailable.");
-      return;
+    try {
+      const result = await api(enterprisePath(`/tasks/${encodeURIComponent(taskId)}`));
+      if (responseNeedsLogin(result)) return;
+      if (result.status !== 200) {
+        target.textContent = errorText(result.body, "Task details are unavailable.");
+        return;
+      }
+      const task = result.body;
+      const parts = [];
+      if (task.response) parts.push(task.response);
+      if (task.waiting) parts.push(`Waiting: ${task.waiting.title || task.waiting.description}`);
+      if (task.error) parts.push(`${task.error.code} · ${task.error.message}`);
+      target.textContent = parts.join("\n") || "No response yet.";
+    } catch {
+      target.textContent = "network · Task details could not be loaded.";
     }
-    const task = result.body;
-    const parts = [];
-    if (task.response) parts.push(task.response);
-    if (task.waiting) parts.push(`Waiting: ${task.waiting.title || task.waiting.description}`);
-    if (task.error) parts.push(`${task.error.code} · ${task.error.message}`);
-    target.textContent = parts.join("\n") || "No response yet.";
   }
 
   function renderTasks(items) {
-    list.replaceChildren();
+    taskList.replaceChildren();
     const terminal = new Set(["completed", "failed", "cancelled", "timed_out", "incomplete"]);
     for (const task of items) {
       const row = document.createElement("div");
@@ -826,15 +1186,16 @@ async function initEnterpriseTasks() {
         cancel.addEventListener("click", async () => {
           cancel.disabled = true;
           const result = await postJson(enterprisePath(`/tasks/${encodeURIComponent(task.id)}/cancel`), {});
+          if (responseNeedsLogin(result)) return;
           if (result.status !== 200 && result.status !== 202) {
-            showError(result.body, "Task cancellation failed.");
+            showTaskError(result.body, "Task cancellation failed.");
           }
           await loadEnterpriseResources();
         });
         row.append(cancel);
       }
       row.append(detail);
-      list.appendChild(row);
+      taskList.appendChild(row);
     }
   }
 
@@ -846,18 +1207,93 @@ async function initEnterpriseTasks() {
     pageStatus.textContent = `${first}–${taskOffset + count} of ${total}`;
   }
 
-  async function loadEnterpriseResources() {
-    if (!enterpriseSelect.value) return;
-    loading.hidden = false;
-    error.hidden = true;
-    const [endpointResult, sessionResult, taskResult] = await Promise.all([
-      api(enterprisePath("/llm-endpoints?limit=100")),
-      api(enterprisePath("/sessions?limit=100")),
-      api(enterprisePath(`/tasks?limit=${taskPageSize}&offset=${taskOffset}`)),
-    ]);
-    loading.hidden = true;
+  async function loadIamAccounts(providedContext = null) {
+    const context = providedContext || selectedContext();
+    if (!context.enterpriseId || !contextIsCurrent(context)) return;
+    iamLoading.hidden = false;
+    iamEmpty.hidden = true;
+    iamError.hidden = true;
+    iamList.replaceChildren();
+    let accountResult;
+    try {
+      accountResult = await api(
+        enterprisePathFor(context.enterpriseId, "/iam-accounts?limit=100"),
+      );
+    } catch {
+      if (!contextIsCurrent(context)) return;
+      iamLoading.hidden = true;
+      showIamError(null, "IAM accounts could not be loaded. Check the connection and retry.");
+      return;
+    }
+    if (!contextIsCurrent(context)) return;
+    if (responseNeedsLogin(accountResult)) return;
+    if (accountResult.status !== 200) {
+      iamLoading.hidden = true;
+      showIamError(accountResult.body, "IAM accounts could not be loaded.");
+      return;
+    }
+
+    const accountItems = accountResult.body.items;
+    const credentialResults = await Promise.all(
+      accountItems.map(async (account) => {
+        try {
+          return await api(
+            enterprisePathFor(
+              context.enterpriseId,
+              `/iam-accounts/${encodeURIComponent(account.id)}/credentials?limit=100`,
+            ),
+          );
+        } catch {
+          return null;
+        }
+      }),
+    );
+    if (!contextIsCurrent(context)) return;
+    iamLoading.hidden = true;
+    iamList.replaceChildren();
+    let credentialListFailed = false;
+    for (let index = 0; index < accountItems.length; index += 1) {
+      const result = credentialResults[index];
+      if (result && responseNeedsLogin(result)) return;
+      if (!result || result.status !== 200) credentialListFailed = true;
+      const credentials = result && result.status === 200 ? result.body.items : null;
+      iamList.appendChild(iamAccountCard(accountItems[index], credentials, context));
+    }
+    iamEmpty.hidden = accountItems.length !== 0;
+    if (credentialListFailed) {
+      showIamError(null, "Some credential lists could not be loaded. Refresh before making changes.");
+    }
+  }
+
+  async function loadEnterpriseResources(providedContext = null) {
+    const context = providedContext || selectedContext();
+    if (!context.enterpriseId || !contextIsCurrent(context)) return;
+    taskLoading.hidden = false;
+    taskError.hidden = true;
+    let results;
+    try {
+      results = await Promise.all([
+        api(enterprisePathFor(context.enterpriseId, "/llm-endpoints?limit=100")),
+        api(enterprisePathFor(context.enterpriseId, "/sessions?limit=100")),
+        api(
+          enterprisePathFor(
+            context.enterpriseId,
+            `/tasks?limit=${taskPageSize}&offset=${taskOffset}`,
+          ),
+        ),
+      ]);
+    } catch {
+      if (!contextIsCurrent(context)) return;
+      taskLoading.hidden = true;
+      showTaskError(null, "Enterprise tasks could not be loaded. Check the connection and retry.");
+      return;
+    }
+    if (!contextIsCurrent(context)) return;
+    const [endpointResult, sessionResult, taskResult] = results;
+    taskLoading.hidden = true;
+    if ([endpointResult, sessionResult, taskResult].some(responseNeedsLogin)) return;
     if (endpointResult.status !== 200 || sessionResult.status !== 200 || taskResult.status !== 200) {
-      showError(
+      showTaskError(
         endpointResult.body || sessionResult.body || taskResult.body,
         "Enterprise tasks could not be loaded.",
       );
@@ -865,7 +1301,7 @@ async function initEnterpriseTasks() {
     }
     if (taskOffset > 0 && taskResult.body.total > 0 && taskResult.body.items.length === 0) {
       taskOffset = Math.floor((taskResult.body.total - 1) / taskPageSize) * taskPageSize;
-      await loadEnterpriseResources();
+      await loadEnterpriseResources(context);
       return;
     }
     endpoints = endpointResult.body.items.filter((item) => item.enabled);
@@ -876,30 +1312,72 @@ async function initEnterpriseTasks() {
     renderTaskPagination(taskResult.body.total, taskResult.body.items.length);
   }
 
+  function clearEnterpriseData() {
+    clearIssuedToken();
+    clearIamFeedback();
+    iamList.replaceChildren();
+    iamEmpty.hidden = true;
+    taskList.replaceChildren();
+    pagination.hidden = true;
+    taskError.hidden = true;
+    endpoints = [];
+    fillSelect(endpointSelect, [], (item) => item.id);
+    fillSelect(modelSelect, [], (item) => item.id);
+    fillSelect(sessionSelect, [], (item) => item.id);
+  }
+
+  async function loadSelectedEnterprise() {
+    selectionVersion += 1;
+    taskOffset = 0;
+    clearEnterpriseData();
+    const context = selectedContext();
+    await Promise.allSettled([loadIamAccounts(context), loadEnterpriseResources(context)]);
+  }
+
   async function loadEnterprises() {
-    loading.hidden = false;
-    error.hidden = true;
-    const result = await api(`${prefix}/enterprises?limit=100`);
-    loading.hidden = true;
+    if (credentialRequestPending) return;
+    const previousId = enterpriseSelect.value;
+    enterpriseLoading.hidden = false;
+    enterpriseError.hidden = true;
+    let result;
+    try {
+      result = await api(`${prefix}/enterprises?limit=100`);
+    } catch {
+      enterpriseLoading.hidden = true;
+      enterpriseError.textContent =
+        "network · Enterprises could not be loaded. Check the connection and retry.";
+      enterpriseError.hidden = false;
+      return;
+    }
+    enterpriseLoading.hidden = true;
     if (result.status === 401) {
       goToLogin();
       return;
     }
     if (result.status !== 200) {
-      showError(result.body, "Enterprises could not be loaded.");
+      enterpriseError.textContent = errorText(result.body, "Enterprises could not be loaded.");
+      enterpriseError.hidden = false;
       return;
     }
     fillSelect(enterpriseSelect, result.body.items, (item) => item.name);
-    empty.hidden = result.body.items.length !== 0;
-    forms.hidden = result.body.items.length === 0;
-    if (result.body.items.length !== 0) await loadEnterpriseResources();
+    if (result.body.items.some((item) => item.id === previousId)) enterpriseSelect.value = previousId;
+    const hasEnterprise = result.body.items.length !== 0;
+    enterpriseEmpty.hidden = hasEnterprise;
+    enterpriseContent.hidden = !hasEnterprise;
+    if (hasEnterprise) await loadSelectedEnterprise();
+    else {
+      selectionVersion += 1;
+      clearEnterpriseData();
+    }
   }
 
   endpointSelect.addEventListener("change", syncModels);
   enterpriseSelect.addEventListener("change", async () => {
-    taskOffset = 0;
-    await loadEnterpriseResources();
+    if (credentialRequestPending) return;
+    await loadSelectedEnterprise();
   });
+  enterpriseRefresh.addEventListener("click", loadEnterprises);
+  iamRefresh.addEventListener("click", () => loadIamAccounts());
   document.getElementById("enterprise-tasks-refresh").addEventListener("click", loadEnterpriseResources);
   previousPage.addEventListener("click", async () => {
     taskOffset = Math.max(0, taskOffset - taskPageSize);
@@ -909,8 +1387,60 @@ async function initEnterpriseTasks() {
     taskOffset += taskPageSize;
     await loadEnterpriseResources();
   });
+
+  tokenDismiss.addEventListener("click", () => {
+    clearIssuedToken();
+    showIamMessage("The one-time Token was cleared from this page.");
+  });
+  tokenCopy.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(tokenValue.textContent);
+      showIamMessage("Token copied.");
+    } catch {
+      showIamError(null, "The Token could not be copied. Select the text and copy it manually.");
+    }
+  });
+
+  iamCreateForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const context = selectedContext();
+    const permissions = selectedPermissions(iamCreatePermissions);
+    if (permissions.length === 0) {
+      showIamError(null, "Select at least one permission.");
+      return;
+    }
+    iamCreateButton.disabled = true;
+    clearIamFeedback();
+    try {
+      const result = await postJson(
+        enterprisePathFor(context.enterpriseId, "/iam-accounts"),
+        { name: iamName.value, permissions },
+      );
+      if (!contextIsCurrent(context)) return;
+      if (responseNeedsLogin(result)) return;
+      if (result.status !== 201) {
+        iamCreateButton.disabled = false;
+        showIamError(result.body, "The IAM account was not created.");
+        return;
+      }
+      iamName.value = "";
+      for (const input of iamCreatePermissions.querySelectorAll('input[name="permissions"]')) {
+        input.checked = false;
+      }
+      iamCreateButton.disabled = false;
+      showIamMessage("IAM account created. Issue a credential when the account is ready.");
+      await loadIamAccounts(context);
+    } catch {
+      if (!contextIsCurrent(context)) return;
+      showIamError(null, "Account creation could not be confirmed. Refresh before retrying.");
+    } finally {
+      iamCreateButton.disabled = false;
+    }
+  });
+
   document.getElementById("enterprise-session-form").addEventListener("submit", async (event) => {
     event.preventDefault();
+    const context = selectedContext();
     const text = document.getElementById("enterprise-first-task").value;
     const payload = {
       llm_endpoint_id: endpointSelect.value,
@@ -921,21 +1451,29 @@ async function initEnterpriseTasks() {
       enterprise_id: enterpriseSelect.value,
       ...payload,
     });
-    const result = await api(enterprisePath("/sessions"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "Idempotency-Key": requestKey },
-      body: JSON.stringify(payload),
-    });
-    if (result.status !== 202) showError(result.body, "Session creation failed.");
-    else {
-      clearRequestKey(sessionRequest);
-      document.getElementById("enterprise-first-task").value = "";
-      taskOffset = 0;
+    try {
+      const result = await api(enterprisePathFor(context.enterpriseId, "/sessions"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Idempotency-Key": requestKey },
+        body: JSON.stringify(payload),
+      });
+      if (!contextIsCurrent(context) || responseNeedsLogin(result)) return;
+      if (result.status !== 202) showTaskError(result.body, "Session creation failed.");
+      else {
+        clearRequestKey(sessionRequest);
+        document.getElementById("enterprise-first-task").value = "";
+        taskOffset = 0;
+      }
+      await loadEnterpriseResources(context);
+    } catch {
+      if (contextIsCurrent(context)) {
+        showTaskError(null, "Session creation could not be confirmed. Refresh before retrying.");
+      }
     }
-    await loadEnterpriseResources();
   });
   document.getElementById("enterprise-followup-form").addEventListener("submit", async (event) => {
     event.preventDefault();
+    const context = selectedContext();
     const text = document.getElementById("enterprise-followup-task").value;
     const sessionId = sessionSelect.value;
     const payload = { text };
@@ -944,21 +1482,31 @@ async function initEnterpriseTasks() {
       session_id: sessionId,
       ...payload,
     });
-    const result = await api(
-      enterprisePath(`/sessions/${encodeURIComponent(sessionId)}/tasks`),
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "Idempotency-Key": requestKey },
-        body: JSON.stringify(payload),
-      },
-    );
-    if (result.status !== 202) showError(result.body, "Task submission failed.");
-    else {
-      clearRequestKey(followupRequest);
-      document.getElementById("enterprise-followup-task").value = "";
-      taskOffset = 0;
+    try {
+      const result = await api(
+        enterprisePathFor(
+          context.enterpriseId,
+          `/sessions/${encodeURIComponent(sessionId)}/tasks`,
+        ),
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "Idempotency-Key": requestKey },
+          body: JSON.stringify(payload),
+        },
+      );
+      if (!contextIsCurrent(context) || responseNeedsLogin(result)) return;
+      if (result.status !== 202) showTaskError(result.body, "Task submission failed.");
+      else {
+        clearRequestKey(followupRequest);
+        document.getElementById("enterprise-followup-task").value = "";
+        taskOffset = 0;
+      }
+      await loadEnterpriseResources(context);
+    } catch {
+      if (contextIsCurrent(context)) {
+        showTaskError(null, "Task submission could not be confirmed. Refresh before retrying.");
+      }
     }
-    await loadEnterpriseResources();
   });
 
   await loadEnterprises();

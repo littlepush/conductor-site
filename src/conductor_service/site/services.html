@@ -59,57 +59,117 @@
         </div>
         <div class="services-error" id="services-error" role="alert" hidden></div>
       </section>
-      <section class="enterprise-tasks" aria-labelledby="enterprise-tasks-title">
+      <section class="enterprise-workspace" aria-labelledby="enterprise-title">
         <div class="services-title-row">
-          <span class="services-title" id="enterprise-tasks-title">Enterprise tasks</span>
-          <button class="btn btn-ghost btn-small" type="button" id="enterprise-tasks-refresh">Refresh</button>
+          <span class="services-title" id="enterprise-title">Enterprise</span>
+          <button class="btn btn-ghost btn-small" type="button" id="enterprise-refresh">Refresh</button>
         </div>
         <label class="enterprise-field">
           <span>Enterprise</span>
           <select id="enterprise-select"></select>
         </label>
-        <div class="enterprise-task-forms" id="enterprise-task-forms" hidden>
-          <form class="enterprise-task-form" id="enterprise-session-form">
-            <strong>New session</strong>
-            <label class="enterprise-field">
-              <span>LLM endpoint</span>
-              <select id="enterprise-endpoint-select" required></select>
-            </label>
-            <label class="enterprise-field">
-              <span>Model</span>
-              <select id="enterprise-model-select" required></select>
-            </label>
-            <label class="enterprise-field">
-              <span>First task</span>
-              <textarea id="enterprise-first-task" required></textarea>
-            </label>
-            <button class="btn btn-primary" type="submit">Create session</button>
-          </form>
-          <form class="enterprise-task-form" id="enterprise-followup-form">
-            <strong>Continue session</strong>
-            <label class="enterprise-field">
-              <span>Session</span>
-              <select id="enterprise-session-select" required></select>
-            </label>
-            <label class="enterprise-field">
-              <span>Task</span>
-              <textarea id="enterprise-followup-task" required></textarea>
-            </label>
-            <button class="btn btn-primary" type="submit">Submit task</button>
-          </form>
+        <div class="services-loading" id="enterprise-loading" role="status">Loading enterprises…</div>
+        <div class="services-empty enterprise-empty" id="enterprise-empty" hidden>
+          <div class="services-empty-title">No enterprise assigned</div>
+          <div class="services-empty-hint">
+            Ask an authorized enterprise provisioner to create an enterprise and assign your existing Site account as its owner. After assignment, return here and refresh. You do not need enterprise-provisioning permission to manage IAM accounts.
+          </div>
         </div>
-        <div class="enterprise-task-list" id="enterprise-task-list"></div>
-        <div class="enterprise-task-pagination" id="enterprise-task-pagination" hidden>
-          <button class="btn btn-ghost btn-small" type="button" id="enterprise-tasks-previous">Previous</button>
-          <span id="enterprise-task-page-status" aria-live="polite"></span>
-          <button class="btn btn-ghost btn-small" type="button" id="enterprise-tasks-next">Next</button>
+        <div class="services-error" id="enterprise-error" role="alert" hidden></div>
+        <div id="enterprise-content" hidden>
+          <section class="enterprise-iam" aria-labelledby="enterprise-iam-title">
+            <div class="enterprise-section-heading">
+              <div>
+                <h2 id="enterprise-iam-title">IAM accounts</h2>
+                <p>Machine accounts for business programs. Credentials are issued separately.</p>
+              </div>
+              <button class="btn btn-ghost btn-small" type="button" id="enterprise-iam-refresh">Refresh IAM</button>
+            </div>
+            <form class="enterprise-panel" id="enterprise-iam-create-form">
+              <strong>Create IAM account</strong>
+              <label class="enterprise-field">
+                <span>Account name</span>
+                <input id="enterprise-iam-name" maxlength="80" required />
+              </label>
+              <fieldset class="enterprise-permissions" id="enterprise-iam-create-permissions">
+                <legend>Permissions</legend>
+                <label><input type="checkbox" name="permissions" value="tasks:create" /> Create tasks</label>
+                <label><input type="checkbox" name="permissions" value="tasks:read" /> Read tasks</label>
+                <label><input type="checkbox" name="permissions" value="tasks:cancel" /> Cancel tasks</label>
+                <label><input type="checkbox" name="permissions" value="tasks:answer" /> Answer tasks</label>
+                <label><input type="checkbox" name="permissions" value="config:read" /> Read configuration</label>
+                <label><input type="checkbox" name="permissions" value="config:write" /> Change configuration</label>
+              </fieldset>
+              <button class="btn btn-primary" type="submit" id="enterprise-iam-create">Create account</button>
+            </form>
+            <div class="enterprise-token" id="enterprise-token" role="status" hidden>
+              <div>
+                <strong>Copy this credential now</strong>
+                <p>This Token is shown once and cannot be recovered after you close it or reload the page.</p>
+              </div>
+              <code id="enterprise-token-value"></code>
+              <span id="enterprise-token-expiry"></span>
+              <div class="enterprise-token-actions">
+                <button class="btn btn-primary btn-small" type="button" id="enterprise-token-copy">Copy Token</button>
+                <button class="btn btn-ghost btn-small" type="button" id="enterprise-token-dismiss">Close</button>
+              </div>
+            </div>
+            <div class="services-loading" id="enterprise-iam-loading" role="status" hidden>Loading IAM accounts…</div>
+            <div class="services-empty enterprise-iam-empty" id="enterprise-iam-empty" hidden>
+              <div class="services-empty-title">No IAM accounts</div>
+              <div class="services-empty-hint">Create a machine account and grant only the permissions its program needs.</div>
+            </div>
+            <div class="enterprise-iam-list" id="enterprise-iam-list"></div>
+            <div class="services-error enterprise-operation-status" id="enterprise-iam-error" role="alert" hidden></div>
+            <div class="enterprise-success enterprise-operation-status" id="enterprise-iam-success" role="status" hidden></div>
+          </section>
+          <section class="enterprise-tasks" aria-labelledby="enterprise-tasks-title">
+            <div class="enterprise-section-heading">
+              <div>
+                <h2 id="enterprise-tasks-title">Enterprise tasks</h2>
+              </div>
+              <button class="btn btn-ghost btn-small" type="button" id="enterprise-tasks-refresh">Refresh tasks</button>
+            </div>
+            <div class="enterprise-task-forms" id="enterprise-task-forms">
+              <form class="enterprise-task-form" id="enterprise-session-form">
+                <strong>New session</strong>
+                <label class="enterprise-field">
+                  <span>LLM endpoint</span>
+                  <select id="enterprise-endpoint-select" required></select>
+                </label>
+                <label class="enterprise-field">
+                  <span>Model</span>
+                  <select id="enterprise-model-select" required></select>
+                </label>
+                <label class="enterprise-field">
+                  <span>First task</span>
+                  <textarea id="enterprise-first-task" required></textarea>
+                </label>
+                <button class="btn btn-primary" type="submit">Create session</button>
+              </form>
+              <form class="enterprise-task-form" id="enterprise-followup-form">
+                <strong>Continue session</strong>
+                <label class="enterprise-field">
+                  <span>Session</span>
+                  <select id="enterprise-session-select" required></select>
+                </label>
+                <label class="enterprise-field">
+                  <span>Task</span>
+                  <textarea id="enterprise-followup-task" required></textarea>
+                </label>
+                <button class="btn btn-primary" type="submit">Submit task</button>
+              </form>
+            </div>
+            <div class="enterprise-task-list" id="enterprise-task-list"></div>
+            <div class="enterprise-task-pagination" id="enterprise-task-pagination" hidden>
+              <button class="btn btn-ghost btn-small" type="button" id="enterprise-tasks-previous">Previous</button>
+              <span id="enterprise-task-page-status" aria-live="polite"></span>
+              <button class="btn btn-ghost btn-small" type="button" id="enterprise-tasks-next">Next</button>
+            </div>
+            <div class="services-loading" id="enterprise-tasks-loading" role="status" hidden>Loading enterprise tasks…</div>
+            <div class="services-error" id="enterprise-tasks-error" role="alert" hidden></div>
+          </section>
         </div>
-        <div class="services-loading" id="enterprise-tasks-loading" role="status">Loading enterprises…</div>
-        <div class="services-empty" id="enterprise-tasks-empty" hidden>
-          <div class="services-empty-title">No enterprise account</div>
-          <div class="services-empty-hint">Enterprise task forms appear after an account is assigned.</div>
-        </div>
-        <div class="services-error" id="enterprise-tasks-error" role="alert" hidden></div>
       </section>
     </main>
     <div class="modal-scrim" id="delete-scrim">
