@@ -200,11 +200,224 @@ body {
   opacity: 1;
 }
 
-.enterprise-tasks {
-  width: 100%;
-  margin-top: var(--space-32);
+.enterprise-workspace {
+  width: 1160px;
+  max-width: calc(100vw - 48px);
+  margin: var(--space-32) auto 64px;
   padding-top: var(--space-lg);
   border-top: 1px solid var(--border-subtle);
+}
+
+.enterprise-workspace > .enterprise-field {
+  max-width: 440px;
+  margin-top: var(--space-md);
+}
+
+.enterprise-empty,
+.enterprise-iam-empty {
+  padding: var(--space-32) var(--space-md);
+}
+
+.enterprise-iam,
+.enterprise-tasks {
+  margin-top: var(--space-32);
+}
+
+.enterprise-tasks {
+  padding-top: var(--space-lg);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.enterprise-section-heading,
+.enterprise-iam-account-heading,
+.enterprise-inline-actions,
+.enterprise-token-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+}
+
+.enterprise-section-heading h2,
+.enterprise-credentials h3 {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+}
+
+.enterprise-section-heading p,
+.enterprise-token p {
+  margin: var(--space-6) 0 0;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.enterprise-panel,
+.enterprise-iam-account {
+  display: grid;
+  gap: var(--space-md);
+  margin-top: var(--space-md);
+  padding: var(--space-md);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-panel);
+  background: var(--bg-panel);
+}
+
+.enterprise-iam-list {
+  display: grid;
+  gap: var(--space-md);
+}
+
+.enterprise-iam-edit {
+  display: grid;
+  gap: var(--space-sm);
+}
+
+.enterprise-field input,
+.enterprise-field select,
+.enterprise-field textarea {
+  width: 100%;
+  min-height: 34px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-panel);
+  background: var(--bg-inset);
+  color: var(--text-primary);
+  font: inherit;
+  padding: var(--space-xs);
+}
+
+.enterprise-permissions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-xs) var(--space-md);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.enterprise-permissions legend {
+  grid-column: 1 / -1;
+  margin-bottom: var(--space-6);
+}
+
+.enterprise-permissions label {
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+  min-height: 28px;
+}
+
+.enterprise-permissions input {
+  width: auto;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.enterprise-state {
+  padding: 4px 8px;
+  border-radius: var(--radius-panel);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  text-transform: uppercase;
+}
+
+.enterprise-state.enabled {
+  background: color-mix(in srgb, var(--ok) 16%, transparent);
+  color: var(--ok);
+}
+
+.enterprise-state.disabled {
+  background: var(--bg-inset);
+  color: var(--text-dim);
+}
+
+.enterprise-credentials {
+  padding-top: var(--space-md);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.enterprise-credential-issue {
+  display: grid;
+  grid-template-columns: minmax(180px, 260px) auto;
+  align-items: end;
+  justify-content: start;
+  gap: var(--space-sm);
+  margin-top: var(--space-sm);
+}
+
+.enterprise-credential-list {
+  display: grid;
+  gap: var(--space-xs);
+  margin-top: var(--space-sm);
+}
+
+.enterprise-credential-list > small {
+  color: var(--text-dim);
+}
+
+.enterprise-credential-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-sm);
+  padding: var(--space-xs) var(--space-sm);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-row);
+  background: var(--bg-inset);
+}
+
+.enterprise-credential-row code,
+.enterprise-credential-row small {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.enterprise-credential-row small {
+  margin-top: 4px;
+  color: var(--text-dim);
+}
+
+.enterprise-token {
+  display: grid;
+  gap: var(--space-sm);
+  margin: var(--space-md) 0;
+  padding: var(--space-md);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-panel);
+  background: var(--accent-soft);
+}
+
+.enterprise-token[hidden] {
+  display: none;
+}
+
+.enterprise-token code {
+  padding: var(--space-sm);
+  border-radius: var(--radius-row);
+  background: var(--bg-inset);
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.enterprise-token > span,
+.enterprise-operation-status {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.enterprise-success {
+  color: var(--ok);
+}
+
+.enterprise-operation-status {
+  margin-top: var(--space-sm);
+  overflow-wrap: anywhere;
 }
 
 .enterprise-task-forms {
@@ -229,18 +442,6 @@ body {
   font-family: var(--font-mono);
   font-size: 10.5px;
   color: var(--text-secondary);
-}
-
-.enterprise-field select,
-.enterprise-field textarea {
-  width: 100%;
-  min-height: 34px;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-panel);
-  background: var(--bg-inset);
-  color: var(--text-primary);
-  font: inherit;
-  padding: var(--space-xs);
 }
 
 .enterprise-field textarea {
@@ -293,12 +494,47 @@ body {
 }
 
 @media (max-width: 1023px) {
+  .enterprise-workspace {
+    width: auto;
+    max-width: none;
+    margin: var(--space-32) max(var(--space-md), env(safe-area-inset-right)) 64px
+      max(var(--space-md), env(safe-area-inset-left));
+  }
+
+  .enterprise-permissions {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
   .enterprise-task-forms {
     grid-template-columns: minmax(0, 1fr);
   }
 
   .enterprise-task-row {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 599px) {
+  .enterprise-section-heading,
+  .enterprise-iam-account-heading,
+  .enterprise-inline-actions,
+  .enterprise-token-actions {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .enterprise-permissions,
+  .enterprise-credential-issue,
+  .enterprise-credential-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .enterprise-permissions label,
+  .enterprise-inline-actions .btn,
+  .enterprise-token-actions .btn,
+  .enterprise-credential-row .btn,
+  .enterprise-credential-issue .btn {
+    min-height: var(--space-44);
   }
 }
 
