@@ -66,24 +66,25 @@ def test_signed_in_pages_include_mobile_layout_contract() -> None:
     assert 'id="services-count" hidden' in services
     assert 'id="services-title" tabindex="-1"' in services
     assert 'id="services-note" hidden' in services
-    assert 'id="enterprise-session-form"' in services
-    assert 'id="enterprise-followup-form"' in services
-    assert 'id="enterprise-iam-create-form"' in services
-    assert 'id="enterprise-iam-create-permissions"' in services
-    assert 'id="enterprise-iam-list"' in services
-    assert 'id="enterprise-iam-pagination" hidden' in services
-    assert 'id="enterprise-iam-previous"' in services
-    assert 'id="enterprise-iam-next"' in services
-    assert 'id="enterprise-token" role="status" hidden' in services
-    assert 'id="enterprise-token-value"' in services
-    assert 'id="enterprise-token-dismiss"' in services
-    assert "authorized enterprise provisioner" in services
-    assert "You do not need enterprise-provisioning permission" in services
-    assert 'id="enterprise-task-list"' in services
-    assert 'id="enterprise-task-pagination" hidden' in services
-    assert 'id="enterprise-tasks-previous"' in services
-    assert 'id="enterprise-tasks-next"' in services
-    assert 'id="enterprise-tasks-error" role="alert"' in services
+    assert 'id="team-session-form"' in services
+    assert 'id="team-followup-form"' in services
+    assert 'id="team-iam-create-form"' in services
+    assert 'id="team-create-form"' in services
+    assert 'id="team-rename-form" hidden' in services
+    assert 'id="team-iam-create-permissions"' in services
+    assert 'id="team-iam-list"' in services
+    assert 'id="team-iam-pagination" hidden' in services
+    assert 'id="team-iam-previous"' in services
+    assert 'id="team-iam-next"' in services
+    assert 'id="team-token" role="status" hidden' in services
+    assert 'id="team-token-value"' in services
+    assert 'id="team-token-dismiss"' in services
+    assert "A default Team is created after successful sign-in" in services
+    assert 'id="team-task-list"' in services
+    assert 'id="team-task-pagination" hidden' in services
+    assert 'id="team-tasks-previous"' in services
+    assert 'id="team-tasks-next"' in services
+    assert 'id="team-tasks-error" role="alert"' in services
     assert "<br" not in services
     assert 'name="viewport" content="width=device-width, initial-scale=1.0"' in activate
     assert 'id="account-email"' in activate
@@ -214,7 +215,7 @@ async def run_home_page_script(
 
 
 async def run_services_page_script(mode: str) -> dict:
-    """Run the enterprise page script with controlled browser requests."""
+    """Run the team page script with controlled browser requests."""
     repository = Path(__file__).parents[1]
     process = await asyncio.create_subprocess_exec(
         "node",
@@ -316,7 +317,7 @@ async def test_home_page_retry_recovers_from_server_error() -> None:
 
 
 @pytest.mark.asyncio
-async def test_enterprise_forms_keep_request_key_until_content_or_success_changes() -> None:
+async def test_team_forms_keep_request_key_until_content_or_success_changes() -> None:
     """A response retry reuses its key; changed or accepted input receives a new key."""
     assert await run_home_page_script("idempotency") == {
         "first": "request-key-1",
@@ -327,7 +328,7 @@ async def test_enterprise_forms_keep_request_key_until_content_or_success_change
 
 
 @pytest.mark.asyncio
-async def test_enterprise_iam_page_manages_accounts_and_credentials_without_task_runtime() -> None:
+async def test_team_iam_page_manages_accounts_and_credentials_without_task_runtime() -> None:
     """IAM actions work when task resources are unavailable and clear the one-time Token."""
     state = await run_services_page_script("lifecycle")
 
@@ -335,7 +336,7 @@ async def test_enterprise_iam_page_manages_accounts_and_credentials_without_task
     assert "c1" in state["initialIamText"]
     assert state["taskErrorVisible"] is True
     assert state["tokenShown"] == {"hidden": False, "value": "ei_one-time-token"}
-    assert state["tokenAfterEnterpriseRefresh"] == {
+    assert state["tokenAfterTeamRefresh"] == {
         "hidden": False,
         "value": "ei_one-time-token",
     }
@@ -343,14 +344,14 @@ async def test_enterprise_iam_page_manages_accounts_and_credentials_without_task
     assert state["accounts"] == [
         {
             "id": "a2",
-            "enterprise_id": "e1",
+            "team_id": "e1",
             "name": "Reporter",
             "permissions": ["tasks:create", "tasks:read"],
             "enabled": True,
         },
         {
             "id": "a1",
-            "enterprise_id": "e1",
+            "team_id": "e1",
             "name": "Automation updated",
             "permissions": ["tasks:create", "tasks:read"],
             "enabled": False,
@@ -369,8 +370,29 @@ async def test_enterprise_iam_page_manages_accounts_and_credentials_without_task
 
 
 @pytest.mark.asyncio
-async def test_enterprise_switch_ignores_late_iam_response_and_clears_token() -> None:
-    """A previous enterprise response cannot replace the newly selected enterprise data."""
+async def test_team_page_creates_and_renames_team() -> None:
+    state = await run_services_page_script("team-management")
+
+    assert state["selected"] == "e2"
+    assert state["options"] == ["Renamed Project", "Default Team"]
+    assert state["renameHidden"] is False
+    assert state["mutations"] == [
+        {
+            "path": "/api/conductor/team/v1/teams",
+            "method": "POST",
+            "body": {"name": "Project Team"},
+        },
+        {
+            "path": "/api/conductor/team/v1/teams/e2",
+            "method": "PATCH",
+            "body": {"name": "Renamed Project"},
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_team_switch_ignores_late_iam_response_and_clears_token() -> None:
+    """A previous team response cannot replace the newly selected team data."""
     state = await run_services_page_script("stale-selection")
 
     assert state["selected"] == "e2"
@@ -381,19 +403,19 @@ async def test_enterprise_switch_ignores_late_iam_response_and_clears_token() ->
 
 
 @pytest.mark.asyncio
-async def test_enterprise_refresh_keeps_current_selection_and_its_token() -> None:
-    """A refresh response keeps the enterprise selected while that request was pending."""
-    state = await run_services_page_script("enterprise-refresh-switch")
+async def test_team_refresh_keeps_current_selection_and_its_token() -> None:
+    """A refresh response keeps the team selected while that request was pending."""
+    state = await run_services_page_script("team-refresh-switch")
 
     assert state["selected"] == "e2"
     assert "Second account" in state["iamText"]
     assert "First account" not in state["iamText"]
     assert state["tokenHidden"] is False
-    assert state["tokenValue"] == "ei_second-enterprise-token"
+    assert state["tokenValue"] == "ei_second-team-token"
 
 
 @pytest.mark.asyncio
-async def test_enterprise_iam_paginates_accounts_and_credentials() -> None:
+async def test_team_iam_paginates_accounts_and_credentials() -> None:
     """Account and credential entries after the first 100 remain reachable."""
     state = await run_services_page_script("pagination")
 
@@ -411,16 +433,16 @@ async def test_enterprise_iam_paginates_accounts_and_credentials() -> None:
 
 
 @pytest.mark.asyncio
-async def test_enterprise_iam_ignores_earlier_refresh_response() -> None:
+async def test_team_iam_ignores_earlier_refresh_response() -> None:
     """A slower IAM refresh cannot replace the result of a newer refresh."""
-    state = await run_services_page_script("same-enterprise-order")
+    state = await run_services_page_script("same-team-order")
 
     assert "Newest account" in state["iamText"]
     assert "Older account" not in state["iamText"]
 
 
 @pytest.mark.asyncio
-async def test_enterprise_iam_reports_failure_states_and_session_expiry() -> None:
+async def test_team_iam_reports_failure_states_and_session_expiry() -> None:
     """Validation, server, uncertain response, and expired-session states remain actionable."""
     state = await run_services_page_script("failure-states")
 

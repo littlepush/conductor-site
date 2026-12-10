@@ -72,32 +72,6 @@ def _stores(clients: tuple[TestClient, TestClient]) -> tuple[Store, Store]:
     return clients[0].app[KEY_STORE], clients[1].app[KEY_STORE]
 
 
-def _synchronize_user_inserts(monkeypatch: pytest.MonkeyPatch) -> set[int]:
-    """Wait after both user inserts have acquired and queried their connections."""
-    original_fetchval = asyncpg.Pool.fetchval
-    ready = asyncio.Barrier(2)
-    backend_pids: set[int] = set()
-
-    async def fetchval_after_database_entry(
-        pool: asyncpg.Pool,
-        query: str,
-        *args: object,
-        column: int = 0,
-        timeout: float | None = None,
-    ) -> object:
-        if not query.startswith("INSERT INTO users"):
-            return await original_fetchval(pool, query, *args, column=column, timeout=timeout)
-        async with pool.acquire() as connection:
-            backend_pid = await connection.fetchval("SELECT pg_backend_pid()")
-            assert isinstance(backend_pid, int)
-            backend_pids.add(backend_pid)
-            await ready.wait()
-            return await connection.fetchval(query, *args, column=column, timeout=timeout)
-
-    monkeypatch.setattr(asyncpg.Pool, "fetchval", fetchval_after_database_entry)
-    return backend_pids
-
-
 def _synchronize_next_store_transactions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> set[int]:
@@ -131,7 +105,7 @@ async def test_same_email_registration_creates_one_user(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Concurrent registrations return one success and one conflict for one email."""
-    backend_pids = _synchronize_user_inserts(monkeypatch)
+    backend_pids = _synchronize_next_store_transactions(monkeypatch)
 
     async def register(client: TestClient) -> tuple[int, dict]:
         response = await client.post(

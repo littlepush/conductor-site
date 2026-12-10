@@ -1,4 +1,4 @@
-"""Enterprise ownership, IAM, and LLM endpoint APIs."""
+"""Team ownership, IAM, and LLM endpoint APIs."""
 
 from __future__ import annotations
 
@@ -15,35 +15,35 @@ from conductor_service.api.common import (
     bearer_token,
     current_web_or_bearer_user,
 )
-from conductor_service.enterprise_artifacts import ArtifactError, EnterpriseArtifacts
-from conductor_service.enterprise_resources import (
-    EnterpriseResources,
-    ResourceReconcileError,
-    RuntimeResourceError,
-)
-from conductor_service.enterprise_security import (
-    is_iam_credential_token,
-    new_iam_credential_token,
-)
-from conductor_service.enterprise_store import canonical_request_hash
-from conductor_service.enterprise_tasks import (
-    TASK_STATES,
-    TERMINAL_TASK_STATES,
-    EnterpriseTaskError,
-    TaskView,
-    task_observation,
-)
 from conductor_service.errors import bad_request, forbidden, not_found, unauthorized
 from conductor_service.keys import (
     KEY_CONFIG,
-    KEY_ENTERPRISE_ARTIFACTS,
-    KEY_ENTERPRISE_RESOURCES,
-    KEY_ENTERPRISE_STORE,
-    KEY_ENTERPRISE_TASKS,
+    KEY_TEAM_ARTIFACTS,
+    KEY_TEAM_RESOURCES,
+    KEY_TEAM_STORE,
+    KEY_TEAM_TASKS,
 )
 from conductor_service.security import sha256_digest
+from conductor_service.team_artifacts import ArtifactError, TeamArtifacts
+from conductor_service.team_resources import (
+    ResourceReconcileError,
+    RuntimeResourceError,
+    TeamResources,
+)
+from conductor_service.team_security import (
+    is_iam_credential_token,
+    new_iam_credential_token,
+)
+from conductor_service.team_store import canonical_request_hash
+from conductor_service.team_tasks import (
+    TASK_STATES,
+    TERMINAL_TASK_STATES,
+    TaskView,
+    TeamTaskError,
+    task_observation,
+)
 
-ENTERPRISE_API_PREFIX = "/api/conductor/enterprise/v1"
+TEAM_API_PREFIX = "/api/conductor/team/v1"
 IAM_PERMISSIONS = frozenset(
     {
         "tasks:create",
@@ -54,13 +54,16 @@ IAM_PERMISSIONS = frozenset(
         "config:write",
     }
 )
+MEMBER_PERMISSIONS = frozenset(
+    {"tasks:create", "tasks:read", "tasks:cancel", "tasks:answer", "config:read"}
+)
 
 
 @dataclass(frozen=True)
-class EnterpriseActor:
+class TeamActor:
     kind: str
     id: str
-    enterprise_id: str
+    team_id: str
     permissions: frozenset[str]
 
 
@@ -87,19 +90,21 @@ def _timestamp(value: datetime) -> str:
     return value.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def _enterprise_json(row) -> dict[str, object]:
-    return {
+def _team_json(row) -> dict[str, object]:
+    value: dict[str, object] = {
         "id": str(row["id"]),
         "name": row["name"],
-        "owner_user_id": row["owner_user_id"],
         "created_at": _timestamp(row["created_at"]),
     }
+    if "role" in row:
+        value["role"] = row["role"]
+    return value
 
 
 def _iam_account_json(row) -> dict[str, object]:
     return {
         "id": str(row["id"]),
-        "enterprise_id": str(row["enterprise_id"]),
+        "team_id": str(row["team_id"]),
         "name": row["name"],
         "permissions": list(row["permissions"]),
         "enabled": row["enabled"],
@@ -121,7 +126,7 @@ def _credential_json(row) -> dict[str, object]:
 def _endpoint_json(row) -> dict[str, object]:
     return {
         "id": str(row["id"]),
-        "enterprise_id": str(row["enterprise_id"]),
+        "team_id": str(row["team_id"]),
         "name": row["name"],
         "provider": row["provider"],
         "auth_mode": row["auth_mode"],
@@ -142,7 +147,7 @@ def _runtime_cluster_json(row) -> dict[str, object]:
         state_storage = json.loads(state_storage)
     return {
         "id": str(row["id"]),
-        "enterprise_id": str(row["enterprise_id"]),
+        "team_id": str(row["team_id"]),
         "image_id": str(row["image_id"]),
         "replicas": row["replicas"],
         "desired_replicas": row["desired_replicas"],
@@ -162,7 +167,7 @@ def _image_json(row) -> dict[str, object]:
         provider_versions = json.loads(provider_versions)
     return {
         "id": str(row["id"]),
-        "enterprise_id": str(row["enterprise_id"]) if row["enterprise_id"] else None,
+        "team_id": str(row["team_id"]) if row["team_id"] else None,
         "base_image_id": str(row["base_image_id"]) if row["base_image_id"] else None,
         "name": row["name"],
         "reference": row["reference"],
@@ -179,7 +184,7 @@ def _image_json(row) -> dict[str, object]:
 def _upload_json(row) -> dict[str, object]:
     return {
         "id": str(row["id"]),
-        "enterprise_id": str(row["enterprise_id"]),
+        "team_id": str(row["team_id"]),
         "name": row["name"],
         "repository": row["repository"],
         "state": row["state"],
@@ -192,7 +197,7 @@ def _upload_json(row) -> dict[str, object]:
 def _volume_json(row) -> dict[str, object]:
     return {
         "id": str(row["id"]),
-        "enterprise_id": str(row["enterprise_id"]),
+        "team_id": str(row["team_id"]),
         "name": row["name"],
         "claim_name": row["claim_name"],
         "access_mode": row["access_mode"],
@@ -220,13 +225,33 @@ def _runtime_instance_json(row) -> dict[str, object]:
     }
 
 
+def _podium_descriptor_json(request: web.Request, row) -> dict[str, object]:
+    team_id = str(row["team_id"])
+    instance_id = str(row["id"])
+    proxy_base = f"{request.app[KEY_CONFIG].public_url.rstrip('/')}/p/{instance_id}"
+    gateway_base = (
+        f"{request.app[KEY_CONFIG].public_url.rstrip('/')}{TEAM_API_PREFIX}/teams/{team_id}"
+    )
+    return {
+        "team_id": team_id,
+        "instance_id": instance_id,
+        "proxy_target_id": instance_id,
+        "web_url": f"{proxy_base}/web/",
+        "app_base_url": proxy_base,
+        "task_gateway_base": gateway_base,
+        "state": row["state"],
+        "admission_state": row["admission_state"],
+        "boot_id": str(row["boot_id"]) if row["boot_id"] else None,
+    }
+
+
 def _scale_operation_json(row) -> dict[str, object]:
     error = None
     if row["error_code"] is not None:
         error = {"code": row["error_code"], "message": row["error_message"] or ""}
     return {
         "id": str(row["id"]),
-        "enterprise_id": str(row["enterprise_id"]),
+        "team_id": str(row["team_id"]),
         "cluster_id": str(row["cluster_id"]),
         "from_replicas": row["from_replicas"],
         "target_replicas": row["target_replicas"],
@@ -246,7 +271,7 @@ def _upgrade_operation_json(row) -> dict[str, object]:
         error = {"code": row["error_code"], "message": row["error_message"] or ""}
     return {
         "id": str(row["id"]),
-        "enterprise_id": str(row["enterprise_id"]),
+        "team_id": str(row["team_id"]),
         "cluster_id": str(row["cluster_id"]),
         "from_image_id": str(row["from_image_id"]),
         "target_image_id": str(row["target_image_id"]),
@@ -264,7 +289,7 @@ def _session_json(row) -> dict[str, object]:
         workspace = json.loads(workspace)
     return {
         "id": str(row["id"]),
-        "enterprise_id": str(row["enterprise_id"]),
+        "team_id": str(row["team_id"]),
         "cluster_id": str(row["cluster_id"]),
         "home_instance_id": str(row["home_instance_id"]) if row["home_instance_id"] else None,
         "owner_instance_id": str(row["owner_instance_id"]) if row["owner_instance_id"] else None,
@@ -295,7 +320,7 @@ def _task_json(view: TaskView, now: datetime, *, detail: bool) -> dict[str, obje
         error = {"code": row["error_code"], "message": row["error_message"] or ""}
     return {
         "id": str(row["id"]),
-        "enterprise_id": str(row["enterprise_id"]),
+        "team_id": str(row["team_id"]),
         "session_id": str(row["session_id"]),
         "session_seq": row["session_seq"],
         "created_by": {"kind": row["created_by_kind"], "id": row["created_by_id"]},
@@ -347,7 +372,7 @@ def _public_waiting(value: object) -> dict[str, object] | None:
     }
 
 
-def _task_error(error: EnterpriseTaskError) -> web.Response:
+def _task_error(error: TeamTaskError) -> web.Response:
     response = _error(error.status, error.code, error.message)
     if error.retry_after is not None:
         response.headers["Retry-After"] = str(error.retry_after)
@@ -404,26 +429,30 @@ def _pagination(request: web.Request) -> tuple[int, int] | web.Response:
 
 
 async def _owner(
-    request: web.Request, enterprise_id: str
-) -> tuple[EnterpriseActor | None, web.Response | None]:
+    request: web.Request, team_id: str
+) -> tuple[TeamActor | None, web.Response | None]:
     user = await current_web_or_bearer_user(request)
     if user is None:
         return None, unauthorized()
-    store = request.app[KEY_ENTERPRISE_STORE]
-    if not await store.is_enterprise_owner(enterprise_id, user["id"]):
-        return None, not_found("enterprise not found")
-    return EnterpriseActor("user", user["id"], enterprise_id, IAM_PERMISSIONS), None
+    store = request.app[KEY_TEAM_STORE]
+    if await store.membership_role(team_id, user["id"]) != "owner":
+        return None, not_found("team not found")
+    return TeamActor("user", user["id"], team_id, IAM_PERMISSIONS), None
 
 
 async def _actor(
-    request: web.Request, enterprise_id: str, required_permission: str | None
-) -> tuple[EnterpriseActor | None, web.Response | None]:
+    request: web.Request, team_id: str, required_permission: str | None
+) -> tuple[TeamActor | None, web.Response | None]:
     user = await current_web_or_bearer_user(request)
-    store = request.app[KEY_ENTERPRISE_STORE]
+    store = request.app[KEY_TEAM_STORE]
     if user is not None:
-        if not await store.is_enterprise_owner(enterprise_id, user["id"]):
-            return None, not_found("enterprise not found")
-        return EnterpriseActor("user", user["id"], enterprise_id, IAM_PERMISSIONS), None
+        role = await store.membership_role(team_id, user["id"])
+        if role is None:
+            return None, not_found("team not found")
+        permissions = IAM_PERMISSIONS if role == "owner" else MEMBER_PERMISSIONS
+        if required_permission is not None and required_permission not in permissions:
+            return None, forbidden("Team member does not have the required permission")
+        return TeamActor("user", user["id"], team_id, permissions), None
 
     token = bearer_token(request)
     if token is None or not is_iam_credential_token(token):
@@ -431,77 +460,87 @@ async def _actor(
     credential = await store.authenticate_iam(sha256_digest(token), datetime.now(UTC))
     if credential is None:
         return None, unauthorized()
-    if str(credential["enterprise_id"]) != enterprise_id:
-        return None, not_found("enterprise not found")
+    if str(credential["team_id"]) != team_id:
+        return None, not_found("team not found")
     permissions = frozenset(credential["permissions"])
     if required_permission is not None and required_permission not in permissions:
         return None, forbidden("IAM account does not have the required permission")
     return (
-        EnterpriseActor(
+        TeamActor(
             "iam",
             str(credential["iam_account_id"]),
-            enterprise_id,
+            team_id,
             permissions,
         ),
         None,
     )
 
 
-def _enterprise_id(request: web.Request) -> str | None:
-    return _canonical_uuid(request.match_info["enterprise_id"])
+def _team_id(request: web.Request) -> str | None:
+    return _canonical_uuid(request.match_info["team_id"])
 
 
-async def handle_create_enterprise(request: web.Request) -> web.Response:
+async def handle_create_team(request: web.Request) -> web.Response:
     user = await current_web_or_bearer_user(request)
     if user is None:
         return unauthorized()
-    if user["id"] not in request.app[KEY_CONFIG].enterprise_provisioner_user_ids:
-        return forbidden("enterprise provisioning is not allowed for this user")
-    body = await _json_object(request, {"name", "owner_user_id"}, {"name", "owner_user_id"})
+    body = await _json_object(request, {"name"}, {"name"})
     if body is None:
-        return bad_request("name and owner_user_id are required")
+        return bad_request("name is required")
     name = _name(body["name"])
-    owner_user_id = _canonical_uuid(
-        body["owner_user_id"] if isinstance(body["owner_user_id"], str) else ""
-    )
-    store = request.app[KEY_ENTERPRISE_STORE]
-    if name is None or owner_user_id is None:
-        return bad_request("name must contain 1 to 80 characters and owner_user_id must be a UUID")
-    if not await store.user_exists(owner_user_id):
-        return not_found("owner user not found")
-    row = await store.create_enterprise(str(uuid.uuid4()), name, owner_user_id, datetime.now(UTC))
-    return _response(_enterprise_json(row), 201)
+    store = request.app[KEY_TEAM_STORE]
+    if name is None:
+        return bad_request("name must contain 1 to 80 characters")
+    row = await store.create_team(str(uuid.uuid4()), name, user["id"], datetime.now(UTC))
+    return _response({**_team_json(row), "role": "owner"}, 201)
 
 
-async def handle_list_enterprises(request: web.Request) -> web.Response:
+async def handle_list_teams(request: web.Request) -> web.Response:
     user = await current_web_or_bearer_user(request)
     if user is None:
         return unauthorized()
     pagination = _pagination(request)
     if isinstance(pagination, web.Response):
         return pagination
-    rows, total = await request.app[KEY_ENTERPRISE_STORE].list_enterprises_for_owner(
-        user["id"], *pagination
-    )
-    return _response({"items": [_enterprise_json(row) for row in rows], "total": total})
+    rows, total = await request.app[KEY_TEAM_STORE].list_teams_for_user(user["id"], *pagination)
+    return _response({"items": [_team_json(row) for row in rows], "total": total})
 
 
-async def handle_get_enterprise(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
-    if enterprise_id is None:
-        return not_found("enterprise not found")
-    _principal, reject = await _actor(request, enterprise_id, None)
+async def handle_get_team(request: web.Request) -> web.Response:
+    team_id = _team_id(request)
+    if team_id is None:
+        return not_found("team not found")
+    _principal, reject = await _actor(request, team_id, None)
     if reject is not None:
         return reject
-    row = await request.app[KEY_ENTERPRISE_STORE].get_enterprise(enterprise_id)
-    return not_found("enterprise not found") if row is None else _response(_enterprise_json(row))
+    row = await request.app[KEY_TEAM_STORE].get_team(team_id)
+    return not_found("team not found") if row is None else _response(_team_json(row))
+
+
+async def handle_update_team(request: web.Request) -> web.Response:
+    team_id = _team_id(request)
+    if team_id is None:
+        return not_found("team not found")
+    _principal, reject = await _owner(request, team_id)
+    if reject is not None:
+        return reject
+    body = await _json_object(request, {"name"}, {"name"})
+    if body is None:
+        return bad_request("name is required")
+    name = _name(body["name"])
+    if name is None:
+        return bad_request("name must contain 1 to 80 characters")
+    row = await request.app[KEY_TEAM_STORE].rename_team(team_id, name)
+    if row is None:
+        return not_found("team not found")
+    return _response({**_team_json(row), "role": "owner"})
 
 
 async def handle_create_iam_account(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
-    if enterprise_id is None:
-        return not_found("enterprise not found")
-    _principal, reject = await _owner(request, enterprise_id)
+    team_id = _team_id(request)
+    if team_id is None:
+        return not_found("team not found")
+    _principal, reject = await _owner(request, team_id)
     if reject is not None:
         return reject
     body = await _json_object(request, {"name", "permissions"}, {"name", "permissions"})
@@ -511,34 +550,32 @@ async def handle_create_iam_account(request: web.Request) -> web.Response:
     permissions = _permissions(body["permissions"])
     if name is None or permissions is None:
         return bad_request("name or permissions are invalid")
-    row = await request.app[KEY_ENTERPRISE_STORE].create_iam_account(
-        enterprise_id, str(uuid.uuid4()), name, permissions, datetime.now(UTC)
+    row = await request.app[KEY_TEAM_STORE].create_iam_account(
+        team_id, str(uuid.uuid4()), name, permissions, datetime.now(UTC)
     )
     return _response(_iam_account_json(row), 201)
 
 
 async def handle_list_iam_accounts(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
-    if enterprise_id is None:
-        return not_found("enterprise not found")
-    _principal, reject = await _owner(request, enterprise_id)
+    team_id = _team_id(request)
+    if team_id is None:
+        return not_found("team not found")
+    _principal, reject = await _owner(request, team_id)
     if reject is not None:
         return reject
     pagination = _pagination(request)
     if isinstance(pagination, web.Response):
         return pagination
-    rows, total = await request.app[KEY_ENTERPRISE_STORE].list_iam_accounts(
-        enterprise_id, *pagination
-    )
+    rows, total = await request.app[KEY_TEAM_STORE].list_iam_accounts(team_id, *pagination)
     return _response({"items": [_iam_account_json(row) for row in rows], "total": total})
 
 
 async def handle_update_iam_account(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
+    team_id = _team_id(request)
     account_id = _canonical_uuid(request.match_info["iam_account_id"])
-    if enterprise_id is None or account_id is None:
+    if team_id is None or account_id is None:
         return not_found("IAM account not found")
-    _principal, reject = await _owner(request, enterprise_id)
+    _principal, reject = await _owner(request, team_id)
     if reject is not None:
         return reject
     body = await _json_object(request, {"name", "permissions", "enabled"}, set())
@@ -551,8 +588,8 @@ async def handle_update_iam_account(request: web.Request) -> web.Response:
         return bad_request("name or permissions are invalid")
     if "enabled" in body and not isinstance(enabled, bool):
         return bad_request("enabled must be a boolean")
-    row = await request.app[KEY_ENTERPRISE_STORE].update_iam_account(
-        enterprise_id,
+    row = await request.app[KEY_TEAM_STORE].update_iam_account(
+        team_id,
         account_id,
         name=name,
         permissions=permissions,
@@ -563,11 +600,11 @@ async def handle_update_iam_account(request: web.Request) -> web.Response:
 
 
 async def handle_create_iam_credential(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
+    team_id = _team_id(request)
     account_id = _canonical_uuid(request.match_info["iam_account_id"])
-    if enterprise_id is None or account_id is None:
+    if team_id is None or account_id is None:
         return not_found("IAM account not found")
-    _principal, reject = await _owner(request, enterprise_id)
+    _principal, reject = await _owner(request, team_id)
     if reject is not None:
         return reject
     body = await _json_object(request, {"ttl_seconds"}, set())
@@ -579,8 +616,8 @@ async def handle_create_iam_credential(request: web.Request) -> web.Response:
     credential_id = str(uuid.uuid4())
     token = new_iam_credential_token(credential_id)
     created_at = datetime.now(UTC)
-    row = await request.app[KEY_ENTERPRISE_STORE].create_iam_credential(
-        enterprise_id,
+    row = await request.app[KEY_TEAM_STORE].create_iam_credential(
+        team_id,
         credential_id,
         account_id,
         sha256_digest(token),
@@ -593,18 +630,18 @@ async def handle_create_iam_credential(request: web.Request) -> web.Response:
 
 
 async def handle_list_iam_credentials(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
+    team_id = _team_id(request)
     account_id = _canonical_uuid(request.match_info["iam_account_id"])
-    if enterprise_id is None or account_id is None:
+    if team_id is None or account_id is None:
         return not_found("IAM account not found")
-    _principal, reject = await _owner(request, enterprise_id)
+    _principal, reject = await _owner(request, team_id)
     if reject is not None:
         return reject
     pagination = _pagination(request)
     if isinstance(pagination, web.Response):
         return pagination
-    result = await request.app[KEY_ENTERPRISE_STORE].list_iam_credentials(
-        enterprise_id, account_id, *pagination
+    result = await request.app[KEY_TEAM_STORE].list_iam_credentials(
+        team_id, account_id, *pagination
     )
     if result is None:
         return not_found("IAM account not found")
@@ -613,16 +650,16 @@ async def handle_list_iam_credentials(request: web.Request) -> web.Response:
 
 
 async def handle_revoke_iam_credential(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
+    team_id = _team_id(request)
     account_id = _canonical_uuid(request.match_info["iam_account_id"])
     credential_id = _canonical_uuid(request.match_info["credential_id"])
-    if enterprise_id is None or account_id is None or credential_id is None:
+    if team_id is None or account_id is None or credential_id is None:
         return not_found("credential not found")
-    _principal, reject = await _owner(request, enterprise_id)
+    _principal, reject = await _owner(request, team_id)
     if reject is not None:
         return reject
-    found = await request.app[KEY_ENTERPRISE_STORE].revoke_iam_credential(
-        enterprise_id, account_id, credential_id, datetime.now(UTC)
+    found = await request.app[KEY_TEAM_STORE].revoke_iam_credential(
+        team_id, account_id, credential_id, datetime.now(UTC)
     )
     if not found:
         return not_found("credential not found")
@@ -856,13 +893,13 @@ def _api_key(value: object) -> str | None:
 
 
 async def handle_create_endpoint(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
-    if enterprise_id is None:
-        return not_found("enterprise not found")
-    _principal, reject = await _actor(request, enterprise_id, "config:write")
+    team_id = _team_id(request)
+    if team_id is None:
+        return not_found("team not found")
+    _principal, reject = await _actor(request, team_id, "config:write")
     if reject is not None:
         return reject
-    store = request.app[KEY_ENTERPRISE_STORE]
+    store = request.app[KEY_TEAM_STORE]
     if not store.endpoint_encryption_available:
         return _error(503, "unavailable", "endpoint encryption is not configured")
     required = {"name", "provider", "auth_mode", "protocol", "base_url", "models", "api_key"}
@@ -890,7 +927,7 @@ async def handle_create_endpoint(request: web.Request) -> web.Response:
     ):
         return bad_request("endpoint request fields are invalid")
     row = await store.create_endpoint(
-        enterprise_id,
+        team_id,
         str(uuid.uuid4()),
         name=name,
         provider=provider,
@@ -905,28 +942,28 @@ async def handle_create_endpoint(request: web.Request) -> web.Response:
 
 
 async def handle_list_endpoints(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
-    if enterprise_id is None:
-        return not_found("enterprise not found")
-    _principal, reject = await _actor(request, enterprise_id, "config:read")
+    team_id = _team_id(request)
+    if team_id is None:
+        return not_found("team not found")
+    _principal, reject = await _actor(request, team_id, "config:read")
     if reject is not None:
         return reject
     pagination = _pagination(request)
     if isinstance(pagination, web.Response):
         return pagination
-    rows, total = await request.app[KEY_ENTERPRISE_STORE].list_endpoints(enterprise_id, *pagination)
+    rows, total = await request.app[KEY_TEAM_STORE].list_endpoints(team_id, *pagination)
     return _response({"items": [_endpoint_json(row) for row in rows], "total": total})
 
 
 async def handle_get_endpoint(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
+    team_id = _team_id(request)
     endpoint_id = _canonical_uuid(request.match_info["endpoint_id"])
-    if enterprise_id is None or endpoint_id is None:
+    if team_id is None or endpoint_id is None:
         return not_found("endpoint not found")
-    _principal, reject = await _actor(request, enterprise_id, "config:read")
+    _principal, reject = await _actor(request, team_id, "config:read")
     if reject is not None:
         return reject
-    row = await request.app[KEY_ENTERPRISE_STORE].get_endpoint(enterprise_id, endpoint_id)
+    row = await request.app[KEY_TEAM_STORE].get_endpoint(team_id, endpoint_id)
     return not_found("endpoint not found") if row is None else _response(_endpoint_json(row))
 
 
@@ -941,11 +978,11 @@ def _if_match_revision(request: web.Request) -> int | web.Response:
 
 
 async def handle_update_endpoint(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
+    team_id = _team_id(request)
     endpoint_id = _canonical_uuid(request.match_info["endpoint_id"])
-    if enterprise_id is None or endpoint_id is None:
+    if team_id is None or endpoint_id is None:
         return not_found("endpoint not found")
-    _principal, reject = await _actor(request, enterprise_id, "config:write")
+    _principal, reject = await _actor(request, team_id, "config:write")
     if reject is not None:
         return reject
     revision = _if_match_revision(request)
@@ -979,8 +1016,8 @@ async def handle_update_endpoint(request: web.Request) -> web.Response:
         if not isinstance(body["enabled"], bool):
             return bad_request("enabled must be a boolean")
         changes["enabled"] = body["enabled"]
-    status, row = await request.app[KEY_ENTERPRISE_STORE].update_endpoint(
-        enterprise_id, endpoint_id, revision, changes, datetime.now(UTC)
+    status, row = await request.app[KEY_TEAM_STORE].update_endpoint(
+        team_id, endpoint_id, revision, changes, datetime.now(UTC)
     )
     if status == "not_found":
         return not_found("endpoint not found")
@@ -990,8 +1027,8 @@ async def handle_update_endpoint(request: web.Request) -> web.Response:
     return _response(_endpoint_json(row))
 
 
-def _artifacts(request: web.Request) -> EnterpriseArtifacts | None:
-    return request.app.get(KEY_ENTERPRISE_ARTIFACTS)
+def _artifacts(request: web.Request) -> TeamArtifacts | None:
+    return request.app.get(KEY_TEAM_ARTIFACTS)
 
 
 def _artifact_error(error: ArtifactError) -> web.Response:
@@ -999,10 +1036,10 @@ def _artifact_error(error: ArtifactError) -> web.Response:
 
 
 async def handle_create_image_upload(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
-    if enterprise_id is None:
-        return not_found("enterprise not found")
-    _principal, reject = await _actor(request, enterprise_id, "config:write")
+    team_id = _team_id(request)
+    if team_id is None:
+        return not_found("team not found")
+    _principal, reject = await _actor(request, team_id, "config:write")
     if reject is not None:
         return reject
     artifacts = _artifacts(request)
@@ -1013,7 +1050,7 @@ async def handle_create_image_upload(request: web.Request) -> web.Response:
     if name is None:
         return bad_request("image upload name is invalid")
     try:
-        upload, credentials = await artifacts.create_upload(enterprise_id, name, datetime.now(UTC))
+        upload, credentials = await artifacts.create_upload(team_id, name, datetime.now(UTC))
     except ArtifactError as exc:
         return _artifact_error(exc)
     return _response(
@@ -1029,26 +1066,26 @@ async def handle_create_image_upload(request: web.Request) -> web.Response:
 
 
 async def handle_get_image_upload(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
+    team_id = _team_id(request)
     upload_id = _canonical_uuid(request.match_info["upload_id"])
-    if enterprise_id is None or upload_id is None:
+    if team_id is None or upload_id is None:
         return not_found("image upload not found")
-    _principal, reject = await _actor(request, enterprise_id, "config:read")
+    _principal, reject = await _actor(request, team_id, "config:read")
     if reject is not None:
         return reject
     artifacts = _artifacts(request)
     if artifacts is None:
         return _error(503, "image_upload_unavailable", "runtime images are not configured")
-    row = await artifacts.get_upload(enterprise_id, upload_id, datetime.now(UTC))
+    row = await artifacts.get_upload(team_id, upload_id, datetime.now(UTC))
     return not_found("image upload not found") if row is None else _response(_upload_json(row))
 
 
 async def handle_complete_image_upload(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
+    team_id = _team_id(request)
     upload_id = _canonical_uuid(request.match_info["upload_id"])
-    if enterprise_id is None or upload_id is None:
+    if team_id is None or upload_id is None:
         return not_found("image upload not found")
-    _principal, reject = await _actor(request, enterprise_id, "config:write")
+    _principal, reject = await _actor(request, team_id, "config:write")
     if reject is not None:
         return reject
     artifacts = _artifacts(request)
@@ -1074,7 +1111,7 @@ async def handle_complete_image_upload(request: web.Request) -> web.Response:
         return bad_request("base_image_id must be a UUID")
     try:
         image, created = await artifacts.complete_upload(
-            enterprise_id,
+            team_id,
             upload_id,
             str(digest),
             str(architecture),
@@ -1087,10 +1124,10 @@ async def handle_complete_image_upload(request: web.Request) -> web.Response:
 
 
 async def handle_list_images(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
-    if enterprise_id is None:
-        return not_found("enterprise not found")
-    _principal, reject = await _actor(request, enterprise_id, "config:read")
+    team_id = _team_id(request)
+    if team_id is None:
+        return not_found("team not found")
+    _principal, reject = await _actor(request, team_id, "config:read")
     if reject is not None:
         return reject
     artifacts = _artifacts(request)
@@ -1099,16 +1136,16 @@ async def handle_list_images(request: web.Request) -> web.Response:
     pagination = _pagination(request)
     if isinstance(pagination, web.Response):
         return pagination
-    rows, total = await artifacts.list_images(enterprise_id, *pagination)
+    rows, total = await artifacts.list_images(team_id, *pagination)
     return _response({"items": [_image_json(row) for row in rows], "total": total})
 
 
 async def handle_update_image(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
+    team_id = _team_id(request)
     image_id = _canonical_uuid(request.match_info["image_id"])
-    if enterprise_id is None or image_id is None:
+    if team_id is None or image_id is None:
         return not_found("image not found")
-    _principal, reject = await _actor(request, enterprise_id, "config:write")
+    _principal, reject = await _actor(request, team_id, "config:write")
     if reject is not None:
         return reject
     artifacts = _artifacts(request)
@@ -1118,17 +1155,17 @@ async def handle_update_image(request: web.Request) -> web.Response:
     if body is None or not isinstance(body["enabled"], bool):
         return bad_request("enabled must be a boolean")
     try:
-        row = await artifacts.update_image(enterprise_id, image_id, body["enabled"])
+        row = await artifacts.update_image(team_id, image_id, body["enabled"])
     except ArtifactError as exc:
         return _artifact_error(exc)
     return _response(_image_json(row))
 
 
 async def handle_create_volume(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
-    if enterprise_id is None:
-        return not_found("enterprise not found")
-    _principal, reject = await _actor(request, enterprise_id, "config:write")
+    team_id = _team_id(request)
+    if team_id is None:
+        return not_found("team not found")
+    _principal, reject = await _actor(request, team_id, "config:write")
     if reject is not None:
         return reject
     artifacts = _artifacts(request)
@@ -1140,9 +1177,7 @@ async def handle_create_volume(request: web.Request) -> web.Response:
     if name is None or not artifacts.valid_claim_name(claim_name):
         return bad_request("volume name or claim_name is invalid")
     try:
-        row = await artifacts.register_volume(
-            enterprise_id, name, str(claim_name), datetime.now(UTC)
-        )
+        row = await artifacts.register_volume(team_id, name, str(claim_name), datetime.now(UTC))
     except ArtifactError as exc:
         return _artifact_error(exc)
     except ResourceReconcileError as exc:
@@ -1152,10 +1187,10 @@ async def handle_create_volume(request: web.Request) -> web.Response:
 
 
 async def handle_list_volumes(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
-    if enterprise_id is None:
-        return not_found("enterprise not found")
-    _principal, reject = await _actor(request, enterprise_id, "config:read")
+    team_id = _team_id(request)
+    if team_id is None:
+        return not_found("team not found")
+    _principal, reject = await _actor(request, team_id, "config:read")
     if reject is not None:
         return reject
     artifacts = _artifacts(request)
@@ -1164,16 +1199,16 @@ async def handle_list_volumes(request: web.Request) -> web.Response:
     pagination = _pagination(request)
     if isinstance(pagination, web.Response):
         return pagination
-    rows, total = await artifacts.list_volumes(enterprise_id, *pagination)
+    rows, total = await artifacts.list_volumes(team_id, *pagination)
     return _response({"items": [_volume_json(row) for row in rows], "total": total})
 
 
 async def handle_update_volume(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
+    team_id = _team_id(request)
     volume_id = _canonical_uuid(request.match_info["volume_id"])
-    if enterprise_id is None or volume_id is None:
+    if team_id is None or volume_id is None:
         return not_found("volume not found")
-    _principal, reject = await _actor(request, enterprise_id, "config:write")
+    _principal, reject = await _actor(request, team_id, "config:write")
     if reject is not None:
         return reject
     artifacts = _artifacts(request)
@@ -1183,14 +1218,14 @@ async def handle_update_volume(request: web.Request) -> web.Response:
     if body is None or not isinstance(body["enabled"], bool):
         return bad_request("enabled must be a boolean")
     try:
-        row = await artifacts.update_volume(enterprise_id, volume_id, body["enabled"])
+        row = await artifacts.update_volume(team_id, volume_id, body["enabled"])
     except ArtifactError as exc:
         return _artifact_error(exc)
     return _response(_volume_json(row))
 
 
-def _runtime_resources(request: web.Request) -> EnterpriseResources | None:
-    return request.app.get(KEY_ENTERPRISE_RESOURCES)
+def _runtime_resources(request: web.Request) -> TeamResources | None:
+    return request.app.get(KEY_TEAM_RESOURCES)
 
 
 def _resource_error(error: RuntimeResourceError) -> web.Response:
@@ -1199,10 +1234,10 @@ def _resource_error(error: RuntimeResourceError) -> web.Response:
 
 
 async def handle_create_runtime_cluster(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
-    if enterprise_id is None:
-        return not_found("enterprise not found")
-    _principal, reject = await _actor(request, enterprise_id, "config:write")
+    team_id = _team_id(request)
+    if team_id is None:
+        return not_found("team not found")
+    _principal, reject = await _actor(request, team_id, "config:write")
     if reject is not None:
         return reject
     resources = _runtime_resources(request)
@@ -1238,7 +1273,7 @@ async def handle_create_runtime_cluster(request: web.Request) -> web.Response:
         return bad_request("shared_volume_id must be a UUID")
     try:
         row = await resources.create_cluster(
-            enterprise_id=enterprise_id,
+            team_id=team_id,
             image_id=image_id,
             replicas=replicas,
             max_baton_processes=maximum,
@@ -1253,16 +1288,16 @@ async def handle_create_runtime_cluster(request: web.Request) -> web.Response:
 
 
 async def handle_get_runtime_cluster(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
-    if enterprise_id is None:
+    team_id = _team_id(request)
+    if team_id is None:
         return not_found("runtime cluster not found")
-    _principal, reject = await _actor(request, enterprise_id, "config:read")
+    _principal, reject = await _actor(request, team_id, "config:read")
     if reject is not None:
         return reject
     resources = _runtime_resources(request)
     if resources is None:
         return _error(503, "resource_reconcile_unavailable", "runtime resources are not configured")
-    row = await resources.get_cluster(enterprise_id)
+    row = await resources.get_cluster(team_id)
     if row is None:
         return not_found("runtime cluster not found")
     payload = _runtime_cluster_json(row)
@@ -1271,10 +1306,10 @@ async def handle_get_runtime_cluster(request: web.Request) -> web.Response:
 
 
 async def handle_list_runtime_instances(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
-    if enterprise_id is None:
+    team_id = _team_id(request)
+    if team_id is None:
         return not_found("runtime cluster not found")
-    _principal, reject = await _actor(request, enterprise_id, "config:read")
+    _principal, reject = await _actor(request, team_id, "config:read")
     if reject is not None:
         return reject
     resources = _runtime_resources(request)
@@ -1283,17 +1318,35 @@ async def handle_list_runtime_instances(request: web.Request) -> web.Response:
     pagination = _pagination(request)
     if isinstance(pagination, web.Response):
         return pagination
-    if await resources.get_cluster(enterprise_id) is None:
+    if await resources.get_cluster(team_id) is None:
         return not_found("runtime cluster not found")
-    rows, total = await resources.list_instances(enterprise_id, *pagination)
+    rows, total = await resources.list_instances(team_id, *pagination)
     return _response({"items": [_runtime_instance_json(row) for row in rows], "total": total})
 
 
+async def handle_list_podiums(request: web.Request) -> web.Response:
+    team_id = _team_id(request)
+    if team_id is None:
+        return not_found("team not found")
+    _principal, reject = await _actor(request, team_id, "tasks:read")
+    if reject is not None:
+        return reject
+    pagination = _pagination(request)
+    if isinstance(pagination, web.Response):
+        return pagination
+    rows, total = await request.app[KEY_TEAM_STORE].list_runtime_instances_for_proxy(
+        team_id, *pagination
+    )
+    return _response(
+        {"items": [_podium_descriptor_json(request, row) for row in rows], "total": total}
+    )
+
+
 async def handle_scale_runtime_cluster(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
-    if enterprise_id is None:
+    team_id = _team_id(request)
+    if team_id is None:
         return not_found("runtime cluster not found")
-    _principal, reject = await _actor(request, enterprise_id, "config:write")
+    _principal, reject = await _actor(request, team_id, "config:write")
     if reject is not None:
         return reject
     resources = _runtime_resources(request)
@@ -1310,30 +1363,30 @@ async def handle_scale_runtime_cluster(request: web.Request) -> web.Response:
         return bad_request("replicas must be an integer from 1 to 100")
     try:
         row, completed = await resources.request_scale(
-            enterprise_id=enterprise_id,
+            team_id=team_id,
             replicas=replicas,
             request_key=request_key,
             now=datetime.now(UTC),
         )
     except RuntimeResourceError as exc:
         return _resource_error(exc)
-    stored = await resources.get_scale_operation(enterprise_id, str(row["id"]))
+    stored = await resources.get_scale_operation(team_id, str(row["id"]))
     assert stored is not None
     return _response(_scale_operation_json(stored), 200 if completed else 202)
 
 
 async def handle_get_scale_operation(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
+    team_id = _team_id(request)
     operation_id = _canonical_uuid(request.match_info["operation_id"])
-    if enterprise_id is None or operation_id is None:
+    if team_id is None or operation_id is None:
         return not_found("scale operation not found")
-    _principal, reject = await _actor(request, enterprise_id, "config:read")
+    _principal, reject = await _actor(request, team_id, "config:read")
     if reject is not None:
         return reject
     resources = _runtime_resources(request)
     if resources is None:
         return _error(503, "resource_reconcile_unavailable", "runtime resources are not configured")
-    row = await resources.get_scale_operation(enterprise_id, operation_id)
+    row = await resources.get_scale_operation(team_id, operation_id)
     return (
         not_found("scale operation not found")
         if row is None
@@ -1342,10 +1395,10 @@ async def handle_get_scale_operation(request: web.Request) -> web.Response:
 
 
 async def handle_upgrade_runtime_cluster(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
-    if enterprise_id is None:
+    team_id = _team_id(request)
+    if team_id is None:
         return not_found("runtime cluster not found")
-    _principal, reject = await _actor(request, enterprise_id, "config:write")
+    _principal, reject = await _actor(request, team_id, "config:write")
     if reject is not None:
         return reject
     resources = _runtime_resources(request)
@@ -1364,30 +1417,30 @@ async def handle_upgrade_runtime_cluster(request: web.Request) -> web.Response:
         return bad_request("image_id must be a UUID")
     try:
         row, completed = await resources.request_upgrade(
-            enterprise_id=enterprise_id,
+            team_id=team_id,
             image_id=image_id,
             request_key=request_key,
             now=datetime.now(UTC),
         )
     except RuntimeResourceError as exc:
         return _resource_error(exc)
-    stored = await resources.get_upgrade_operation(enterprise_id, str(row["id"]))
+    stored = await resources.get_upgrade_operation(team_id, str(row["id"]))
     assert stored is not None
     return _response(_upgrade_operation_json(stored), 200 if completed else 202)
 
 
 async def handle_get_upgrade_operation(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
+    team_id = _team_id(request)
     operation_id = _canonical_uuid(request.match_info["operation_id"])
-    if enterprise_id is None or operation_id is None:
+    if team_id is None or operation_id is None:
         return not_found("upgrade operation not found")
-    _principal, reject = await _actor(request, enterprise_id, "config:read")
+    _principal, reject = await _actor(request, team_id, "config:read")
     if reject is not None:
         return reject
     resources = _runtime_resources(request)
     if resources is None:
         return _error(503, "resource_reconcile_unavailable", "runtime resources are not configured")
-    row = await resources.get_upgrade_operation(enterprise_id, operation_id)
+    row = await resources.get_upgrade_operation(team_id, operation_id)
     return (
         not_found("upgrade operation not found")
         if row is None
@@ -1396,16 +1449,16 @@ async def handle_get_upgrade_operation(request: web.Request) -> web.Response:
 
 
 async def handle_get_current_upgrade(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
-    if enterprise_id is None:
+    team_id = _team_id(request)
+    if team_id is None:
         return not_found("runtime cluster not found")
-    _principal, reject = await _actor(request, enterprise_id, "config:read")
+    _principal, reject = await _actor(request, team_id, "config:read")
     if reject is not None:
         return reject
     resources = _runtime_resources(request)
     if resources is None:
         return _error(503, "resource_reconcile_unavailable", "runtime resources are not configured")
-    row = await resources.get_latest_upgrade_operation(enterprise_id)
+    row = await resources.get_latest_upgrade_operation(team_id)
     return (
         not_found("no upgrade operation was ever requested")
         if row is None
@@ -1414,10 +1467,10 @@ async def handle_get_current_upgrade(request: web.Request) -> web.Response:
 
 
 async def handle_create_session(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
-    if enterprise_id is None:
-        return not_found("enterprise not found")
-    actor, reject = await _actor(request, enterprise_id, "tasks:create")
+    team_id = _team_id(request)
+    if team_id is None:
+        return not_found("team not found")
+    actor, reject = await _actor(request, team_id, "tasks:create")
     if reject is not None:
         return reject
     request_key = _request_key(request)
@@ -1447,8 +1500,8 @@ async def handle_create_session(request: web.Request) -> web.Response:
         return bad_request("session request fields are invalid")
     assert actor is not None
     try:
-        _status, session, task = await request.app[KEY_ENTERPRISE_TASKS].create_session(
-            enterprise_id=enterprise_id,
+        _status, session, task = await request.app[KEY_TEAM_TASKS].create_session(
+            team_id=team_id,
             created_by_kind=actor.kind,
             created_by_id=actor.id,
             endpoint_id=endpoint_id,
@@ -1458,7 +1511,7 @@ async def handle_create_session(request: web.Request) -> web.Response:
             request_key=request_key,
             now=datetime.now(UTC),
         )
-    except EnterpriseTaskError as exc:
+    except TeamTaskError as exc:
         return _task_error(exc)
     now = datetime.now(UTC)
     return _response(
@@ -1468,37 +1521,37 @@ async def handle_create_session(request: web.Request) -> web.Response:
 
 
 async def handle_list_sessions(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
-    if enterprise_id is None:
-        return not_found("enterprise not found")
-    _actor_value, reject = await _actor(request, enterprise_id, "tasks:read")
+    team_id = _team_id(request)
+    if team_id is None:
+        return not_found("team not found")
+    _actor_value, reject = await _actor(request, team_id, "tasks:read")
     if reject is not None:
         return reject
     pagination = _pagination(request)
     if isinstance(pagination, web.Response):
         return pagination
-    rows, total = await request.app[KEY_ENTERPRISE_TASKS].list_sessions(enterprise_id, *pagination)
+    rows, total = await request.app[KEY_TEAM_TASKS].list_sessions(team_id, *pagination)
     return _response({"items": [_session_json(row) for row in rows], "total": total})
 
 
 async def handle_get_session(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
+    team_id = _team_id(request)
     session_id = _canonical_uuid(request.match_info["session_id"])
-    if enterprise_id is None or session_id is None:
+    if team_id is None or session_id is None:
         return not_found("session not found")
-    _actor_value, reject = await _actor(request, enterprise_id, "tasks:read")
+    _actor_value, reject = await _actor(request, team_id, "tasks:read")
     if reject is not None:
         return reject
-    row = await request.app[KEY_ENTERPRISE_TASKS].get_session(enterprise_id, session_id)
+    row = await request.app[KEY_TEAM_TASKS].get_session(team_id, session_id)
     return not_found("session not found") if row is None else _response(_session_json(row))
 
 
 async def handle_create_task(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
+    team_id = _team_id(request)
     session_id = _canonical_uuid(request.match_info["session_id"])
-    if enterprise_id is None or session_id is None:
+    if team_id is None or session_id is None:
         return not_found("session not found")
-    actor, reject = await _actor(request, enterprise_id, "tasks:create")
+    actor, reject = await _actor(request, team_id, "tasks:create")
     if reject is not None:
         return reject
     request_key = _request_key(request)
@@ -1512,8 +1565,8 @@ async def handle_create_task(request: web.Request) -> web.Response:
         return bad_request("task request fields are invalid")
     assert actor is not None
     try:
-        _status, view = await request.app[KEY_ENTERPRISE_TASKS].create_task(
-            enterprise_id=enterprise_id,
+        _status, view = await request.app[KEY_TEAM_TASKS].create_task(
+            team_id=team_id,
             session_id=session_id,
             created_by_kind=actor.kind,
             created_by_id=actor.id,
@@ -1521,16 +1574,16 @@ async def handle_create_task(request: web.Request) -> web.Response:
             request_key=request_key,
             now=datetime.now(UTC),
         )
-    except EnterpriseTaskError as exc:
+    except TeamTaskError as exc:
         return _task_error(exc)
     return _response(_task_json(view, datetime.now(UTC), detail=True), 202)
 
 
 async def handle_list_tasks(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
-    if enterprise_id is None:
-        return not_found("enterprise not found")
-    _actor_value, reject = await _actor(request, enterprise_id, "tasks:read")
+    team_id = _team_id(request)
+    if team_id is None:
+        return not_found("team not found")
+    _actor_value, reject = await _actor(request, team_id, "tasks:read")
     if reject is not None:
         return reject
     pagination = _pagination(request)
@@ -1543,12 +1596,12 @@ async def handle_list_tasks(request: web.Request) -> web.Response:
     session_id = _canonical_uuid(session_id_value) if session_id_value is not None else None
     if session_id_value is not None and session_id is None:
         return bad_request("session_id must be a UUID")
-    tasks = request.app[KEY_ENTERPRISE_TASKS]
-    if session_id is not None and await tasks.get_session(enterprise_id, session_id) is None:
+    tasks = request.app[KEY_TEAM_TASKS]
+    if session_id is not None and await tasks.get_session(team_id, session_id) is None:
         return not_found("session not found")
     now = datetime.now(UTC)
     rows, total = await tasks.list_tasks(
-        enterprise_id,
+        team_id,
         session_id=session_id,
         state=state,
         limit=pagination[0],
@@ -1562,22 +1615,22 @@ async def handle_list_tasks(request: web.Request) -> web.Response:
 
 
 async def handle_list_session_tasks(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
+    team_id = _team_id(request)
     session_id = _canonical_uuid(request.match_info["session_id"])
-    if enterprise_id is None or session_id is None:
+    if team_id is None or session_id is None:
         return not_found("session not found")
-    _actor_value, reject = await _actor(request, enterprise_id, "tasks:read")
+    _actor_value, reject = await _actor(request, team_id, "tasks:read")
     if reject is not None:
         return reject
-    tasks = request.app[KEY_ENTERPRISE_TASKS]
-    if await tasks.get_session(enterprise_id, session_id) is None:
+    tasks = request.app[KEY_TEAM_TASKS]
+    if await tasks.get_session(team_id, session_id) is None:
         return not_found("session not found")
     pagination = _pagination(request)
     if isinstance(pagination, web.Response):
         return pagination
     now = datetime.now(UTC)
     rows, total = await tasks.list_tasks(
-        enterprise_id,
+        team_id,
         session_id=session_id,
         state=None,
         limit=pagination[0],
@@ -1591,15 +1644,15 @@ async def handle_list_session_tasks(request: web.Request) -> web.Response:
 
 
 async def handle_get_task(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
+    team_id = _team_id(request)
     task_id = _canonical_uuid(request.match_info["task_id"])
-    if enterprise_id is None or task_id is None:
+    if team_id is None or task_id is None:
         return not_found("task not found")
-    _actor_value, reject = await _actor(request, enterprise_id, "tasks:read")
+    _actor_value, reject = await _actor(request, team_id, "tasks:read")
     if reject is not None:
         return reject
     now = datetime.now(UTC)
-    view = await request.app[KEY_ENTERPRISE_TASKS].get_task(enterprise_id, task_id, now)
+    view = await request.app[KEY_TEAM_TASKS].get_task(team_id, task_id, now)
     return (
         not_found("task not found")
         if view is None
@@ -1608,11 +1661,11 @@ async def handle_get_task(request: web.Request) -> web.Response:
 
 
 async def handle_cancel_task(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
+    team_id = _team_id(request)
     task_id = _canonical_uuid(request.match_info["task_id"])
-    if enterprise_id is None or task_id is None:
+    if team_id is None or task_id is None:
         return not_found("task not found")
-    _actor_value, reject = await _actor(request, enterprise_id, "tasks:cancel")
+    _actor_value, reject = await _actor(request, team_id, "tasks:cancel")
     if reject is not None:
         return reject
     body = await _json_object(request, set(), set())
@@ -1620,19 +1673,19 @@ async def handle_cancel_task(request: web.Request) -> web.Response:
         return bad_request("cancel request must be an empty JSON object")
     now = datetime.now(UTC)
     try:
-        view = await request.app[KEY_ENTERPRISE_TASKS].cancel_task(enterprise_id, task_id, now)
-    except EnterpriseTaskError as exc:
+        view = await request.app[KEY_TEAM_TASKS].cancel_task(team_id, task_id, now)
+    except TeamTaskError as exc:
         return _task_error(exc)
     status = 200 if view.row["state"] in TERMINAL_TASK_STATES else 202
     return _response(_task_json(view, now, detail=True), status)
 
 
 async def handle_answer_task(request: web.Request) -> web.Response:
-    enterprise_id = _enterprise_id(request)
+    team_id = _team_id(request)
     task_id = _canonical_uuid(request.match_info["task_id"])
-    if enterprise_id is None or task_id is None:
+    if team_id is None or task_id is None:
         return not_found("task not found")
-    _actor_value, reject = await _actor(request, enterprise_id, "tasks:answer")
+    _actor_value, reject = await _actor(request, team_id, "tasks:answer")
     if reject is not None:
         return reject
     request_key = _request_key(request)
@@ -1649,15 +1702,15 @@ async def handle_answer_task(request: web.Request) -> web.Response:
     request_hash = canonical_request_hash(
         {"waiting_token": waiting_token, "answer": body["answer"]}
     )
-    existing = await request.app[KEY_ENTERPRISE_STORE].get_idempotent_request(
-        enterprise_id=enterprise_id,
+    existing = await request.app[KEY_TEAM_STORE].get_idempotent_request(
+        team_id=team_id,
         operation="answer_task",
         parent_id=task_id,
         key=request_key,
         request_hash=request_hash,
     )
     now = datetime.now(UTC)
-    tasks = request.app[KEY_ENTERPRISE_TASKS]
+    tasks = request.app[KEY_TEAM_TASKS]
     if existing is not None:
         if existing.status == "conflict":
             return _error(
@@ -1665,13 +1718,13 @@ async def handle_answer_task(request: web.Request) -> web.Response:
                 "idempotency_conflict",
                 "Idempotency-Key was already used for a different request",
             )
-        replayed = await tasks.get_task(enterprise_id, task_id, now)
+        replayed = await tasks.get_task(team_id, task_id, now)
         return (
             not_found("task not found")
             if replayed is None
             else _response(_task_json(replayed, now, detail=True), 202)
         )
-    current = await tasks.get_task(enterprise_id, task_id, now)
+    current = await tasks.get_task(team_id, task_id, now)
     if current is None:
         return not_found("task not found")
     waiting = _public_waiting(current.row["waiting"])
@@ -1682,55 +1735,53 @@ async def handle_answer_task(request: web.Request) -> web.Response:
         return bad_request("answer does not match the current waiting request")
     try:
         _status, view = await tasks.create_answer(
-            enterprise_id=enterprise_id,
+            team_id=team_id,
             task_id=task_id,
             waiting_revision=waiting_token,
             answer=answer,
             request_key=request_key,
             now=now,
         )
-    except EnterpriseTaskError as exc:
+    except TeamTaskError as exc:
         return _task_error(exc)
     return _response(_task_json(view, datetime.now(UTC), detail=True), 202)
 
 
-def register_enterprise_routes(app: web.Application) -> None:
+def register_team_routes(app: web.Application) -> None:
     router = app.router
-    prefix = ENTERPRISE_API_PREFIX
-    router.add_post(f"{prefix}/enterprises", handle_create_enterprise)
-    router.add_get(f"{prefix}/enterprises", handle_list_enterprises)
-    router.add_get(f"{prefix}/enterprises/{{enterprise_id}}", handle_get_enterprise)
-    router.add_post(
-        f"{prefix}/enterprises/{{enterprise_id}}/iam-accounts", handle_create_iam_account
-    )
-    router.add_get(f"{prefix}/enterprises/{{enterprise_id}}/iam-accounts", handle_list_iam_accounts)
+    prefix = TEAM_API_PREFIX
+    router.add_post(f"{prefix}/teams", handle_create_team)
+    router.add_get(f"{prefix}/teams", handle_list_teams)
+    router.add_get(f"{prefix}/teams/{{team_id}}", handle_get_team)
+    router.add_patch(f"{prefix}/teams/{{team_id}}", handle_update_team)
+    router.add_get(f"{prefix}/teams/{{team_id}}/podiums", handle_list_podiums)
+    router.add_post(f"{prefix}/teams/{{team_id}}/iam-accounts", handle_create_iam_account)
+    router.add_get(f"{prefix}/teams/{{team_id}}/iam-accounts", handle_list_iam_accounts)
     router.add_patch(
-        f"{prefix}/enterprises/{{enterprise_id}}/iam-accounts/{{iam_account_id}}",
+        f"{prefix}/teams/{{team_id}}/iam-accounts/{{iam_account_id}}",
         handle_update_iam_account,
     )
-    credential_path = (
-        f"{prefix}/enterprises/{{enterprise_id}}/iam-accounts/{{iam_account_id}}/credentials"
-    )
+    credential_path = f"{prefix}/teams/{{team_id}}/iam-accounts/{{iam_account_id}}/credentials"
     router.add_post(credential_path, handle_create_iam_credential)
     router.add_get(credential_path, handle_list_iam_credentials)
     router.add_delete(f"{credential_path}/{{credential_id}}", handle_revoke_iam_credential)
-    endpoint_path = f"{prefix}/enterprises/{{enterprise_id}}/llm-endpoints"
+    endpoint_path = f"{prefix}/teams/{{team_id}}/llm-endpoints"
     router.add_post(endpoint_path, handle_create_endpoint)
     router.add_get(endpoint_path, handle_list_endpoints)
     router.add_get(f"{endpoint_path}/{{endpoint_id}}", handle_get_endpoint)
     router.add_patch(f"{endpoint_path}/{{endpoint_id}}", handle_update_endpoint)
-    upload_path = f"{prefix}/enterprises/{{enterprise_id}}/image-uploads"
+    upload_path = f"{prefix}/teams/{{team_id}}/image-uploads"
     router.add_post(upload_path, handle_create_image_upload)
     router.add_get(f"{upload_path}/{{upload_id}}", handle_get_image_upload)
     router.add_post(f"{upload_path}/{{upload_id}}/complete", handle_complete_image_upload)
-    image_path = f"{prefix}/enterprises/{{enterprise_id}}/images"
+    image_path = f"{prefix}/teams/{{team_id}}/images"
     router.add_get(image_path, handle_list_images)
     router.add_patch(f"{image_path}/{{image_id}}", handle_update_image)
-    volume_path = f"{prefix}/enterprises/{{enterprise_id}}/volumes"
+    volume_path = f"{prefix}/teams/{{team_id}}/volumes"
     router.add_post(volume_path, handle_create_volume)
     router.add_get(volume_path, handle_list_volumes)
     router.add_patch(f"{volume_path}/{{volume_id}}", handle_update_volume)
-    cluster_path = f"{prefix}/enterprises/{{enterprise_id}}/runtime-cluster"
+    cluster_path = f"{prefix}/teams/{{team_id}}/runtime-cluster"
     router.add_post(cluster_path, handle_create_runtime_cluster)
     router.add_get(cluster_path, handle_get_runtime_cluster)
     router.add_get(f"{cluster_path}/instances", handle_list_runtime_instances)
@@ -1741,13 +1792,13 @@ def register_enterprise_routes(app: web.Application) -> None:
     router.add_get(
         f"{cluster_path}/upgrade-operations/{{operation_id}}", handle_get_upgrade_operation
     )
-    session_path = f"{prefix}/enterprises/{{enterprise_id}}/sessions"
+    session_path = f"{prefix}/teams/{{team_id}}/sessions"
     router.add_post(session_path, handle_create_session)
     router.add_get(session_path, handle_list_sessions)
     router.add_get(f"{session_path}/{{session_id}}", handle_get_session)
     router.add_post(f"{session_path}/{{session_id}}/tasks", handle_create_task)
     router.add_get(f"{session_path}/{{session_id}}/tasks", handle_list_session_tasks)
-    task_path = f"{prefix}/enterprises/{{enterprise_id}}/tasks"
+    task_path = f"{prefix}/teams/{{team_id}}/tasks"
     router.add_get(task_path, handle_list_tasks)
     router.add_get(f"{task_path}/{{task_id}}", handle_get_task)
     router.add_post(f"{task_path}/{{task_id}}/cancel", handle_cancel_task)

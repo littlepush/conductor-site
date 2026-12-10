@@ -12,6 +12,10 @@ Usage examples:
 
 from __future__ import annotations
 
-from conductor_service.proxy.handlers import register_proxy_routes
+from conductor_service.proxy.handlers import (
+    KEY_TEAM_RUNTIME_PROXY,
+    TeamRuntimeProxy,
+    register_proxy_routes,
+)
 
-__all__ = ["register_proxy_routes"]
+__all__ = ["KEY_TEAM_RUNTIME_PROXY", "TeamRuntimeProxy", "register_proxy_routes"]

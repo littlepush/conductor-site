@@ -1,4 +1,4 @@
-"""Enterprise runtime image validation and persistent volume registration."""
+"""Team runtime image validation and persistent volume registration."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 
 import asyncpg
 
-from conductor_service.config import EnterpriseRuntimeConfig, OfficialRuntimeImage
+from conductor_service.config import OfficialRuntimeImage, TeamRuntimeConfig
 from conductor_service.db import Database
 
 _DIGEST_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -128,16 +128,16 @@ class RegistryAdapter(Protocol):
 
 
 class VolumeInspector(Protocol):
-    """Read persistent volume claims in one enterprise namespace."""
+    """Read persistent volume claims in one team namespace."""
 
     async def inspect_volume(self, namespace: str, claim_name: str) -> VolumeObservation | None:
         """Return the current claim properties, or None when the claim is absent."""
 
 
-def enterprise_namespace(config: EnterpriseRuntimeConfig, enterprise_id: str) -> str:
-    """Return the deterministic namespace shared by one enterprise runtime cluster."""
+def team_namespace(config: TeamRuntimeConfig, team_id: str) -> str:
+    """Return the deterministic namespace shared by one team runtime cluster."""
 
-    suffix = enterprise_id.replace("-", "")[:20]
+    suffix = team_id.replace("-", "")[:20]
     return f"{config.namespace_prefix}-{suffix}"
 
 
@@ -159,13 +159,13 @@ def _default_image_id_from_value(value: object) -> str:
         raise RuntimeError("the default runtime image config is malformed") from exc
 
 
-class EnterpriseArtifacts:
-    """Persist official and enterprise images plus verified shared volumes."""
+class TeamArtifacts:
+    """Persist official and team images plus verified shared volumes."""
 
     def __init__(
         self,
         database: Database,
-        config: EnterpriseRuntimeConfig,
+        config: TeamRuntimeConfig,
         registry: RegistryAdapter | None,
         volume_inspector: VolumeInspector,
     ) -> None:
@@ -185,7 +185,7 @@ class EnterpriseArtifacts:
         """
         async with self._db.pool.acquire() as connection, connection.transaction():
             official_count = await connection.fetchval(
-                "SELECT count(*) FROM enterprise_images WHERE enterprise_id IS NULL"
+                "SELECT count(*) FROM team_images WHERE team_id IS NULL"
             )
             if official_count > 0:
                 if self._official_images:
@@ -199,7 +199,7 @@ class EnterpriseArtifacts:
                 for image in self._official_images.values():
                     await self._insert_official_image(connection, image, now)
                     stored = await connection.fetchrow(
-                        "SELECT * FROM enterprise_images WHERE id = $1", uuid.UUID(image.id)
+                        "SELECT * FROM team_images WHERE id = $1", uuid.UUID(image.id)
                     )
                     if stored is None or not self._matches_official_image(stored, image):
                         raise RuntimeError("an official runtime image conflicts with the database")
@@ -223,10 +223,10 @@ class EnterpriseArtifacts:
                 logger.warning("the default runtime image config is malformed")
                 return
             default = await connection.fetchrow(
-                "SELECT enterprise_id, enabled FROM enterprise_images WHERE id = $1",
+                "SELECT team_id, enabled FROM team_images WHERE id = $1",
                 uuid.UUID(default_id),
             )
-            if default is None or default["enterprise_id"] is not None or not default["enabled"]:
+            if default is None or default["team_id"] is not None or not default["enabled"]:
                 logger.warning("the configured default runtime image is unavailable")
 
     async def register_official_image(
@@ -235,7 +235,7 @@ class EnterpriseArtifacts:
         """Insert one official image; replay returns 'replay', insert returns 'created'."""
         async with self._db.pool.acquire() as connection, connection.transaction():
             existing = await connection.fetchrow(
-                "SELECT * FROM enterprise_images WHERE id = $1", uuid.UUID(image.id)
+                "SELECT * FROM team_images WHERE id = $1", uuid.UUID(image.id)
             )
             if existing is not None:
                 if not self._matches_official_image(existing, image):
@@ -254,7 +254,7 @@ class EnterpriseArtifacts:
                     "an official runtime image with the same reference already exists",
                 ) from exc
             stored = await connection.fetchrow(
-                "SELECT * FROM enterprise_images WHERE id = $1", uuid.UUID(image.id)
+                "SELECT * FROM team_images WHERE id = $1", uuid.UUID(image.id)
             )
             assert stored is not None
             return stored, "created"
@@ -263,13 +263,13 @@ class EnterpriseArtifacts:
         self, limit: int, offset: int
     ) -> tuple[list[asyncpg.Record], int]:
         rows = await self._db.pool.fetch(
-            "SELECT * FROM enterprise_images WHERE enterprise_id IS NULL"
+            "SELECT * FROM team_images WHERE team_id IS NULL"
             " ORDER BY created_at, id LIMIT $1 OFFSET $2",
             limit,
             offset,
         )
         total = await self._db.pool.fetchval(
-            "SELECT COUNT(*) FROM enterprise_images WHERE enterprise_id IS NULL"
+            "SELECT COUNT(*) FROM team_images WHERE team_id IS NULL"
         )
         return list(rows), int(total)
 
@@ -277,10 +277,10 @@ class EnterpriseArtifacts:
         """Point the default runtime image config at one enabled official image."""
         async with self._db.pool.acquire() as connection, connection.transaction():
             row = await connection.fetchrow(
-                "SELECT enterprise_id, enabled FROM enterprise_images WHERE id = $1",
+                "SELECT team_id, enabled FROM team_images WHERE id = $1",
                 uuid.UUID(image_id),
             )
-            if row is None or row["enterprise_id"] is not None:
+            if row is None or row["team_id"] is not None:
                 raise ArtifactError(404, "image_not_found", "official runtime image not found")
             if not row["enabled"]:
                 raise ArtifactError(
@@ -303,8 +303,8 @@ class EnterpriseArtifacts:
         connection: asyncpg.Connection, image: OfficialRuntimeImage, now: datetime
     ) -> None:
         await connection.execute(
-            "INSERT INTO enterprise_images("
-            " id, enterprise_id, base_image_id, name, reference, architecture,"
+            "INSERT INTO team_images("
+            " id, team_id, base_image_id, name, reference, architecture,"
             " runtime_contract_version, podium_version, baton_version, provider_versions,"
             " enabled, created_at)"
             " VALUES ($1, NULL, NULL, $2, $3, $4, $5, $6, $7, $8, true, $9)",
@@ -339,7 +339,7 @@ class EnterpriseArtifacts:
             await self._registry.close()
 
     async def create_upload(
-        self, enterprise_id: str, name: str, now: datetime
+        self, team_id: str, name: str, now: datetime
     ) -> tuple[asyncpg.Record, RegistryCredentials]:
         if self._registry is None:
             raise ArtifactError(
@@ -348,7 +348,7 @@ class EnterpriseArtifacts:
                 "repository-scoped registry credentials are not configured",
             )
         upload_id = uuid.uuid4()
-        repository = f"enterprise/{enterprise_id}/{upload_id}"
+        repository = f"team/{team_id}/{upload_id}"
         expires_at = now + timedelta(hours=1)
         credentials = await self._registry.issue_upload_credentials(repository, expires_at)
         self._validate_registry_url(credentials.registry_url)
@@ -357,11 +357,11 @@ class EnterpriseArtifacts:
                 503, "image_upload_unavailable", "registry credentials are incomplete"
             )
         row = await self._db.pool.fetchrow(
-            "INSERT INTO enterprise_image_uploads("
-            " enterprise_id, id, name, repository, state, expires_at, image_id,"
+            "INSERT INTO team_image_uploads("
+            " team_id, id, name, repository, state, expires_at, image_id,"
             " completion_hash, created_at)"
             " VALUES ($1, $2, $3, $4, 'pending', $5, NULL, NULL, $6) RETURNING *",
-            uuid.UUID(enterprise_id),
+            uuid.UUID(team_id),
             upload_id,
             name,
             repository,
@@ -372,14 +372,14 @@ class EnterpriseArtifacts:
         return row, credentials
 
     async def get_upload(
-        self, enterprise_id: str, upload_id: str, now: datetime
+        self, team_id: str, upload_id: str, now: datetime
     ) -> asyncpg.Record | None:
         row = await self._db.pool.fetchrow(
-            "UPDATE enterprise_image_uploads"
+            "UPDATE team_image_uploads"
             " SET state = CASE WHEN state = 'pending' AND expires_at <= $3"
             "                  THEN 'expired' ELSE state END"
-            " WHERE enterprise_id = $1 AND id = $2 RETURNING *",
-            uuid.UUID(enterprise_id),
+            " WHERE team_id = $1 AND id = $2 RETURNING *",
+            uuid.UUID(team_id),
             uuid.UUID(upload_id),
             now,
         )
@@ -387,7 +387,7 @@ class EnterpriseArtifacts:
 
     async def complete_upload(
         self,
-        enterprise_id: str,
+        team_id: str,
         upload_id: str,
         digest: str,
         architecture: str,
@@ -405,7 +405,7 @@ class EnterpriseArtifacts:
                 separators=(",", ":"),
             ).encode()
         ).digest()
-        upload = await self.get_upload(enterprise_id, upload_id, now)
+        upload = await self.get_upload(team_id, upload_id, now)
         if upload is None:
             raise ArtifactError(404, "image_upload_not_found", "image upload not found")
         if upload["state"] == "expired":
@@ -414,8 +414,8 @@ class EnterpriseArtifacts:
             if upload["completion_hash"] != completion_hash:
                 raise ArtifactError(409, "upload_conflict", "image upload was already completed")
             image = await self._db.pool.fetchrow(
-                "SELECT * FROM enterprise_images WHERE enterprise_id = $1 AND id = $2",
-                uuid.UUID(enterprise_id),
+                "SELECT * FROM team_images WHERE team_id = $1 AND id = $2",
+                uuid.UUID(team_id),
                 upload["image_id"],
             )
             assert image is not None
@@ -429,7 +429,7 @@ class EnterpriseArtifacts:
             )
 
         base = await self._db.pool.fetchrow(
-            "SELECT * FROM enterprise_images WHERE id = $1 AND enterprise_id IS NULL AND enabled",
+            "SELECT * FROM team_images WHERE id = $1 AND team_id IS NULL AND enabled",
             uuid.UUID(base_image_id),
         )
         official = self._official_images.get(base_image_id)
@@ -455,9 +455,8 @@ class EnterpriseArtifacts:
         image_id = uuid.uuid4()
         async with self._db.pool.acquire() as connection, connection.transaction():
             current = await connection.fetchrow(
-                "SELECT * FROM enterprise_image_uploads"
-                " WHERE enterprise_id = $1 AND id = $2 FOR UPDATE",
-                uuid.UUID(enterprise_id),
+                "SELECT * FROM team_image_uploads WHERE team_id = $1 AND id = $2 FOR UPDATE",
+                uuid.UUID(team_id),
                 uuid.UUID(upload_id),
             )
             assert current is not None
@@ -467,26 +466,26 @@ class EnterpriseArtifacts:
                         409, "upload_conflict", "image upload was already completed"
                     )
                 image = await connection.fetchrow(
-                    "SELECT * FROM enterprise_images WHERE enterprise_id = $1 AND id = $2",
-                    uuid.UUID(enterprise_id),
+                    "SELECT * FROM team_images WHERE team_id = $1 AND id = $2",
+                    uuid.UUID(team_id),
                     current["image_id"],
                 )
                 assert image is not None
                 return image, False
             if current["state"] == "expired" or current["expires_at"] <= now:
                 await connection.execute(
-                    "UPDATE enterprise_image_uploads SET state = 'expired' WHERE id = $1",
+                    "UPDATE team_image_uploads SET state = 'expired' WHERE id = $1",
                     current["id"],
                 )
                 raise ArtifactError(409, "upload_expired", "image upload has expired")
             image = await connection.fetchrow(
-                "INSERT INTO enterprise_images("
-                " id, enterprise_id, base_image_id, name, reference, architecture,"
+                "INSERT INTO team_images("
+                " id, team_id, base_image_id, name, reference, architecture,"
                 " runtime_contract_version, podium_version, baton_version, provider_versions,"
                 " enabled, created_at)"
                 " VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, true, $11) RETURNING *",
                 image_id,
-                uuid.UUID(enterprise_id),
+                uuid.UUID(team_id),
                 uuid.UUID(base_image_id),
                 current["name"],
                 reference,
@@ -498,7 +497,7 @@ class EnterpriseArtifacts:
                 now,
             )
             await connection.execute(
-                "UPDATE enterprise_image_uploads"
+                "UPDATE team_image_uploads"
                 " SET state = 'completed', image_id = $2, completion_hash = $3 WHERE id = $1",
                 current["id"],
                 image_id,
@@ -508,41 +507,36 @@ class EnterpriseArtifacts:
             return image, True
 
     async def list_images(
-        self, enterprise_id: str, limit: int, offset: int
+        self, team_id: str, limit: int, offset: int
     ) -> tuple[list[asyncpg.Record], int]:
-        enterprise_uuid = uuid.UUID(enterprise_id)
+        team_uuid = uuid.UUID(team_id)
         rows = await self._db.pool.fetch(
-            "SELECT * FROM enterprise_images"
-            " WHERE enterprise_id IS NULL OR enterprise_id = $1"
+            "SELECT * FROM team_images"
+            " WHERE team_id IS NULL OR team_id = $1"
             " ORDER BY created_at, id LIMIT $2 OFFSET $3",
-            enterprise_uuid,
+            team_uuid,
             limit,
             offset,
         )
         total = await self._db.pool.fetchval(
-            "SELECT COUNT(*) FROM enterprise_images"
-            " WHERE enterprise_id IS NULL OR enterprise_id = $1",
-            enterprise_uuid,
+            "SELECT COUNT(*) FROM team_images WHERE team_id IS NULL OR team_id = $1",
+            team_uuid,
         )
         return list(rows), int(total)
 
-    async def update_image(
-        self, enterprise_id: str, image_id: str, enabled: bool
-    ) -> asyncpg.Record:
+    async def update_image(self, team_id: str, image_id: str, enabled: bool) -> asyncpg.Record:
         row = await self._db.pool.fetchrow(
-            "SELECT * FROM enterprise_images"
-            " WHERE id = $1 AND (enterprise_id IS NULL OR enterprise_id = $2)",
+            "SELECT * FROM team_images WHERE id = $1 AND (team_id IS NULL OR team_id = $2)",
             uuid.UUID(image_id),
-            uuid.UUID(enterprise_id),
+            uuid.UUID(team_id),
         )
         if row is None:
             raise ArtifactError(404, "image_not_found", "image not found")
-        if row["enterprise_id"] is None:
+        if row["team_id"] is None:
             raise ArtifactError(409, "image_immutable", "official images cannot be modified")
         updated = await self._db.pool.fetchrow(
-            "UPDATE enterprise_images SET enabled = $3"
-            " WHERE enterprise_id = $1 AND id = $2 RETURNING *",
-            uuid.UUID(enterprise_id),
+            "UPDATE team_images SET enabled = $3 WHERE team_id = $1 AND id = $2 RETURNING *",
+            uuid.UUID(team_id),
             uuid.UUID(image_id),
             enabled,
         )
@@ -550,9 +544,9 @@ class EnterpriseArtifacts:
         return updated
 
     async def register_volume(
-        self, enterprise_id: str, name: str, claim_name: str, now: datetime
+        self, team_id: str, name: str, claim_name: str, now: datetime
     ) -> asyncpg.Record:
-        namespace = enterprise_namespace(self._config, enterprise_id)
+        namespace = team_namespace(self._config, team_id)
         observation = await self._volume_inspector.inspect_volume(namespace, claim_name)
         if observation is None:
             raise ArtifactError(404, "volume_not_found", "persistent volume claim not found")
@@ -568,10 +562,10 @@ class EnterpriseArtifacts:
             )
         try:
             row = await self._db.pool.fetchrow(
-                "INSERT INTO enterprise_volumes("
-                " enterprise_id, id, name, claim_name, access_mode, enabled, created_at)"
+                "INSERT INTO team_volumes("
+                " team_id, id, name, claim_name, access_mode, enabled, created_at)"
                 " VALUES ($1, $2, $3, $4, 'ReadWriteMany', true, $5) RETURNING *",
-                uuid.UUID(enterprise_id),
+                uuid.UUID(team_id),
                 uuid.uuid4(),
                 name,
                 claim_name,
@@ -585,29 +579,26 @@ class EnterpriseArtifacts:
         return row
 
     async def list_volumes(
-        self, enterprise_id: str, limit: int, offset: int
+        self, team_id: str, limit: int, offset: int
     ) -> tuple[list[asyncpg.Record], int]:
-        enterprise_uuid = uuid.UUID(enterprise_id)
+        team_uuid = uuid.UUID(team_id)
         rows = await self._db.pool.fetch(
-            "SELECT * FROM enterprise_volumes WHERE enterprise_id = $1"
+            "SELECT * FROM team_volumes WHERE team_id = $1"
             " ORDER BY created_at, id LIMIT $2 OFFSET $3",
-            enterprise_uuid,
+            team_uuid,
             limit,
             offset,
         )
         total = await self._db.pool.fetchval(
-            "SELECT COUNT(*) FROM enterprise_volumes WHERE enterprise_id = $1",
-            enterprise_uuid,
+            "SELECT COUNT(*) FROM team_volumes WHERE team_id = $1",
+            team_uuid,
         )
         return list(rows), int(total)
 
-    async def update_volume(
-        self, enterprise_id: str, volume_id: str, enabled: bool
-    ) -> asyncpg.Record:
+    async def update_volume(self, team_id: str, volume_id: str, enabled: bool) -> asyncpg.Record:
         row = await self._db.pool.fetchrow(
-            "UPDATE enterprise_volumes SET enabled = $3"
-            " WHERE enterprise_id = $1 AND id = $2 RETURNING *",
-            uuid.UUID(enterprise_id),
+            "UPDATE team_volumes SET enabled = $3 WHERE team_id = $1 AND id = $2 RETURNING *",
+            uuid.UUID(team_id),
             uuid.UUID(volume_id),
             enabled,
         )
@@ -631,7 +622,7 @@ class EnterpriseArtifacts:
         if isinstance(provider_versions, str):
             provider_versions = json.loads(provider_versions)
         return (
-            row["enterprise_id"] is None
+            row["team_id"] is None
             and row["base_image_id"] is None
             and row["name"] == image.name
             and row["reference"] == image.reference

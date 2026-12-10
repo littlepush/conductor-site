@@ -1,14 +1,14 @@
 # Runtime image operations
 
 This manual covers the dynamic runtime image configuration: how official
-images are registered, how the default image is changed, and how enterprise
+images are registered, how the default image is changed, and how team
 cluster upgrades are operated. It complements the API reference in
 `docs/api.md` (§9.4, §9.5, §9.9).
 
 ## Concepts
 
-- Official runtime images live in the `enterprise_images` table with
-  `enterprise_id` NULL. The database is the only source of truth.
+- Official runtime images live in the `team_images` table with
+  `team_id` NULL. The database is the only source of truth.
 - The dynamic default image for new clusters is the `site_config` row with key
   `default_runtime_image_id`. Cluster creation reads it directly, so a change
   takes effect immediately and never requires a service restart.
@@ -71,13 +71,13 @@ curl -X PUT "$SITE/api/conductor/site-admin/v1/runtime-config/default-image" \
 Both endpoints are idempotent: registering the same image again returns 200,
 and setting the same default is a no-op write.
 
-## Enterprise cluster upgrades
+## Team cluster upgrades
 
-Enterprise owners start an upgrade from the services page ("Runtime cluster"
+Team owners start an upgrade from the services page ("Runtime cluster"
 section) or with:
 
 ```
-curl -X POST "$SITE/api/conductor/enterprise/v1/enterprises/$EID/runtime-cluster/upgrade" \
+curl -X POST "$SITE/api/conductor/team/v1/teams/$TID/runtime-cluster/upgrade" \
   -H "Authorization: Bearer $IAM_TOKEN" -H "Idempotency-Key: $KEY" \
   -H "Content-Type: application/json" -d '{"image_id": "<id>"}'
 ```

@@ -59,39 +59,55 @@
         </div>
         <div class="services-error" id="services-error" role="alert" hidden></div>
       </section>
-      <section class="enterprise-workspace" aria-labelledby="enterprise-title">
+      <section class="team-workspace" aria-labelledby="team-title">
         <div class="services-title-row">
-          <span class="services-title" id="enterprise-title">Enterprise</span>
-          <button class="btn btn-ghost btn-small" type="button" id="enterprise-refresh">Refresh</button>
+          <span class="services-title" id="team-title">Team</span>
+          <button class="btn btn-ghost btn-small" type="button" id="team-refresh">Refresh</button>
         </div>
-        <label class="enterprise-field">
-          <span>Enterprise</span>
-          <select id="enterprise-select"></select>
+        <label class="team-field">
+          <span>Team</span>
+          <select id="team-select"></select>
         </label>
-        <div class="services-loading" id="enterprise-loading" role="status">Loading enterprises…</div>
-        <div class="services-empty enterprise-empty" id="enterprise-empty" hidden>
-          <div class="services-empty-title">No enterprise assigned</div>
+        <form class="team-panel" id="team-create-form">
+          <strong>Create another Team</strong>
+          <label class="team-field">
+            <span>Team name</span>
+            <input id="team-create-name" maxlength="80" required />
+          </label>
+          <button class="btn btn-primary btn-small" type="submit" id="team-create">Create Team</button>
+        </form>
+        <div class="services-loading" id="team-loading" role="status">Loading teams…</div>
+        <div class="services-empty team-empty" id="team-empty" hidden>
+          <div class="services-empty-title">No Team membership</div>
           <div class="services-empty-hint">
-            Ask an authorized enterprise provisioner to create an enterprise and assign your existing Site account as its owner. After assignment, return here and refresh. You do not need enterprise-provisioning permission to manage IAM accounts.
+            A default Team is created after successful sign-in. Sign in again or refresh if initialization was interrupted.
           </div>
         </div>
-        <div class="services-error" id="enterprise-error" role="alert" hidden></div>
-        <div id="enterprise-content" hidden>
-          <section class="enterprise-iam" aria-labelledby="enterprise-iam-title">
-            <div class="enterprise-section-heading">
+        <div class="services-error" id="team-error" role="alert" hidden></div>
+        <div id="team-content" hidden>
+          <form class="team-panel" id="team-rename-form" hidden>
+            <strong>Rename Team</strong>
+            <label class="team-field">
+              <span>Team name</span>
+              <input id="team-rename-name" maxlength="80" required />
+            </label>
+            <button class="btn btn-primary btn-small" type="submit" id="team-rename">Save name</button>
+          </form>
+          <section class="team-iam" id="team-owner-controls" aria-labelledby="team-iam-title">
+            <div class="team-section-heading">
               <div>
-                <h2 id="enterprise-iam-title">IAM accounts</h2>
+                <h2 id="team-iam-title">IAM accounts</h2>
                 <p>Machine accounts for business programs. Credentials are issued separately.</p>
               </div>
-              <button class="btn btn-ghost btn-small" type="button" id="enterprise-iam-refresh">Refresh IAM</button>
+              <button class="btn btn-ghost btn-small" type="button" id="team-iam-refresh">Refresh IAM</button>
             </div>
-            <form class="enterprise-panel" id="enterprise-iam-create-form">
+            <form class="team-panel" id="team-iam-create-form">
               <strong>Create IAM account</strong>
-              <label class="enterprise-field">
+              <label class="team-field">
                 <span>Account name</span>
-                <input id="enterprise-iam-name" maxlength="80" required />
+                <input id="team-iam-name" maxlength="80" required />
               </label>
-              <fieldset class="enterprise-permissions" id="enterprise-iam-create-permissions">
+              <fieldset class="team-permissions" id="team-iam-create-permissions">
                 <legend>Permissions</legend>
                 <label><input type="checkbox" name="permissions" value="tasks:create" /> Create tasks</label>
                 <label><input type="checkbox" name="permissions" value="tasks:read" /> Read tasks</label>
@@ -100,107 +116,107 @@
                 <label><input type="checkbox" name="permissions" value="config:read" /> Read configuration</label>
                 <label><input type="checkbox" name="permissions" value="config:write" /> Change configuration</label>
               </fieldset>
-              <button class="btn btn-primary" type="submit" id="enterprise-iam-create">Create account</button>
+              <button class="btn btn-primary" type="submit" id="team-iam-create">Create account</button>
             </form>
-            <div class="enterprise-token" id="enterprise-token" role="status" hidden>
+            <div class="team-token" id="team-token" role="status" hidden>
               <div>
                 <strong>Copy this credential now</strong>
                 <p>This Token is shown once and cannot be recovered after you close it or reload the page.</p>
               </div>
-              <code id="enterprise-token-value"></code>
-              <span id="enterprise-token-expiry"></span>
-              <div class="enterprise-token-actions">
-                <button class="btn btn-primary btn-small" type="button" id="enterprise-token-copy">Copy Token</button>
-                <button class="btn btn-ghost btn-small" type="button" id="enterprise-token-dismiss">Close</button>
+              <code id="team-token-value"></code>
+              <span id="team-token-expiry"></span>
+              <div class="team-token-actions">
+                <button class="btn btn-primary btn-small" type="button" id="team-token-copy">Copy Token</button>
+                <button class="btn btn-ghost btn-small" type="button" id="team-token-dismiss">Close</button>
               </div>
             </div>
-            <div class="services-loading" id="enterprise-iam-loading" role="status" hidden>Loading IAM accounts…</div>
-            <div class="services-empty enterprise-iam-empty" id="enterprise-iam-empty" hidden>
+            <div class="services-loading" id="team-iam-loading" role="status" hidden>Loading IAM accounts…</div>
+            <div class="services-empty team-iam-empty" id="team-iam-empty" hidden>
               <div class="services-empty-title">No IAM accounts</div>
               <div class="services-empty-hint">Create a machine account and grant only the permissions its program needs.</div>
             </div>
-            <div class="enterprise-iam-list" id="enterprise-iam-list"></div>
-            <div class="enterprise-task-pagination" id="enterprise-iam-pagination" hidden>
-              <button class="btn btn-ghost btn-small" type="button" id="enterprise-iam-previous">Previous</button>
-              <span id="enterprise-iam-page-status" aria-live="polite"></span>
-              <button class="btn btn-ghost btn-small" type="button" id="enterprise-iam-next">Next</button>
+            <div class="team-iam-list" id="team-iam-list"></div>
+            <div class="team-task-pagination" id="team-iam-pagination" hidden>
+              <button class="btn btn-ghost btn-small" type="button" id="team-iam-previous">Previous</button>
+              <span id="team-iam-page-status" aria-live="polite"></span>
+              <button class="btn btn-ghost btn-small" type="button" id="team-iam-next">Next</button>
             </div>
-            <div class="services-error enterprise-operation-status" id="enterprise-iam-error" role="alert" hidden></div>
-            <div class="enterprise-success enterprise-operation-status" id="enterprise-iam-success" role="status" hidden></div>
+            <div class="services-error team-operation-status" id="team-iam-error" role="alert" hidden></div>
+            <div class="team-success team-operation-status" id="team-iam-success" role="status" hidden></div>
           </section>
-          <section class="enterprise-runtime" aria-labelledby="enterprise-runtime-title">
-            <div class="enterprise-section-heading">
+          <section class="team-runtime" aria-labelledby="team-runtime-title">
+            <div class="team-section-heading">
               <div>
-                <h2 id="enterprise-runtime-title">Runtime cluster</h2>
-                <p>The Podium instances that run enterprise tasks.</p>
+                <h2 id="team-runtime-title">Runtime cluster</h2>
+                <p>The Podium instances that run team tasks.</p>
               </div>
-              <button class="btn btn-ghost btn-small" type="button" id="enterprise-runtime-refresh">Refresh cluster</button>
+              <button class="btn btn-ghost btn-small" type="button" id="team-runtime-refresh">Refresh cluster</button>
             </div>
-            <div class="services-loading" id="enterprise-runtime-loading" role="status" hidden>Loading runtime cluster…</div>
-            <div class="services-empty" id="enterprise-runtime-empty" hidden>
+            <div class="services-loading" id="team-runtime-loading" role="status" hidden>Loading runtime cluster…</div>
+            <div class="services-empty" id="team-runtime-empty" hidden>
               <div class="services-empty-title">No runtime cluster</div>
               <div class="services-empty-hint">The runtime cluster is created by the site administrator.</div>
             </div>
-            <div id="enterprise-runtime-summary" hidden>
-              <dl class="enterprise-runtime-facts">
-                <div><dt>Image</dt><dd id="enterprise-runtime-image"></dd></div>
-                <div><dt>Podium version</dt><dd id="enterprise-runtime-version"></dd></div>
-                <div><dt>State</dt><dd id="enterprise-runtime-state"></dd></div>
-                <div><dt>Instances</dt><dd id="enterprise-runtime-instances"></dd></div>
+            <div id="team-runtime-summary" hidden>
+              <dl class="team-runtime-facts">
+                <div><dt>Image</dt><dd id="team-runtime-image"></dd></div>
+                <div><dt>Podium version</dt><dd id="team-runtime-version"></dd></div>
+                <div><dt>State</dt><dd id="team-runtime-state"></dd></div>
+                <div><dt>Instances</dt><dd id="team-runtime-instances"></dd></div>
               </dl>
-              <div id="enterprise-runtime-upgrade-panel" hidden>
-                <p id="enterprise-runtime-upgrade-hint"></p>
-                <button class="btn btn-primary btn-small" type="button" id="enterprise-runtime-upgrade">Upgrade now</button>
+              <div id="team-runtime-upgrade-panel" hidden>
+                <p id="team-runtime-upgrade-hint"></p>
+                <button class="btn btn-primary btn-small" type="button" id="team-runtime-upgrade">Upgrade now</button>
               </div>
-              <div id="enterprise-runtime-progress" role="status" hidden></div>
-              <div class="services-error" id="enterprise-runtime-error" role="alert" hidden></div>
+              <div id="team-runtime-progress" role="status" hidden></div>
+              <div class="services-error" id="team-runtime-error" role="alert" hidden></div>
             </div>
           </section>
-          <section class="enterprise-tasks" aria-labelledby="enterprise-tasks-title">
-            <div class="enterprise-section-heading">
+          <section class="team-tasks" aria-labelledby="team-tasks-title">
+            <div class="team-section-heading">
               <div>
-                <h2 id="enterprise-tasks-title">Enterprise tasks</h2>
+                <h2 id="team-tasks-title">Team tasks</h2>
               </div>
-              <button class="btn btn-ghost btn-small" type="button" id="enterprise-tasks-refresh">Refresh tasks</button>
+              <button class="btn btn-ghost btn-small" type="button" id="team-tasks-refresh">Refresh tasks</button>
             </div>
-            <div class="enterprise-task-forms" id="enterprise-task-forms">
-              <form class="enterprise-task-form" id="enterprise-session-form">
+            <div class="team-task-forms" id="team-task-forms">
+              <form class="team-task-form" id="team-session-form">
                 <strong>New session</strong>
-                <label class="enterprise-field">
+                <label class="team-field">
                   <span>LLM endpoint</span>
-                  <select id="enterprise-endpoint-select" required></select>
+                  <select id="team-endpoint-select" required></select>
                 </label>
-                <label class="enterprise-field">
+                <label class="team-field">
                   <span>Model</span>
-                  <select id="enterprise-model-select" required></select>
+                  <select id="team-model-select" required></select>
                 </label>
-                <label class="enterprise-field">
+                <label class="team-field">
                   <span>First task</span>
-                  <textarea id="enterprise-first-task" required></textarea>
+                  <textarea id="team-first-task" required></textarea>
                 </label>
                 <button class="btn btn-primary" type="submit">Create session</button>
               </form>
-              <form class="enterprise-task-form" id="enterprise-followup-form">
+              <form class="team-task-form" id="team-followup-form">
                 <strong>Continue session</strong>
-                <label class="enterprise-field">
+                <label class="team-field">
                   <span>Session</span>
-                  <select id="enterprise-session-select" required></select>
+                  <select id="team-session-select" required></select>
                 </label>
-                <label class="enterprise-field">
+                <label class="team-field">
                   <span>Task</span>
-                  <textarea id="enterprise-followup-task" required></textarea>
+                  <textarea id="team-followup-task" required></textarea>
                 </label>
                 <button class="btn btn-primary" type="submit">Submit task</button>
               </form>
             </div>
-            <div class="enterprise-task-list" id="enterprise-task-list"></div>
-            <div class="enterprise-task-pagination" id="enterprise-task-pagination" hidden>
-              <button class="btn btn-ghost btn-small" type="button" id="enterprise-tasks-previous">Previous</button>
-              <span id="enterprise-task-page-status" aria-live="polite"></span>
-              <button class="btn btn-ghost btn-small" type="button" id="enterprise-tasks-next">Next</button>
+            <div class="team-task-list" id="team-task-list"></div>
+            <div class="team-task-pagination" id="team-task-pagination" hidden>
+              <button class="btn btn-ghost btn-small" type="button" id="team-tasks-previous">Previous</button>
+              <span id="team-task-page-status" aria-live="polite"></span>
+              <button class="btn btn-ghost btn-small" type="button" id="team-tasks-next">Next</button>
             </div>
-            <div class="services-loading" id="enterprise-tasks-loading" role="status" hidden>Loading enterprise tasks…</div>
-            <div class="services-error" id="enterprise-tasks-error" role="alert" hidden></div>
+            <div class="services-loading" id="team-tasks-loading" role="status" hidden>Loading team tasks…</div>
+            <div class="services-error" id="team-tasks-error" role="alert" hidden></div>
           </section>
         </div>
       </section>

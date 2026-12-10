@@ -729,56 +729,63 @@ async function initServicesPage() {
   });
 }
 
-async function initEnterpriseTasks() {
-  const prefix = "/api/conductor/enterprise/v1";
-  const enterpriseSelect = document.getElementById("enterprise-select");
-  const enterpriseContent = document.getElementById("enterprise-content");
-  const enterpriseLoading = document.getElementById("enterprise-loading");
-  const enterpriseEmpty = document.getElementById("enterprise-empty");
-  const enterpriseError = document.getElementById("enterprise-error");
-  const enterpriseRefresh = document.getElementById("enterprise-refresh");
-  const iamCreateForm = document.getElementById("enterprise-iam-create-form");
-  const iamCreateButton = document.getElementById("enterprise-iam-create");
-  const iamName = document.getElementById("enterprise-iam-name");
-  const iamCreatePermissions = document.getElementById("enterprise-iam-create-permissions");
-  const iamList = document.getElementById("enterprise-iam-list");
-  const iamLoading = document.getElementById("enterprise-iam-loading");
-  const iamEmpty = document.getElementById("enterprise-iam-empty");
-  const iamError = document.getElementById("enterprise-iam-error");
-  const iamSuccess = document.getElementById("enterprise-iam-success");
-  const iamRefresh = document.getElementById("enterprise-iam-refresh");
-  const iamPagination = document.getElementById("enterprise-iam-pagination");
-  const iamPreviousPage = document.getElementById("enterprise-iam-previous");
-  const iamNextPage = document.getElementById("enterprise-iam-next");
-  const iamPageStatus = document.getElementById("enterprise-iam-page-status");
-  const tokenPanel = document.getElementById("enterprise-token");
-  const tokenValue = document.getElementById("enterprise-token-value");
-  const tokenExpiry = document.getElementById("enterprise-token-expiry");
-  const tokenCopy = document.getElementById("enterprise-token-copy");
-  const tokenDismiss = document.getElementById("enterprise-token-dismiss");
-  const endpointSelect = document.getElementById("enterprise-endpoint-select");
-  const modelSelect = document.getElementById("enterprise-model-select");
-  const sessionSelect = document.getElementById("enterprise-session-select");
-  const taskList = document.getElementById("enterprise-task-list");
-  const taskLoading = document.getElementById("enterprise-tasks-loading");
-  const taskError = document.getElementById("enterprise-tasks-error");
-  const runtimeRefresh = document.getElementById("enterprise-runtime-refresh");
-  const runtimeLoading = document.getElementById("enterprise-runtime-loading");
-  const runtimeEmpty = document.getElementById("enterprise-runtime-empty");
-  const runtimeSummary = document.getElementById("enterprise-runtime-summary");
-  const runtimeImage = document.getElementById("enterprise-runtime-image");
-  const runtimeVersion = document.getElementById("enterprise-runtime-version");
-  const runtimeState = document.getElementById("enterprise-runtime-state");
-  const runtimeInstances = document.getElementById("enterprise-runtime-instances");
-  const runtimeUpgradePanel = document.getElementById("enterprise-runtime-upgrade-panel");
-  const runtimeUpgradeHint = document.getElementById("enterprise-runtime-upgrade-hint");
-  const runtimeUpgradeButton = document.getElementById("enterprise-runtime-upgrade");
-  const runtimeProgress = document.getElementById("enterprise-runtime-progress");
-  const runtimeError = document.getElementById("enterprise-runtime-error");
-  const pagination = document.getElementById("enterprise-task-pagination");
-  const previousPage = document.getElementById("enterprise-tasks-previous");
-  const nextPage = document.getElementById("enterprise-tasks-next");
-  const pageStatus = document.getElementById("enterprise-task-page-status");
+async function initTeamTasks() {
+  const prefix = "/api/conductor/team/v1";
+  const teamSelect = document.getElementById("team-select");
+  const teamContent = document.getElementById("team-content");
+  const teamLoading = document.getElementById("team-loading");
+  const teamEmpty = document.getElementById("team-empty");
+  const teamError = document.getElementById("team-error");
+  const teamRefresh = document.getElementById("team-refresh");
+  const teamCreateForm = document.getElementById("team-create-form");
+  const teamCreateName = document.getElementById("team-create-name");
+  const teamCreateButton = document.getElementById("team-create");
+  const teamRenameForm = document.getElementById("team-rename-form");
+  const teamRenameName = document.getElementById("team-rename-name");
+  const teamRenameButton = document.getElementById("team-rename");
+  const teamOwnerControls = document.getElementById("team-owner-controls");
+  const iamCreateForm = document.getElementById("team-iam-create-form");
+  const iamCreateButton = document.getElementById("team-iam-create");
+  const iamName = document.getElementById("team-iam-name");
+  const iamCreatePermissions = document.getElementById("team-iam-create-permissions");
+  const iamList = document.getElementById("team-iam-list");
+  const iamLoading = document.getElementById("team-iam-loading");
+  const iamEmpty = document.getElementById("team-iam-empty");
+  const iamError = document.getElementById("team-iam-error");
+  const iamSuccess = document.getElementById("team-iam-success");
+  const iamRefresh = document.getElementById("team-iam-refresh");
+  const iamPagination = document.getElementById("team-iam-pagination");
+  const iamPreviousPage = document.getElementById("team-iam-previous");
+  const iamNextPage = document.getElementById("team-iam-next");
+  const iamPageStatus = document.getElementById("team-iam-page-status");
+  const tokenPanel = document.getElementById("team-token");
+  const tokenValue = document.getElementById("team-token-value");
+  const tokenExpiry = document.getElementById("team-token-expiry");
+  const tokenCopy = document.getElementById("team-token-copy");
+  const tokenDismiss = document.getElementById("team-token-dismiss");
+  const endpointSelect = document.getElementById("team-endpoint-select");
+  const modelSelect = document.getElementById("team-model-select");
+  const sessionSelect = document.getElementById("team-session-select");
+  const taskList = document.getElementById("team-task-list");
+  const taskLoading = document.getElementById("team-tasks-loading");
+  const taskError = document.getElementById("team-tasks-error");
+  const runtimeRefresh = document.getElementById("team-runtime-refresh");
+  const runtimeLoading = document.getElementById("team-runtime-loading");
+  const runtimeEmpty = document.getElementById("team-runtime-empty");
+  const runtimeSummary = document.getElementById("team-runtime-summary");
+  const runtimeImage = document.getElementById("team-runtime-image");
+  const runtimeVersion = document.getElementById("team-runtime-version");
+  const runtimeState = document.getElementById("team-runtime-state");
+  const runtimeInstances = document.getElementById("team-runtime-instances");
+  const runtimeUpgradePanel = document.getElementById("team-runtime-upgrade-panel");
+  const runtimeUpgradeHint = document.getElementById("team-runtime-upgrade-hint");
+  const runtimeUpgradeButton = document.getElementById("team-runtime-upgrade");
+  const runtimeProgress = document.getElementById("team-runtime-progress");
+  const runtimeError = document.getElementById("team-runtime-error");
+  const pagination = document.getElementById("team-task-pagination");
+  const previousPage = document.getElementById("team-tasks-previous");
+  const nextPage = document.getElementById("team-tasks-next");
+  const pageStatus = document.getElementById("team-task-page-status");
   const taskPageSize = 100;
   const iamPageSize = 100;
   const iamPermissions = [
@@ -800,20 +807,21 @@ async function initEnterpriseTasks() {
   let credentialRequestPending = false;
   let runtimePollTimer = null;
   let runtimeDefaultImageId = null;
+  let teamsById = new Map();
   const credentialOffsets = new Map();
 
-  const enterprisePathFor = (enterpriseId, suffix) =>
-    `${prefix}/enterprises/${encodeURIComponent(enterpriseId)}${suffix}`;
+  const teamPathFor = (teamId, suffix) =>
+    `${prefix}/teams/${encodeURIComponent(teamId)}${suffix}`;
 
-  const enterprisePath = (suffix) => enterprisePathFor(enterpriseSelect.value, suffix);
+  const teamPath = (suffix) => teamPathFor(teamSelect.value, suffix);
 
   function selectedContext() {
-    return { enterpriseId: enterpriseSelect.value, version: selectionVersion };
+    return { teamId: teamSelect.value, version: selectionVersion };
   }
 
   function contextIsCurrent(context) {
     return (
-      context.version === selectionVersion && context.enterpriseId === enterpriseSelect.value
+      context.version === selectionVersion && context.teamId === teamSelect.value
     );
   }
 
@@ -830,6 +838,14 @@ async function initEnterpriseTasks() {
       select.appendChild(option);
     }
     select.disabled = items.length === 0;
+  }
+
+  function syncTeamManagement() {
+    const team = teamsById.get(teamSelect.value);
+    const isOwner = team?.role === "owner";
+    teamRenameForm.hidden = !isOwner;
+    teamOwnerControls.hidden = !isOwner;
+    teamRenameName.value = isOwner ? team.name : "";
   }
 
   function showTaskError(body, fallback) {
@@ -877,7 +893,7 @@ async function initEnterpriseTasks() {
 
   function permissionFields(selected) {
     const fieldset = document.createElement("fieldset");
-    fieldset.className = "enterprise-permissions";
+    fieldset.className = "team-permissions";
     const legend = document.createElement("legend");
     legend.textContent = "Permissions";
     fieldset.appendChild(legend);
@@ -897,8 +913,8 @@ async function initEnterpriseTasks() {
 
   function setCredentialRequestPending(pending) {
     credentialRequestPending = pending;
-    enterpriseSelect.disabled = pending;
-    enterpriseRefresh.disabled = pending;
+    teamSelect.disabled = pending;
+    teamRefresh.disabled = pending;
     iamRefresh.disabled = pending;
   }
 
@@ -910,7 +926,7 @@ async function initEnterpriseTasks() {
 
   function credentialRow(account, credential, context) {
     const row = document.createElement("div");
-    row.className = "enterprise-credential-row";
+    row.className = "team-credential-row";
 
     const details = document.createElement("div");
     const identifier = document.createElement("code");
@@ -935,8 +951,8 @@ async function initEnterpriseTasks() {
         clearIamFeedback();
         try {
           const result = await api(
-            enterprisePathFor(
-              context.enterpriseId,
+            teamPathFor(
+              context.teamId,
               `/iam-accounts/${encodeURIComponent(account.id)}/credentials/${encodeURIComponent(credential.id)}`,
             ),
             { method: "DELETE" },
@@ -963,22 +979,22 @@ async function initEnterpriseTasks() {
 
   function iamAccountCard(account, credentialPage, context) {
     const card = document.createElement("article");
-    card.className = "enterprise-iam-account";
+    card.className = "team-iam-account";
 
     const heading = document.createElement("div");
-    heading.className = "enterprise-iam-account-heading";
+    heading.className = "team-iam-account-heading";
     const title = document.createElement("strong");
     title.textContent = account.name;
     const state = document.createElement("span");
-    state.className = account.enabled ? "enterprise-state enabled" : "enterprise-state disabled";
+    state.className = account.enabled ? "team-state enabled" : "team-state disabled";
     state.textContent = account.enabled ? "Enabled" : "Disabled";
     heading.append(title, state);
     card.appendChild(heading);
 
     const editForm = document.createElement("form");
-    editForm.className = "enterprise-iam-edit";
+    editForm.className = "team-iam-edit";
     const nameLabel = document.createElement("label");
-    nameLabel.className = "enterprise-field";
+    nameLabel.className = "team-field";
     const nameText = document.createElement("span");
     nameText.textContent = "Account name";
     const nameInput = document.createElement("input");
@@ -988,7 +1004,7 @@ async function initEnterpriseTasks() {
     nameLabel.append(nameText, nameInput);
     const permissions = permissionFields(account.permissions);
     const editActions = document.createElement("div");
-    editActions.className = "enterprise-inline-actions";
+    editActions.className = "team-inline-actions";
     const save = document.createElement("button");
     save.className = "btn btn-primary btn-small";
     save.type = "submit";
@@ -1012,7 +1028,7 @@ async function initEnterpriseTasks() {
       clearIamFeedback();
       try {
         const result = await api(
-          enterprisePathFor(context.enterpriseId, `/iam-accounts/${encodeURIComponent(account.id)}`),
+          teamPathFor(context.teamId, `/iam-accounts/${encodeURIComponent(account.id)}`),
           {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
@@ -1040,7 +1056,7 @@ async function initEnterpriseTasks() {
       clearIamFeedback();
       try {
         const result = await api(
-          enterprisePathFor(context.enterpriseId, `/iam-accounts/${encodeURIComponent(account.id)}`),
+          teamPathFor(context.teamId, `/iam-accounts/${encodeURIComponent(account.id)}`),
           {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
@@ -1064,13 +1080,13 @@ async function initEnterpriseTasks() {
     });
 
     const credentialSection = document.createElement("section");
-    credentialSection.className = "enterprise-credentials";
+    credentialSection.className = "team-credentials";
     const credentialTitle = document.createElement("h3");
     credentialTitle.textContent = "Credentials";
     const issueControls = document.createElement("div");
-    issueControls.className = "enterprise-credential-issue";
+    issueControls.className = "team-credential-issue";
     const lifetimeLabel = document.createElement("label");
-    lifetimeLabel.className = "enterprise-field";
+    lifetimeLabel.className = "team-field";
     const lifetimeText = document.createElement("span");
     lifetimeText.textContent = "Lifetime";
     const lifetime = document.createElement("select");
@@ -1093,7 +1109,7 @@ async function initEnterpriseTasks() {
     issue.textContent = "Issue credential";
     issueControls.append(lifetimeLabel, issue);
     const credentialList = document.createElement("div");
-    credentialList.className = "enterprise-credential-list";
+    credentialList.className = "team-credential-list";
     if (credentialPage === null) {
       issue.disabled = true;
       const unavailable = document.createElement("small");
@@ -1111,7 +1127,7 @@ async function initEnterpriseTasks() {
     credentialSection.append(credentialTitle, issueControls, credentialList);
     if (credentialPage !== null && credentialPage.total > iamPageSize) {
       const credentialPagination = document.createElement("div");
-      credentialPagination.className = "enterprise-task-pagination";
+      credentialPagination.className = "team-task-pagination";
       const previous = document.createElement("button");
       previous.className = "btn btn-ghost btn-small";
       previous.type = "button";
@@ -1146,8 +1162,8 @@ async function initEnterpriseTasks() {
       setCredentialRequestPending(true);
       try {
         const result = await postJson(
-          enterprisePathFor(
-            context.enterpriseId,
+          teamPathFor(
+            context.teamId,
             `/iam-accounts/${encodeURIComponent(account.id)}/credentials`,
           ),
           { ttl_seconds: Number(lifetime.value) },
@@ -1191,7 +1207,7 @@ async function initEnterpriseTasks() {
 
   async function showTaskDetail(taskId, target) {
     try {
-      const result = await api(enterprisePath(`/tasks/${encodeURIComponent(taskId)}`));
+      const result = await api(teamPath(`/tasks/${encodeURIComponent(taskId)}`));
       if (responseNeedsLogin(result)) return;
       if (result.status !== 200) {
         target.textContent = errorText(result.body, "Task details are unavailable.");
@@ -1213,7 +1229,7 @@ async function initEnterpriseTasks() {
     const terminal = new Set(["completed", "failed", "cancelled", "timed_out", "incomplete"]);
     for (const task of items) {
       const row = document.createElement("div");
-      row.className = "enterprise-task-row";
+      row.className = "team-task-row";
       const summary = document.createElement("div");
       const title = document.createElement("strong");
       title.textContent = `${task.state} · session ${task.session_id}`;
@@ -1225,7 +1241,7 @@ async function initEnterpriseTasks() {
       detailsButton.type = "button";
       detailsButton.textContent = "Details";
       const detail = document.createElement("div");
-      detail.className = "enterprise-task-detail";
+      detail.className = "team-task-detail";
       detail.hidden = true;
       detailsButton.addEventListener("click", async () => {
         detail.hidden = false;
@@ -1240,12 +1256,12 @@ async function initEnterpriseTasks() {
         cancel.textContent = "Cancel";
         cancel.addEventListener("click", async () => {
           cancel.disabled = true;
-          const result = await postJson(enterprisePath(`/tasks/${encodeURIComponent(task.id)}/cancel`), {});
+          const result = await postJson(teamPath(`/tasks/${encodeURIComponent(task.id)}/cancel`), {});
           if (responseNeedsLogin(result)) return;
           if (result.status !== 200 && result.status !== 202) {
             showTaskError(result.body, "Task cancellation failed.");
           }
-          await loadEnterpriseResources();
+          await loadTeamResources();
         });
         row.append(cancel);
       }
@@ -1272,7 +1288,7 @@ async function initEnterpriseTasks() {
 
   async function loadIamAccounts(providedContext = null) {
     const context = providedContext || selectedContext();
-    if (!context.enterpriseId || !contextIsCurrent(context)) return;
+    if (!context.teamId || !contextIsCurrent(context)) return;
     const loadVersion = ++iamLoadVersion;
     iamLoading.hidden = false;
     iamEmpty.hidden = true;
@@ -1282,8 +1298,8 @@ async function initEnterpriseTasks() {
     let accountResult;
     try {
       accountResult = await api(
-        enterprisePathFor(
-          context.enterpriseId,
+        teamPathFor(
+          context.teamId,
           `/iam-accounts?limit=${iamPageSize}&offset=${iamAccountOffset}`,
         ),
       );
@@ -1314,7 +1330,7 @@ async function initEnterpriseTasks() {
         const offset = credentialOffsets.get(account.id) || 0;
         try {
           const result = await api(
-            enterprisePathFor(context.enterpriseId, `/iam-accounts/${encodeURIComponent(account.id)}/credentials?limit=${iamPageSize}&offset=${offset}`),
+            teamPathFor(context.teamId, `/iam-accounts/${encodeURIComponent(account.id)}/credentials?limit=${iamPageSize}&offset=${offset}`),
           );
           return { result, offset };
         } catch {
@@ -1367,19 +1383,19 @@ async function initEnterpriseTasks() {
     }
   }
 
-  async function loadEnterpriseResources(providedContext = null) {
+  async function loadTeamResources(providedContext = null) {
     const context = providedContext || selectedContext();
-    if (!context.enterpriseId || !contextIsCurrent(context)) return;
+    if (!context.teamId || !contextIsCurrent(context)) return;
     taskLoading.hidden = false;
     taskError.hidden = true;
     let results;
     try {
       results = await Promise.all([
-        api(enterprisePathFor(context.enterpriseId, "/llm-endpoints?limit=100")),
-        api(enterprisePathFor(context.enterpriseId, "/sessions?limit=100")),
+        api(teamPathFor(context.teamId, "/llm-endpoints?limit=100")),
+        api(teamPathFor(context.teamId, "/sessions?limit=100")),
         api(
-          enterprisePathFor(
-            context.enterpriseId,
+          teamPathFor(
+            context.teamId,
             `/tasks?limit=${taskPageSize}&offset=${taskOffset}`,
           ),
         ),
@@ -1387,7 +1403,7 @@ async function initEnterpriseTasks() {
     } catch {
       if (!contextIsCurrent(context)) return;
       taskLoading.hidden = true;
-      showTaskError(null, "Enterprise tasks could not be loaded. Check the connection and retry.");
+      showTaskError(null, "Team tasks could not be loaded. Check the connection and retry.");
       return;
     }
     if (!contextIsCurrent(context)) return;
@@ -1397,13 +1413,13 @@ async function initEnterpriseTasks() {
     if (endpointResult.status !== 200 || sessionResult.status !== 200 || taskResult.status !== 200) {
       showTaskError(
         endpointResult.body || sessionResult.body || taskResult.body,
-        "Enterprise tasks could not be loaded.",
+        "Team tasks could not be loaded.",
       );
       return;
     }
     if (taskOffset > 0 && taskResult.body.total > 0 && taskResult.body.items.length === 0) {
       taskOffset = Math.floor((taskResult.body.total - 1) / taskPageSize) * taskPageSize;
-      await loadEnterpriseResources(context);
+      await loadTeamResources(context);
       return;
     }
     endpoints = endpointResult.body.items.filter((item) => item.enabled);
@@ -1438,9 +1454,9 @@ async function initEnterpriseTasks() {
     runtimeError.hidden = true;
     runtimeEmpty.hidden = true;
     const [clusterResult, imagesResult, upgradeResult] = await Promise.all([
-      api(enterprisePathFor(context.enterpriseId, "/runtime-cluster")),
-      api(enterprisePathFor(context.enterpriseId, "/images?limit=100")),
-      api(enterprisePathFor(context.enterpriseId, "/upgrade")),
+      api(teamPathFor(context.teamId, "/runtime-cluster")),
+      api(teamPathFor(context.teamId, "/images?limit=100")),
+      api(teamPathFor(context.teamId, "/upgrade")),
     ]);
     if (!contextIsCurrent(context)) return;
     runtimeLoading.hidden = true;
@@ -1502,7 +1518,7 @@ async function initEnterpriseTasks() {
     }
   }
 
-  function clearEnterpriseData({ clearToken = true } = {}) {
+  function clearTeamData({ clearToken = true } = {}) {
     iamLoadVersion += 1;
     if (clearToken) clearIssuedToken();
     clearIamFeedback();
@@ -1519,71 +1535,127 @@ async function initEnterpriseTasks() {
     clearRuntimeData();
   }
 
-  async function loadSelectedEnterprise({ clearToken = true, resetPagination = true } = {}) {
+  async function loadSelectedTeam({ clearToken = true, resetPagination = true } = {}) {
     selectionVersion += 1;
     if (resetPagination) {
       taskOffset = 0;
       iamAccountOffset = 0;
       credentialOffsets.clear();
     }
-    clearEnterpriseData({ clearToken });
+    clearTeamData({ clearToken });
     const context = selectedContext();
     await Promise.allSettled([
       loadIamAccounts(context),
-      loadEnterpriseResources(context),
+      loadTeamResources(context),
       loadRuntimeCluster(context),
     ]);
   }
 
-  async function loadEnterprises() {
+  async function loadTeams(preferredId = null) {
     if (credentialRequestPending) return;
-    enterpriseLoading.hidden = false;
-    enterpriseError.hidden = true;
+    teamLoading.hidden = false;
+    teamError.hidden = true;
     let result;
     try {
-      result = await api(`${prefix}/enterprises?limit=100`);
+      result = await api(`${prefix}/teams?limit=100`);
     } catch {
-      enterpriseLoading.hidden = true;
-      enterpriseError.textContent =
-        "network · Enterprises could not be loaded. Check the connection and retry.";
-      enterpriseError.hidden = false;
+      teamLoading.hidden = true;
+      teamError.textContent =
+        "network · Teams could not be loaded. Check the connection and retry.";
+      teamError.hidden = false;
       return;
     }
-    enterpriseLoading.hidden = true;
+    teamLoading.hidden = true;
     if (result.status === 401) {
       goToLogin();
       return;
     }
     if (result.status !== 200) {
-      enterpriseError.textContent = errorText(result.body, "Enterprises could not be loaded.");
-      enterpriseError.hidden = false;
+      teamError.textContent = errorText(result.body, "Teams could not be loaded.");
+      teamError.hidden = false;
       return;
     }
-    const selectedId = enterpriseSelect.value;
+    const currentId = teamSelect.value;
+    const selectedId = preferredId || currentId;
     const keptSelection = result.body.items.some((item) => item.id === selectedId);
-    fillSelect(enterpriseSelect, result.body.items, (item) => item.name);
-    if (keptSelection) enterpriseSelect.value = selectedId;
-    const hasEnterprise = result.body.items.length !== 0;
-    enterpriseEmpty.hidden = hasEnterprise;
-    enterpriseContent.hidden = !hasEnterprise;
-    if (hasEnterprise) {
-      await loadSelectedEnterprise({
-        clearToken: !keptSelection,
-        resetPagination: !keptSelection,
+    teamsById = new Map(result.body.items.map((item) => [item.id, item]));
+    fillSelect(teamSelect, result.body.items, (item) => item.name);
+    if (keptSelection) teamSelect.value = selectedId;
+    syncTeamManagement();
+    const hasTeam = result.body.items.length !== 0;
+    teamEmpty.hidden = hasTeam;
+    teamContent.hidden = !hasTeam;
+    if (hasTeam) {
+      await loadSelectedTeam({
+        clearToken: !keptSelection || selectedId !== currentId,
+        resetPagination: !keptSelection || selectedId !== currentId,
       });
     }
     else {
       selectionVersion += 1;
-      clearEnterpriseData();
+      clearTeamData();
     }
   }
 
   endpointSelect.addEventListener("change", syncModels);
-  enterpriseSelect.addEventListener("change", async () => {
+  teamSelect.addEventListener("change", async () => {
     if (credentialRequestPending) return;
-    await loadSelectedEnterprise();
+    syncTeamManagement();
+    await loadSelectedTeam();
   });
-  enterpriseRefresh.addEventListener("click", loadEnterprises);
+  teamRefresh.addEventListener("click", () => loadTeams());
+  teamCreateForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    teamCreateButton.disabled = true;
+    teamError.hidden = true;
+    try {
+      const result = await postJson(`${prefix}/teams`, { name: teamCreateName.value });
+      if (result.status === 401) {
+        goToLogin();
+        return;
+      }
+      if (result.status !== 201) {
+        teamError.textContent = errorText(result.body, "Team could not be created.");
+        teamError.hidden = false;
+        return;
+      }
+      teamCreateName.value = "";
+      await loadTeams(result.body.id);
+    } catch {
+      teamError.textContent = "network · Team creation could not be confirmed. Refresh before retrying.";
+      teamError.hidden = false;
+    } finally {
+      teamCreateButton.disabled = false;
+    }
+  });
+  teamRenameForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const teamId = teamSelect.value;
+    teamRenameButton.disabled = true;
+    teamError.hidden = true;
+    try {
+      const result = await api(teamPathFor(teamId, ""), {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: teamRenameName.value }),
+      });
+      if (result.status === 401) {
+        goToLogin();
+        return;
+      }
+      if (result.status !== 200) {
+        teamError.textContent = errorText(result.body, "Team name could not be changed.");
+        teamError.hidden = false;
+        return;
+      }
+      await loadTeams(teamId);
+    } catch {
+      teamError.textContent = "network · Team rename could not be confirmed. Refresh before retrying.";
+      teamError.hidden = false;
+    } finally {
+      teamRenameButton.disabled = false;
+    }
+  });
   iamRefresh.addEventListener("click", () => loadIamAccounts());
   iamPreviousPage.addEventListener("click", async () => {
     iamAccountOffset = Math.max(0, iamAccountOffset - iamPageSize);
@@ -1593,7 +1665,7 @@ async function initEnterpriseTasks() {
     iamAccountOffset += iamPageSize;
     await loadIamAccounts();
   });
-  document.getElementById("enterprise-tasks-refresh").addEventListener("click", loadEnterpriseResources);
+  document.getElementById("team-tasks-refresh").addEventListener("click", loadTeamResources);
   runtimeRefresh.addEventListener("click", () => loadRuntimeCluster());
   runtimeUpgradeButton.addEventListener("click", async () => {
     const context = selectedContext();
@@ -1602,11 +1674,11 @@ async function initEnterpriseTasks() {
     runtimeUpgradeButton.disabled = true;
     runtimeError.hidden = true;
     const requestKey = requestKeyFor(upgradeRequest, {
-      enterprise_id: context.enterpriseId,
+      team_id: context.teamId,
       image_id: imageId,
     });
     try {
-      const result = await api(enterprisePathFor(context.enterpriseId, "/upgrade"), {
+      const result = await api(teamPathFor(context.teamId, "/upgrade"), {
         method: "POST",
         headers: { "Content-Type": "application/json", "Idempotency-Key": requestKey },
         body: JSON.stringify({ image_id: imageId }),
@@ -1632,11 +1704,11 @@ async function initEnterpriseTasks() {
   });
   previousPage.addEventListener("click", async () => {
     taskOffset = Math.max(0, taskOffset - taskPageSize);
-    await loadEnterpriseResources();
+    await loadTeamResources();
   });
   nextPage.addEventListener("click", async () => {
     taskOffset += taskPageSize;
-    await loadEnterpriseResources();
+    await loadTeamResources();
   });
 
   tokenDismiss.addEventListener("click", () => {
@@ -1664,7 +1736,7 @@ async function initEnterpriseTasks() {
     clearIamFeedback();
     try {
       const result = await postJson(
-        enterprisePathFor(context.enterpriseId, "/iam-accounts"),
+        teamPathFor(context.teamId, "/iam-accounts"),
         { name: iamName.value, permissions },
       );
       if (!contextIsCurrent(context)) return;
@@ -1690,21 +1762,21 @@ async function initEnterpriseTasks() {
     }
   });
 
-  document.getElementById("enterprise-session-form").addEventListener("submit", async (event) => {
+  document.getElementById("team-session-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const context = selectedContext();
-    const text = document.getElementById("enterprise-first-task").value;
+    const text = document.getElementById("team-first-task").value;
     const payload = {
       llm_endpoint_id: endpointSelect.value,
       model: modelSelect.value,
       first_task: { text },
     };
     const requestKey = requestKeyFor(sessionRequest, {
-      enterprise_id: enterpriseSelect.value,
+      team_id: teamSelect.value,
       ...payload,
     });
     try {
-      const result = await api(enterprisePathFor(context.enterpriseId, "/sessions"), {
+      const result = await api(teamPathFor(context.teamId, "/sessions"), {
         method: "POST",
         headers: { "Content-Type": "application/json", "Idempotency-Key": requestKey },
         body: JSON.stringify(payload),
@@ -1713,31 +1785,31 @@ async function initEnterpriseTasks() {
       if (result.status !== 202) showTaskError(result.body, "Session creation failed.");
       else {
         clearRequestKey(sessionRequest);
-        document.getElementById("enterprise-first-task").value = "";
+        document.getElementById("team-first-task").value = "";
         taskOffset = 0;
       }
-      await loadEnterpriseResources(context);
+      await loadTeamResources(context);
     } catch {
       if (contextIsCurrent(context)) {
         showTaskError(null, "Session creation could not be confirmed. Refresh before retrying.");
       }
     }
   });
-  document.getElementById("enterprise-followup-form").addEventListener("submit", async (event) => {
+  document.getElementById("team-followup-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const context = selectedContext();
-    const text = document.getElementById("enterprise-followup-task").value;
+    const text = document.getElementById("team-followup-task").value;
     const sessionId = sessionSelect.value;
     const payload = { text };
     const requestKey = requestKeyFor(followupRequest, {
-      enterprise_id: enterpriseSelect.value,
+      team_id: teamSelect.value,
       session_id: sessionId,
       ...payload,
     });
     try {
       const result = await api(
-        enterprisePathFor(
-          context.enterpriseId,
+        teamPathFor(
+          context.teamId,
           `/sessions/${encodeURIComponent(sessionId)}/tasks`,
         ),
         {
@@ -1750,10 +1822,10 @@ async function initEnterpriseTasks() {
       if (result.status !== 202) showTaskError(result.body, "Task submission failed.");
       else {
         clearRequestKey(followupRequest);
-        document.getElementById("enterprise-followup-task").value = "";
+        document.getElementById("team-followup-task").value = "";
         taskOffset = 0;
       }
-      await loadEnterpriseResources(context);
+      await loadTeamResources(context);
     } catch {
       if (contextIsCurrent(context)) {
         showTaskError(null, "Task submission could not be confirmed. Refresh before retrying.");
@@ -1761,7 +1833,7 @@ async function initEnterpriseTasks() {
     }
   });
 
-  await loadEnterprises();
+  await loadTeams();
 }
 
 /* ---- device authorization (S4.4) ---- */
@@ -1872,7 +1944,7 @@ document.addEventListener("DOMContentLoaded", () => {
   if (page === "app-login") initAppLogin();
   if (page === "services") {
     initServicesPage();
-    initEnterpriseTasks();
+    initTeamTasks();
   }
   if (page === "activate") initActivatePage();
 });

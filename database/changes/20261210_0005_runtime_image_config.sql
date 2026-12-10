@@ -1,5 +1,5 @@
 -- Runtime image configuration: dynamic official images, site admin tokens,
--- and enterprise cluster upgrade operations.
+-- and team cluster upgrade operations.
 
 CREATE TABLE site_config (
     key        TEXT COLLATE "C" PRIMARY KEY,
@@ -17,8 +17,8 @@ CREATE TABLE site_admin_tokens (
     CHECK(revoked_at IS NULL OR revoked_at >= created_at)
 );
 
-CREATE TABLE enterprise_upgrade_operations (
-    enterprise_id    UUID NOT NULL REFERENCES enterprises(id) ON DELETE RESTRICT,
+CREATE TABLE team_upgrade_operations (
+    team_id    UUID NOT NULL REFERENCES teams(id) ON DELETE RESTRICT,
     id               UUID PRIMARY KEY,
     cluster_id       UUID NOT NULL,
     from_image_id    UUID NOT NULL,
@@ -33,14 +33,14 @@ CREATE TABLE enterprise_upgrade_operations (
     error_message    TEXT COLLATE "C",
     created_at       TIMESTAMPTZ NOT NULL,
     updated_at       TIMESTAMPTZ NOT NULL,
-    UNIQUE(enterprise_id, id),
-    UNIQUE(enterprise_id, request_key),
-    FOREIGN KEY(enterprise_id, cluster_id)
-        REFERENCES enterprise_runtime_clusters(enterprise_id, id) ON DELETE RESTRICT
+    UNIQUE(team_id, id),
+    UNIQUE(team_id, request_key),
+    FOREIGN KEY(team_id, cluster_id)
+        REFERENCES team_runtime_clusters(team_id, id) ON DELETE RESTRICT
 );
 
-CREATE UNIQUE INDEX idx_enterprise_upgrade_operations_active_cluster
-    ON enterprise_upgrade_operations(cluster_id)
+CREATE UNIQUE INDEX idx_team_upgrade_operations_active_cluster
+    ON team_upgrade_operations(cluster_id)
     WHERE state IN ('draining', 'replacing');
 
 UPDATE meta SET value = '5' WHERE key = 'schema_version' AND value = '4';

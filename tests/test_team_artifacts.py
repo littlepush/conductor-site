@@ -9,19 +9,19 @@ import pytest_asyncio
 from aiohttp.test_utils import TestClient, TestServer
 from tests.helpers import cookie_headers, cookie_origin_headers, register_user
 
-from conductor_service.config import EnterpriseRuntimeConfig, OfficialRuntimeImage
-from conductor_service.enterprise_artifacts import (
-    EnterpriseArtifacts,
+from conductor_service.config import OfficialRuntimeImage, TeamRuntimeConfig
+from conductor_service.keys import KEY_DB
+from conductor_service.server import create_app
+from conductor_service.team_artifacts import (
     RegistryCredentials,
     RegistryImageMetadata,
     RegistryLayerEntry,
+    TeamArtifacts,
     VolumeObservation,
-    enterprise_namespace,
+    team_namespace,
 )
-from conductor_service.keys import KEY_CONFIG, KEY_DB
-from conductor_service.server import create_app
 
-PREFIX = "/api/conductor/enterprise/v1"
+PREFIX = "/api/conductor/team/v1"
 BASE_IMAGE_ID = "30df2ab8-3c7b-4018-95cf-fd4d1222c87f"
 BASE_LAYER = "sha256:" + "a" * 64
 BASE_DIFF_ID = "sha256:" + "b" * 64
@@ -49,10 +49,10 @@ def _official_image() -> OfficialRuntimeImage:
     )
 
 
-def _runtime_config() -> EnterpriseRuntimeConfig:
-    return EnterpriseRuntimeConfig(
+def _runtime_config() -> TeamRuntimeConfig:
+    return TeamRuntimeConfig(
         default_image_id=BASE_IMAGE_ID,
-        namespace_prefix="conductor-enterprise",
+        namespace_prefix="conductor-team",
         storage_class="rwx-test",
         storage_size_gib=20,
         cpu_request_millicores=500,
@@ -138,12 +138,12 @@ def _candidate(**changes) -> RegistryImageMetadata:
 async def artifact_client(service_config):
     registry = MemoryRegistry()
     driver = MemoryArtifactDriver()
-    config = dataclasses.replace(service_config, enterprise_runtime=_runtime_config())
+    config = dataclasses.replace(service_config, team_runtime=_runtime_config())
     async with TestClient(
         TestServer(
             create_app(
                 config,
-                start_enterprise_scheduler=False,
+                start_team_scheduler=False,
                 runtime_resource_driver=driver,
                 registry_adapter=registry,
             )
@@ -152,25 +152,21 @@ async def artifact_client(service_config):
         yield client, registry, driver
 
 
-async def _enterprise(client: TestClient) -> tuple[str, str]:
+async def _team(client: TestClient) -> tuple[str, str]:
     status, user, cookie = await register_user(client)
     assert status == 201 and cookie is not None
-    user_id = user["user"]["id"]
-    client.app[KEY_CONFIG] = dataclasses.replace(
-        client.app[KEY_CONFIG], enterprise_provisioner_user_ids=frozenset({user_id})
-    )
     response = await client.post(
-        f"{PREFIX}/enterprises",
-        json={"name": "Artifacts Company", "owner_user_id": user_id},
+        f"{PREFIX}/teams",
+        json={"name": "Artifacts Company"},
         headers=cookie_origin_headers(cookie),
     )
     assert response.status == 201, await response.text()
     return (await response.json())["id"], cookie
 
 
-async def _upload(client: TestClient, enterprise_id: str, cookie: str, name: str = "Tools") -> dict:
+async def _upload(client: TestClient, team_id: str, cookie: str, name: str = "Tools") -> dict:
     response = await client.post(
-        f"{PREFIX}/enterprises/{enterprise_id}/image-uploads",
+        f"{PREFIX}/teams/{team_id}/image-uploads",
         json={"name": name},
         headers=cookie_origin_headers(cookie),
     )
@@ -180,7 +176,7 @@ async def _upload(client: TestClient, enterprise_id: str, cookie: str, name: str
 
 async def _complete(
     client: TestClient,
-    enterprise_id: str,
+    team_id: str,
     upload_id: str,
     cookie: str,
     *,
@@ -188,7 +184,7 @@ async def _complete(
     architecture: str = "amd64",
 ):
     return await client.post(
-        f"{PREFIX}/enterprises/{enterprise_id}/image-uploads/{upload_id}/complete",
+        f"{PREFIX}/teams/{team_id}/image-uploads/{upload_id}/complete",
         json={
             "digest": digest,
             "architecture": architecture,
@@ -201,19 +197,19 @@ async def _complete(
 @pytest.mark.asyncio
 async def test_upload_is_unavailable_without_verified_registry(service_config) -> None:
     driver = MemoryArtifactDriver()
-    config = dataclasses.replace(service_config, enterprise_runtime=_runtime_config())
+    config = dataclasses.replace(service_config, team_runtime=_runtime_config())
     async with TestClient(
         TestServer(
             create_app(
                 config,
-                start_enterprise_scheduler=False,
+                start_team_scheduler=False,
                 runtime_resource_driver=driver,
             )
         )
     ) as client:
-        enterprise_id, cookie = await _enterprise(client)
+        team_id, cookie = await _team(client)
         response = await client.post(
-            f"{PREFIX}/enterprises/{enterprise_id}/image-uploads",
+            f"{PREFIX}/teams/{team_id}/image-uploads",
             json={"name": "Tools"},
             headers=cookie_origin_headers(cookie),
         )
@@ -221,14 +217,14 @@ async def test_upload_is_unavailable_without_verified_registry(service_config) -
         assert (await response.json())["error"]["code"] == "image_upload_unavailable"
 
         images = await client.get(
-            f"{PREFIX}/enterprises/{enterprise_id}/images",
+            f"{PREFIX}/teams/{team_id}/images",
             headers=cookie_headers(cookie),
         )
         assert images.status == 200
         assert (await images.json())["items"][0]["id"] == BASE_IMAGE_ID
 
         cluster = await client.post(
-            f"{PREFIX}/enterprises/{enterprise_id}/runtime-cluster",
+            f"{PREFIX}/teams/{team_id}/runtime-cluster",
             json={},
             headers=cookie_origin_headers(cookie),
         )
@@ -239,21 +235,21 @@ async def test_upload_is_unavailable_without_verified_registry(service_config) -
 @pytest.mark.asyncio
 async def test_upload_completion_inherits_versions_and_is_immutable(artifact_client) -> None:
     client, registry, _driver = artifact_client
-    enterprise_id, cookie = await _enterprise(client)
-    created = await _upload(client, enterprise_id, cookie)
+    team_id, cookie = await _team(client)
+    created = await _upload(client, team_id, cookie)
     upload = created["upload"]
-    assert created["repository"] == f"enterprise/{enterprise_id}/{upload['id']}"
+    assert created["repository"] == f"team/{team_id}/{upload['id']}"
     assert created["username"] == "upload-user"
     assert created["password"] == "upload-pass"
     assert registry.upload_calls[0][0] == created["repository"]
 
     fetched = await client.get(
-        f"{PREFIX}/enterprises/{enterprise_id}/image-uploads/{upload['id']}",
+        f"{PREFIX}/teams/{team_id}/image-uploads/{upload['id']}",
         headers=cookie_headers(cookie),
     )
     assert set(await fetched.json()) == {
         "id",
-        "enterprise_id",
+        "team_id",
         "name",
         "repository",
         "state",
@@ -267,7 +263,7 @@ async def test_upload_completion_inherits_versions_and_is_immutable(artifact_cli
         RegistryLayerEntry("usr/local/bin/company-tool", "file"),
     )
     rejected_fields = await client.post(
-        f"{PREFIX}/enterprises/{enterprise_id}/image-uploads/{upload['id']}/complete",
+        f"{PREFIX}/teams/{team_id}/image-uploads/{upload['id']}/complete",
         json={
             "digest": CANDIDATE_DIGEST,
             "architecture": "amd64",
@@ -278,23 +274,23 @@ async def test_upload_completion_inherits_versions_and_is_immutable(artifact_cli
     )
     assert rejected_fields.status == 400
 
-    response = await _complete(client, enterprise_id, upload["id"], cookie)
+    response = await _complete(client, team_id, upload["id"], cookie)
     assert response.status == 201, await response.text()
     image = await response.json()
     assert image["podium_version"] == "0.9.7"
     assert image["baton_version"] == "0.9.7"
     assert image["provider_versions"] == {"codex": "1.2.3", "opencode": "2.1.2"}
     assert image["reference"] == (
-        f"registry.example.test/enterprise/{enterprise_id}/{upload['id']}@{CANDIDATE_DIGEST}"
+        f"registry.example.test/team/{team_id}/{upload['id']}@{CANDIDATE_DIGEST}"
     )
     assert registry.pull_calls == [created["repository"]]
 
-    repeated = await _complete(client, enterprise_id, upload["id"], cookie)
+    repeated = await _complete(client, team_id, upload["id"], cookie)
     assert repeated.status == 200
     assert (await repeated.json())["id"] == image["id"]
     conflict = await _complete(
         client,
-        enterprise_id,
+        team_id,
         upload["id"],
         cookie,
         digest="sha256:" + "1" * 64,
@@ -303,13 +299,13 @@ async def test_upload_completion_inherits_versions_and_is_immutable(artifact_cli
     assert (await conflict.json())["error"]["code"] == "upload_conflict"
 
     official = await client.patch(
-        f"{PREFIX}/enterprises/{enterprise_id}/images/{BASE_IMAGE_ID}",
+        f"{PREFIX}/teams/{team_id}/images/{BASE_IMAGE_ID}",
         json={"enabled": False},
         headers=cookie_origin_headers(cookie),
     )
     assert official.status == 409
     disabled = await client.patch(
-        f"{PREFIX}/enterprises/{enterprise_id}/images/{image['id']}",
+        f"{PREFIX}/teams/{team_id}/images/{image['id']}",
         json={"enabled": False},
         headers=cookie_origin_headers(cookie),
     )
@@ -374,14 +370,14 @@ async def test_invalid_image_contract_is_rejected(
     artifact_client, metadata, entries, expected_code: str
 ) -> None:
     client, registry, _driver = artifact_client
-    enterprise_id, cookie = await _enterprise(client)
-    created = await _upload(client, enterprise_id, cookie)
+    team_id, cookie = await _team(client)
+    created = await _upload(client, team_id, cookie)
     repository = created["repository"]
     upload_id = created["upload"]["id"]
     registry.images[(repository, CANDIDATE_DIGEST)] = metadata
     registry.entries[(repository, ADDED_LAYER)] = entries
 
-    response = await _complete(client, enterprise_id, upload_id, cookie)
+    response = await _complete(client, team_id, upload_id, cookie)
 
     assert response.status == 409
     assert (await response.json())["error"]["code"] == expected_code
@@ -392,33 +388,33 @@ async def test_invalid_image_contract_is_rejected(
     ["a.-b", "a-.b", "a..b", "-a", "a-", ".a", "a.", "A", "a_b"],
 )
 def test_volume_claim_name_rejects_invalid_dns_labels(claim_name: str) -> None:
-    assert EnterpriseArtifacts.valid_claim_name(claim_name) is False
+    assert TeamArtifacts.valid_claim_name(claim_name) is False
 
 
 @pytest.mark.parametrize("claim_name", ["a", "shared-data", "team.shared-data"])
 def test_volume_claim_name_accepts_dns_subdomains(claim_name: str) -> None:
-    assert EnterpriseArtifacts.valid_claim_name(claim_name) is True
+    assert TeamArtifacts.valid_claim_name(claim_name) is True
 
 
 @pytest.mark.parametrize("name", ["GITHUB_PAT", "GH_PAT", "github_pat"])
 def test_image_environment_rejects_personal_access_token_names(name: str) -> None:
-    assert EnterpriseArtifacts._has_authentication_secret_env({name: "secret"}) is True
+    assert TeamArtifacts._has_authentication_secret_env({name: "secret"}) is True
 
 
 @pytest.mark.parametrize("name", ["PATH", "BUSINESS_PATH", "COMPATIBILITY_MODE"])
 def test_image_environment_allows_noncredential_names(name: str) -> None:
-    assert EnterpriseArtifacts._has_authentication_secret_env({name: "value"}) is False
+    assert TeamArtifacts._has_authentication_secret_env({name: "value"}) is False
 
 
 @pytest.mark.asyncio
 async def test_digest_cannot_be_completed_from_another_upload_repository(artifact_client) -> None:
     client, registry, _driver = artifact_client
-    enterprise_id, cookie = await _enterprise(client)
-    first = await _upload(client, enterprise_id, cookie, "First")
-    second = await _upload(client, enterprise_id, cookie, "Second")
+    team_id, cookie = await _team(client)
+    first = await _upload(client, team_id, cookie, "First")
+    second = await _upload(client, team_id, cookie, "Second")
     registry.images[(first["repository"], CANDIDATE_DIGEST)] = _candidate()
 
-    response = await _complete(client, enterprise_id, second["upload"]["id"], cookie)
+    response = await _complete(client, team_id, second["upload"]["id"], cookie)
 
     assert response.status == 409
     assert (await response.json())["error"]["code"] == "image_not_uploaded"
@@ -427,15 +423,15 @@ async def test_digest_cannot_be_completed_from_another_upload_repository(artifac
 @pytest.mark.asyncio
 async def test_expired_upload_cannot_be_completed(artifact_client) -> None:
     client, registry, _driver = artifact_client
-    enterprise_id, cookie = await _enterprise(client)
-    created = await _upload(client, enterprise_id, cookie)
+    team_id, cookie = await _team(client)
+    created = await _upload(client, team_id, cookie)
     registry.images[(created["repository"], CANDIDATE_DIGEST)] = _candidate()
     await client.app[KEY_DB].pool.execute(
-        "UPDATE enterprise_image_uploads SET expires_at = '2000-01-01T00:00:00Z' WHERE id = $1",
+        "UPDATE team_image_uploads SET expires_at = '2000-01-01T00:00:00Z' WHERE id = $1",
         uuid.UUID(created["upload"]["id"]),
     )
 
-    response = await _complete(client, enterprise_id, created["upload"]["id"], cookie)
+    response = await _complete(client, team_id, created["upload"]["id"], cookie)
 
     assert response.status == 409
     assert (await response.json())["error"]["code"] == "upload_expired"
@@ -444,9 +440,9 @@ async def test_expired_upload_cannot_be_completed(artifact_client) -> None:
 @pytest.mark.asyncio
 async def test_volume_registration_requires_bound_filesystem_rwx(artifact_client) -> None:
     client, _registry, driver = artifact_client
-    enterprise_id, cookie = await _enterprise(client)
-    namespace = enterprise_namespace(_runtime_config(), enterprise_id)
-    path = f"{PREFIX}/enterprises/{enterprise_id}/volumes"
+    team_id, cookie = await _team(client)
+    namespace = team_namespace(_runtime_config(), team_id)
+    path = f"{PREFIX}/teams/{team_id}/volumes"
 
     missing = await client.post(
         path,
