@@ -1,4 +1,4 @@
-"""Persistent enterprise task queue and turn admission scheduling."""
+"""Persistent team task queue and turn admission scheduling."""
 
 from __future__ import annotations
 
@@ -99,7 +99,7 @@ class _InstanceCapacity:
         )
 
 
-class EnterpriseScheduler:
+class TeamScheduler:
     """Persist queue order and reserve turn capacity without network operations."""
 
     def __init__(self, database: Database) -> None:
@@ -113,29 +113,29 @@ class EnterpriseScheduler:
             except asyncio.CancelledError:
                 raise
             except Exception:
-                logger.exception("enterprise scheduler iteration failed")
+                logger.exception("team scheduler iteration failed")
             await asyncio.sleep(poll_interval)
 
     async def run_once(self, now: datetime) -> list[TurnReservation]:
-        """Process every enterprise with ready sessions or expired tasks once."""
+        """Process every team with ready sessions or expired tasks once."""
         rows = await self._db.pool.fetch(
-            "SELECT enterprise_id FROM enterprise_agent_sessions"
+            "SELECT team_id FROM team_agent_sessions"
             " WHERE ready_ticket IS NOT NULL"
             " UNION"
-            " SELECT enterprise_id FROM enterprise_agent_tasks"
+            " SELECT team_id FROM team_agent_tasks"
             " WHERE deadline_at <= $1"
             "   AND state NOT IN ('completed', 'failed', 'cancelled', 'timed_out', 'incomplete')",
             now,
         )
         reservations: list[TurnReservation] = []
         for row in rows:
-            reservations.extend(await self.reserve_ready_turns(str(row["enterprise_id"]), now))
+            reservations.extend(await self.reserve_ready_turns(str(row["team_id"]), now))
         return reservations
 
     async def enqueue_task(
         self,
         *,
-        enterprise_id: str,
+        team_id: str,
         session_id: str,
         task_id: str,
         created_by_kind: Literal["user", "iam"],
@@ -145,11 +145,11 @@ class EnterpriseScheduler:
         deadline_at: datetime,
         now: datetime,
     ) -> QueuedTask | None:
-        """Append one task after locking its enterprise and session."""
+        """Append one task after locking its team and session."""
         async with self._db.pool.acquire() as connection, connection.transaction():
             return await self.enqueue_task_on(
                 connection,
-                enterprise_id=enterprise_id,
+                team_id=team_id,
                 session_id=session_id,
                 task_id=task_id,
                 created_by_kind=created_by_kind,
@@ -164,7 +164,7 @@ class EnterpriseScheduler:
         self,
         connection: asyncpg.Connection,
         *,
-        enterprise_id: str,
+        team_id: str,
         session_id: str,
         task_id: str,
         created_by_kind: Literal["user", "iam"],
@@ -175,15 +175,15 @@ class EnterpriseScheduler:
         now: datetime,
     ) -> QueuedTask | None:
         """Append a task using the caller's transaction for request-key integration."""
-        enterprise_uuid = uuid.UUID(enterprise_id)
+        team_uuid = uuid.UUID(team_id)
         session_uuid = uuid.UUID(session_id)
         task_uuid = uuid.UUID(task_id)
-        await self._lock_enterprise(connection, enterprise_uuid)
+        await self._lock_team(connection, team_uuid)
         session = await connection.fetchrow(
             "SELECT next_seq, active_task_id, ready_ticket, blocked_reason"
-            " FROM enterprise_agent_sessions"
-            " WHERE enterprise_id = $1 AND id = $2 FOR UPDATE",
-            enterprise_uuid,
+            " FROM team_agent_sessions"
+            " WHERE team_id = $1 AND id = $2 FOR UPDATE",
+            team_uuid,
             session_uuid,
         )
         if session is None:
@@ -193,11 +193,11 @@ class EnterpriseScheduler:
 
         session_seq = int(session["next_seq"])
         await connection.execute(
-            "INSERT INTO enterprise_agent_tasks("
-            " enterprise_id, id, session_id, session_seq, created_by_kind, created_by_id,"
+            "INSERT INTO team_agent_tasks("
+            " team_id, id, session_id, session_seq, created_by_kind, created_by_id,"
             " request_body, request_hash, state, deadline_at, created_at, updated_at)"
             " VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued', $9, $10, $10)",
-            enterprise_uuid,
+            team_uuid,
             task_uuid,
             session_uuid,
             session_seq,
@@ -209,16 +209,16 @@ class EnterpriseScheduler:
             now,
         )
         await connection.execute(
-            "UPDATE enterprise_agent_sessions"
+            "UPDATE team_agent_sessions"
             " SET next_seq = next_seq + 1,"
             " ready_ticket = CASE"
             "   WHEN active_task_id IS NULL AND ready_ticket IS NULL"
             "     AND blocked_reason IS NULL"
-            "   THEN nextval('enterprise_ready_ticket_sequence')"
+            "   THEN nextval('team_ready_ticket_sequence')"
             "   ELSE ready_ticket END,"
             " updated_at = $3"
-            " WHERE enterprise_id = $1 AND id = $2",
-            enterprise_uuid,
+            " WHERE team_id = $1 AND id = $2",
+            team_uuid,
             session_uuid,
             now,
         )
@@ -226,7 +226,7 @@ class EnterpriseScheduler:
 
     async def reserve_ready_turns(
         self,
-        enterprise_id: str,
+        team_id: str,
         now: datetime,
         *,
         limit: int = 100,
@@ -234,34 +234,34 @@ class EnterpriseScheduler:
         """Reserve capacity for ready session heads in fair ticket order."""
         if limit < 1 or limit > 100:
             raise ValueError("reservation limit must be between 1 and 100")
-        enterprise_uuid = uuid.UUID(enterprise_id)
+        team_uuid = uuid.UUID(team_id)
         async with self._db.pool.acquire() as connection, connection.transaction():
-            if not await self._try_lock_enterprise(connection, enterprise_uuid):
+            if not await self._try_lock_team(connection, team_uuid):
                 return []
-            await self._scan_deadlines(connection, enterprise_uuid, now)
+            await self._scan_deadlines(connection, team_uuid, now)
             candidates = await connection.fetch(
                 "SELECT s.id AS session_id, s.cluster_id, s.home_instance_id,"
                 " s.owner_instance_id, s.owner_boot_id, s.owner_epoch, s.ready_ticket,"
                 " s.checkpoint_generation, s.checkpoint_manifest_sha256,"
                 " t.id AS task_id, t.session_seq,"
                 " EXISTS("
-                "   SELECT 1 FROM enterprise_agent_tasks history"
-                "   WHERE history.enterprise_id = s.enterprise_id"
+                "   SELECT 1 FROM team_agent_tasks history"
+                "   WHERE history.team_id = s.team_id"
                 "     AND history.session_id = s.id AND history.ever_spawned"
                 " ) AS has_execution_history"
-                " FROM enterprise_agent_sessions s"
+                " FROM team_agent_sessions s"
                 " JOIN LATERAL ("
-                "   SELECT id, session_seq FROM enterprise_agent_tasks"
-                "   WHERE enterprise_id = s.enterprise_id AND session_id = s.id"
+                "   SELECT id, session_seq FROM team_agent_tasks"
+                "   WHERE team_id = s.team_id AND session_id = s.id"
                 "     AND state = 'queued'"
                 "   ORDER BY session_seq LIMIT 1"
                 " ) t ON true"
-                " WHERE s.enterprise_id = $1 AND s.ready_ticket IS NOT NULL"
+                " WHERE s.team_id = $1 AND s.ready_ticket IS NOT NULL"
                 "   AND s.active_task_id IS NULL AND s.blocked_reason IS NULL"
                 " ORDER BY s.ready_ticket FOR UPDATE OF s",
-                enterprise_uuid,
+                team_uuid,
             )
-            instances = await self._load_instance_capacity(connection, enterprise_uuid)
+            instances = await self._load_instance_capacity(connection, team_uuid)
             by_id = {item.id: item for item in instances}
             reservations: list[TurnReservation] = []
             for candidate in candidates:
@@ -277,12 +277,12 @@ class EnterpriseScheduler:
                 owner_epoch = int(candidate["owner_epoch"]) + int(owner_changed)
                 task_id = candidate["task_id"]
                 task_updated = await connection.fetchval(
-                    "UPDATE enterprise_agent_tasks"
+                    "UPDATE team_agent_tasks"
                     " SET state = 'dispatching', admitted = true, instance_id = $3,"
                     " owner_epoch = $4, updated_at = $5"
-                    " WHERE enterprise_id = $1 AND id = $2 AND state = 'queued'"
+                    " WHERE team_id = $1 AND id = $2 AND state = 'queued'"
                     " RETURNING id",
-                    enterprise_uuid,
+                    team_uuid,
                     task_id,
                     instance.id,
                     owner_epoch,
@@ -291,13 +291,13 @@ class EnterpriseScheduler:
                 if task_updated is None:
                     continue
                 session_updated = await connection.fetchval(
-                    "UPDATE enterprise_agent_sessions"
+                    "UPDATE team_agent_sessions"
                     " SET home_instance_id = $3,"
                     " owner_instance_id = $3, owner_boot_id = $4, owner_epoch = $5,"
                     " active_task_id = $6, ready_ticket = NULL, updated_at = $7"
-                    " WHERE enterprise_id = $1 AND id = $2 AND active_task_id IS NULL"
+                    " WHERE team_id = $1 AND id = $2 AND active_task_id IS NULL"
                     " RETURNING id",
-                    enterprise_uuid,
+                    team_uuid,
                     candidate["session_id"],
                     instance.id,
                     instance.boot_id,
@@ -306,7 +306,7 @@ class EnterpriseScheduler:
                     now,
                 )
                 if session_updated is None:
-                    raise RuntimeError("session became active while its enterprise was locked")
+                    raise RuntimeError("session became active while its team was locked")
                 instance.admitted += 1
                 old_home = by_id.get(candidate["home_instance_id"])
                 if old_home is not None and old_home.id != instance.id:
@@ -325,17 +325,17 @@ class EnterpriseScheduler:
                 )
             return reservations
 
-    async def scan_deadlines(self, enterprise_id: str, now: datetime) -> DeadlineScanResult:
+    async def scan_deadlines(self, team_id: str, now: datetime) -> DeadlineScanResult:
         """Expire queued tasks and request cancellation for admitted tasks."""
-        enterprise_uuid = uuid.UUID(enterprise_id)
+        team_uuid = uuid.UUID(team_id)
         async with self._db.pool.acquire() as connection, connection.transaction():
-            await self._lock_enterprise(connection, enterprise_uuid)
-            return await self._scan_deadlines(connection, enterprise_uuid, now)
+            await self._lock_team(connection, team_uuid)
+            return await self._scan_deadlines(connection, team_uuid, now)
 
     async def record_runtime_operation(
         self,
         *,
-        enterprise_id: str,
+        team_id: str,
         task_id: str,
         instance_id: str,
         expected_boot_id: str,
@@ -370,12 +370,12 @@ class EnterpriseScheduler:
         }:
             return False
 
-        enterprise_uuid = uuid.UUID(enterprise_id)
+        team_uuid = uuid.UUID(team_id)
         task_uuid = uuid.UUID(task_id)
         instance_uuid = uuid.UUID(instance_id)
         boot_uuid = uuid.UUID(expected_boot_id)
         async with self._db.pool.acquire() as connection, connection.transaction():
-            await self._lock_enterprise(connection, enterprise_uuid)
+            await self._lock_team(connection, team_uuid)
             row = await connection.fetchrow(
                 "SELECT t.session_id, t.session_seq, t.instance_id,"
                 " t.owner_epoch AS task_owner_epoch, t.admitted, t.state AS task_state,"
@@ -385,13 +385,13 @@ class EnterpriseScheduler:
                 " s.owner_epoch AS session_owner_epoch, s.podium_session_id,"
                 " s.checkpoint_generation, s.checkpoint_manifest_sha256,"
                 " s.checkpoint_bindings, i.admission_state"
-                " FROM enterprise_agent_tasks t"
-                " JOIN enterprise_agent_sessions s"
-                "   ON s.enterprise_id = t.enterprise_id AND s.id = t.session_id"
-                " JOIN enterprise_runtime_instances i"
-                "   ON i.enterprise_id = t.enterprise_id AND i.id = t.instance_id"
-                " WHERE t.enterprise_id = $1 AND t.id = $2 FOR UPDATE OF t, s, i",
-                enterprise_uuid,
+                " FROM team_agent_tasks t"
+                " JOIN team_agent_sessions s"
+                "   ON s.team_id = t.team_id AND s.id = t.session_id"
+                " JOIN team_runtime_instances i"
+                "   ON i.team_id = t.team_id AND i.id = t.instance_id"
+                " WHERE t.team_id = $1 AND t.id = $2 FOR UPDATE OF t, s, i",
+                team_uuid,
                 task_uuid,
             )
             if (
@@ -459,7 +459,7 @@ class EnterpriseScheduler:
                     and not checkpoint_available
                 )
                 await connection.execute(
-                    "UPDATE enterprise_agent_tasks"
+                    "UPDATE team_agent_tasks"
                     " SET state = $3, admitted = false, accepted_boot_id = $4,"
                     " podium_session_id = COALESCE($5, podium_session_id),"
                     " podium_turn_id = COALESCE($6, podium_turn_id),"
@@ -468,8 +468,8 @@ class EnterpriseScheduler:
                     " observed_at = $11, finished_at = $11, updated_at = $11,"
                     " podium_updated_at = $12,"
                     " dispatch_claim_id = NULL, dispatch_claim_until = NULL"
-                    " WHERE enterprise_id = $1 AND id = $2",
-                    enterprise_uuid,
+                    " WHERE team_id = $1 AND id = $2",
+                    team_uuid,
                     task_uuid,
                     public_state,
                     boot_uuid,
@@ -484,16 +484,16 @@ class EnterpriseScheduler:
                 )
                 if operation.session_id is not None and row["podium_session_id"] is None:
                     await connection.execute(
-                        "UPDATE enterprise_agent_sessions SET podium_session_id = $3, updated_at = $4"
-                        " WHERE enterprise_id = $1 AND id = $2",
-                        enterprise_uuid,
+                        "UPDATE team_agent_sessions SET podium_session_id = $3, updated_at = $4"
+                        " WHERE team_id = $1 AND id = $2",
+                        team_uuid,
                         row["session_id"],
                         operation.session_id,
                         now,
                     )
                 await self._activate_next_head(
                     connection,
-                    enterprise_uuid,
+                    team_uuid,
                     row["session_id"],
                     now,
                     release_owner=row["admission_state"] in {"draining", "stopped"},
@@ -512,7 +512,7 @@ class EnterpriseScheduler:
             if operation.state == "waiting_input" and waiting is None:
                 return False
             await connection.execute(
-                "UPDATE enterprise_agent_tasks"
+                "UPDATE team_agent_tasks"
                 " SET state = $3, accepted_boot_id = $4,"
                 " podium_session_id = COALESCE($5, podium_session_id),"
                 " podium_turn_id = COALESCE($6, podium_turn_id),"
@@ -525,8 +525,8 @@ class EnterpriseScheduler:
                 " started_at = CASE WHEN $3 IN ('running', 'waiting_input')"
                 "   THEN COALESCE(started_at, $14) ELSE started_at END,"
                 " dispatch_claim_id = NULL, dispatch_claim_until = NULL"
-                " WHERE enterprise_id = $1 AND id = $2",
-                enterprise_uuid,
+                " WHERE team_id = $1 AND id = $2",
+                team_uuid,
                 task_uuid,
                 public_state,
                 boot_uuid,
@@ -546,9 +546,9 @@ class EnterpriseScheduler:
             )
             if operation.session_id is not None and row["podium_session_id"] is None:
                 await connection.execute(
-                    "UPDATE enterprise_agent_sessions SET podium_session_id = $3, updated_at = $4"
-                    " WHERE enterprise_id = $1 AND id = $2",
-                    enterprise_uuid,
+                    "UPDATE team_agent_sessions SET podium_session_id = $3, updated_at = $4"
+                    " WHERE team_id = $1 AND id = $2",
+                    team_uuid,
                     row["session_id"],
                     operation.session_id,
                     now,
@@ -558,33 +558,33 @@ class EnterpriseScheduler:
     async def confirm_session_owner_stopped(
         self,
         *,
-        enterprise_id: str,
+        team_id: str,
         session_id: str,
         instance_id: str,
         boot_id: str,
         now: datetime,
     ) -> bool:
         """Release ownership after the resource checker confirms the old boot stopped."""
-        enterprise_uuid = uuid.UUID(enterprise_id)
+        team_uuid = uuid.UUID(team_id)
         session_uuid = uuid.UUID(session_id)
         instance_uuid = uuid.UUID(instance_id)
         boot_uuid = uuid.UUID(boot_id)
         async with self._db.pool.acquire() as connection, connection.transaction():
-            await self._lock_enterprise(connection, enterprise_uuid)
+            await self._lock_team(connection, team_uuid)
             session = await connection.fetchrow(
                 "SELECT s.owner_instance_id, s.owner_boot_id, s.active_task_id, s.owner_epoch,"
                 " checkpoint_generation, checkpoint_manifest_sha256,"
                 " i.confirmed_stopped_boot_id, i.confirmed_stopped_at,"
                 " EXISTS("
-                "   SELECT 1 FROM enterprise_agent_tasks history"
-                "   WHERE history.enterprise_id = s.enterprise_id"
+                "   SELECT 1 FROM team_agent_tasks history"
+                "   WHERE history.team_id = s.team_id"
                 "     AND history.session_id = s.id AND history.ever_spawned"
                 " ) AS has_execution_history"
-                " FROM enterprise_agent_sessions s"
-                " JOIN enterprise_runtime_instances i"
-                "   ON i.enterprise_id = s.enterprise_id AND i.id = s.owner_instance_id"
-                " WHERE s.enterprise_id = $1 AND s.id = $2 FOR UPDATE OF s, i",
-                enterprise_uuid,
+                " FROM team_agent_sessions s"
+                " JOIN team_runtime_instances i"
+                "   ON i.team_id = s.team_id AND i.id = s.owner_instance_id"
+                " WHERE s.team_id = $1 AND s.id = $2 FOR UPDATE OF s, i",
+                team_uuid,
                 session_uuid,
             )
             if (
@@ -598,11 +598,11 @@ class EnterpriseScheduler:
             ):
                 return False
             await connection.execute(
-                "UPDATE enterprise_agent_sessions"
+                "UPDATE team_agent_sessions"
                 " SET owner_instance_id = NULL, owner_boot_id = NULL,"
                 " owner_epoch = owner_epoch + 1, updated_at = $3"
-                " WHERE enterprise_id = $1 AND id = $2",
-                enterprise_uuid,
+                " WHERE team_id = $1 AND id = $2",
+                team_uuid,
                 session_uuid,
                 now,
             )
@@ -611,29 +611,29 @@ class EnterpriseScheduler:
     async def record_instance_boot_stopped(
         self,
         *,
-        enterprise_id: str,
+        team_id: str,
         instance_id: str,
         boot_id: str,
         confirmed_at: datetime,
     ) -> bool:
         """Persist a resource checker's independent confirmation that one boot stopped."""
-        enterprise_uuid = uuid.UUID(enterprise_id)
+        team_uuid = uuid.UUID(team_id)
         instance_uuid = uuid.UUID(instance_id)
         boot_uuid = uuid.UUID(boot_id)
         async with self._db.pool.acquire() as connection, connection.transaction():
-            await self._lock_enterprise(connection, enterprise_uuid)
+            await self._lock_team(connection, team_uuid)
             updated = await connection.fetchval(
-                "UPDATE enterprise_runtime_instances"
+                "UPDATE team_runtime_instances"
                 " SET confirmed_stopped_boot_id = $3, confirmed_stopped_at = $4, updated_at = $4"
-                " WHERE enterprise_id = $1 AND id = $2"
+                " WHERE team_id = $1 AND id = $2"
                 "   AND (boot_id IS DISTINCT FROM $3 OR admission_state = 'stopped')"
                 "   AND EXISTS("
-                "     SELECT 1 FROM enterprise_agent_sessions s"
-                "     WHERE s.enterprise_id = $1 AND s.owner_instance_id = $2"
+                "     SELECT 1 FROM team_agent_sessions s"
+                "     WHERE s.team_id = $1 AND s.owner_instance_id = $2"
                 "       AND s.owner_boot_id = $3"
                 "   )"
                 " RETURNING id",
-                enterprise_uuid,
+                team_uuid,
                 instance_uuid,
                 boot_uuid,
                 confirmed_at,
@@ -643,7 +643,7 @@ class EnterpriseScheduler:
     async def finish_confirmed_task(
         self,
         *,
-        enterprise_id: str,
+        team_id: str,
         task_id: str,
         instance_id: str,
         boot_id: str,
@@ -669,25 +669,25 @@ class EnterpriseScheduler:
             checkpoint_manifest_sha256
         ):
             raise ValueError("checkpoint manifest digest must be lowercase hexadecimal SHA-256")
-        enterprise_uuid = uuid.UUID(enterprise_id)
+        team_uuid = uuid.UUID(team_id)
         task_uuid = uuid.UUID(task_id)
         instance_uuid = uuid.UUID(instance_id)
         boot_uuid = uuid.UUID(boot_id)
         async with self._db.pool.acquire() as connection, connection.transaction():
-            await self._lock_enterprise(connection, enterprise_uuid)
+            await self._lock_team(connection, team_uuid)
             row = await connection.fetchrow(
                 "SELECT t.session_id, t.instance_id, t.owner_epoch AS task_owner_epoch,"
                 " t.admitted, t.state AS task_state, t.accepted_boot_id, t.ever_spawned,"
                 " s.active_task_id, s.owner_instance_id, s.owner_boot_id,"
                 " s.owner_epoch AS session_owner_epoch, s.checkpoint_generation,"
                 " s.checkpoint_manifest_sha256, i.admission_state"
-                " FROM enterprise_agent_tasks t"
-                " JOIN enterprise_agent_sessions s"
-                "   ON s.enterprise_id = t.enterprise_id AND s.id = t.session_id"
-                " JOIN enterprise_runtime_instances i"
-                "   ON i.enterprise_id = t.enterprise_id AND i.id = t.instance_id"
-                " WHERE t.enterprise_id = $1 AND t.id = $2 FOR UPDATE OF t, s, i",
-                enterprise_uuid,
+                " FROM team_agent_tasks t"
+                " JOIN team_agent_sessions s"
+                "   ON s.team_id = t.team_id AND s.id = t.session_id"
+                " JOIN team_runtime_instances i"
+                "   ON i.team_id = t.team_id AND i.id = t.instance_id"
+                " WHERE t.team_id = $1 AND t.id = $2 FOR UPDATE OF t, s, i",
+                team_uuid,
                 task_uuid,
             )
             if (
@@ -724,11 +724,11 @@ class EnterpriseScheduler:
             )
             if checkpoint_uuid is not None:
                 await connection.execute(
-                    "UPDATE enterprise_agent_sessions"
+                    "UPDATE team_agent_sessions"
                     " SET checkpoint_generation = $3, checkpoint_manifest_sha256 = $4,"
                     " checkpoint_bindings = $5, updated_at = $6"
-                    " WHERE enterprise_id = $1 AND id = $2",
-                    enterprise_uuid,
+                    " WHERE team_id = $1 AND id = $2",
+                    team_uuid,
                     row["session_id"],
                     checkpoint_uuid,
                     checkpoint_manifest_sha256,
@@ -736,11 +736,11 @@ class EnterpriseScheduler:
                     now,
                 )
             await connection.execute(
-                "UPDATE enterprise_agent_tasks"
+                "UPDATE team_agent_tasks"
                 " SET state = $3, admitted = false, processes_reaped = true,"
                 " error_code = $4, error_message = $5, finished_at = $6, updated_at = $6"
-                " WHERE enterprise_id = $1 AND id = $2",
-                enterprise_uuid,
+                " WHERE team_id = $1 AND id = $2",
+                team_uuid,
                 task_uuid,
                 state,
                 error_code,
@@ -749,7 +749,7 @@ class EnterpriseScheduler:
             )
             await self._activate_next_head(
                 connection,
-                enterprise_uuid,
+                team_uuid,
                 row["session_id"],
                 now,
                 release_owner=row["admission_state"] in {"draining", "stopped"},
@@ -814,51 +814,51 @@ class EnterpriseScheduler:
     async def _scan_deadlines(
         self,
         connection: asyncpg.Connection,
-        enterprise_id: uuid.UUID,
+        team_id: uuid.UUID,
         now: datetime,
     ) -> DeadlineScanResult:
         expired_heads = await connection.fetch(
             "SELECT t.id, t.session_id"
-            " FROM enterprise_agent_tasks t"
-            " JOIN enterprise_agent_sessions s"
-            "   ON s.enterprise_id = t.enterprise_id AND s.id = t.session_id"
-            " WHERE t.enterprise_id = $1 AND t.state = 'queued' AND t.deadline_at <= $2"
+            " FROM team_agent_tasks t"
+            " JOIN team_agent_sessions s"
+            "   ON s.team_id = t.team_id AND s.id = t.session_id"
+            " WHERE t.team_id = $1 AND t.state = 'queued' AND t.deadline_at <= $2"
             "   AND s.active_task_id IS NULL"
             "   AND NOT EXISTS ("
-            "     SELECT 1 FROM enterprise_agent_tasks earlier"
-            "     WHERE earlier.enterprise_id = t.enterprise_id"
+            "     SELECT 1 FROM team_agent_tasks earlier"
+            "     WHERE earlier.team_id = t.team_id"
             "       AND earlier.session_id = t.session_id AND earlier.state = 'queued'"
             "       AND earlier.session_seq < t.session_seq"
             "   )"
             " FOR UPDATE OF t, s",
-            enterprise_id,
+            team_id,
             now,
         )
         timed_out = await connection.fetch(
-            "UPDATE enterprise_agent_tasks"
+            "UPDATE team_agent_tasks"
             " SET state = 'timed_out', terminal_target = 'timed_out',"
             " processes_reaped = true, error_code = 'deadline_exceeded',"
             " error_message = 'task deadline exceeded before admission',"
             " finished_at = $2, updated_at = $2"
-            " WHERE enterprise_id = $1 AND state = 'queued' AND deadline_at <= $2"
+            " WHERE team_id = $1 AND state = 'queued' AND deadline_at <= $2"
             " RETURNING id",
-            enterprise_id,
+            team_id,
             now,
         )
         for session_id in dict.fromkeys(row["session_id"] for row in expired_heads):
-            await self._activate_next_head(connection, enterprise_id, session_id, now)
+            await self._activate_next_head(connection, team_id, session_id, now)
 
         cancellation = await connection.fetch(
-            "UPDATE enterprise_agent_tasks"
+            "UPDATE team_agent_tasks"
             " SET state = 'cancelling', terminal_target = 'timed_out',"
             " cancel_requested_at = COALESCE(cancel_requested_at, $2),"
             " error_code = 'deadline_exceeded', error_message = 'task deadline exceeded',"
             " updated_at = $2"
-            " WHERE enterprise_id = $1 AND admitted AND deadline_at <= $2"
+            " WHERE team_id = $1 AND admitted AND deadline_at <= $2"
             "   AND terminal_target IS NULL"
             "   AND phase IS DISTINCT FROM 'checkpointing'"
             " RETURNING id",
-            enterprise_id,
+            team_id,
             now,
         )
         return DeadlineScanResult(
@@ -869,7 +869,7 @@ class EnterpriseScheduler:
     @staticmethod
     async def _activate_next_head(
         connection: asyncpg.Connection,
-        enterprise_id: uuid.UUID,
+        team_id: uuid.UUID,
         session_id: uuid.UUID,
         now: datetime,
         *,
@@ -877,7 +877,7 @@ class EnterpriseScheduler:
         blocked_reason: str | None = None,
     ) -> None:
         await connection.execute(
-            "UPDATE enterprise_agent_sessions"
+            "UPDATE team_agent_sessions"
             " SET active_task_id = NULL,"
             " owner_instance_id = CASE WHEN $4 THEN NULL ELSE owner_instance_id END,"
             " owner_boot_id = CASE WHEN $4 THEN NULL ELSE owner_boot_id END,"
@@ -885,13 +885,13 @@ class EnterpriseScheduler:
             " blocked_reason = COALESCE($5, blocked_reason),"
             " ready_ticket = CASE"
             "   WHEN COALESCE($5, blocked_reason) IS NULL AND EXISTS("
-            "     SELECT 1 FROM enterprise_agent_tasks t"
-            "     WHERE t.enterprise_id = $1 AND t.session_id = $2 AND t.state = 'queued'"
-            "   ) THEN nextval('enterprise_ready_ticket_sequence')"
+            "     SELECT 1 FROM team_agent_tasks t"
+            "     WHERE t.team_id = $1 AND t.session_id = $2 AND t.state = 'queued'"
+            "   ) THEN nextval('team_ready_ticket_sequence')"
             "   ELSE NULL END,"
             " updated_at = $3"
-            " WHERE enterprise_id = $1 AND id = $2",
-            enterprise_id,
+            " WHERE team_id = $1 AND id = $2",
+            team_id,
             session_id,
             now,
             release_owner,
@@ -900,22 +900,22 @@ class EnterpriseScheduler:
 
     @staticmethod
     async def _load_instance_capacity(
-        connection: asyncpg.Connection, enterprise_id: uuid.UUID
+        connection: asyncpg.Connection, team_id: uuid.UUID
     ) -> list[_InstanceCapacity]:
         rows = await connection.fetch(
             "SELECT i.id, i.cluster_id, i.ordinal, i.boot_id, i.admission_state, i.state,"
             " i.observed_at, c.max_baton_processes,"
-            " (SELECT COUNT(*) FROM enterprise_agent_tasks t"
-            "   WHERE t.enterprise_id = i.enterprise_id AND t.instance_id = i.id"
+            " (SELECT COUNT(*) FROM team_agent_tasks t"
+            "   WHERE t.team_id = i.team_id AND t.instance_id = i.id"
             "     AND t.admitted) AS admitted_turns,"
-            " (SELECT COUNT(*) FROM enterprise_agent_sessions s"
-            "   WHERE s.enterprise_id = i.enterprise_id AND s.home_instance_id = i.id)"
+            " (SELECT COUNT(*) FROM team_agent_sessions s"
+            "   WHERE s.team_id = i.team_id AND s.home_instance_id = i.id)"
             "   AS bound_sessions"
-            " FROM enterprise_runtime_instances i"
-            " JOIN enterprise_runtime_clusters c"
-            "   ON c.enterprise_id = i.enterprise_id AND c.id = i.cluster_id"
-            " WHERE i.enterprise_id = $1 FOR UPDATE OF i",
-            enterprise_id,
+            " FROM team_runtime_instances i"
+            " JOIN team_runtime_clusters c"
+            "   ON c.team_id = i.team_id AND c.id = i.cluster_id"
+            " WHERE i.team_id = $1 FOR UPDATE OF i",
+            team_id,
         )
         return [
             _InstanceCapacity(
@@ -940,7 +940,7 @@ class EnterpriseScheduler:
         by_id: dict[uuid.UUID, _InstanceCapacity],
         now: datetime,
     ) -> _InstanceCapacity | None:
-        if not EnterpriseScheduler._checkpoint_available(candidate):
+        if not TeamScheduler._checkpoint_available(candidate):
             return None
 
         owner_id = candidate["owner_instance_id"]
@@ -987,9 +987,7 @@ class EnterpriseScheduler:
             not session["has_execution_history"]
             or (
                 session["checkpoint_generation"] is not None
-                and EnterpriseScheduler._valid_checkpoint_manifest(
-                    session["checkpoint_manifest_sha256"]
-                )
+                and TeamScheduler._valid_checkpoint_manifest(session["checkpoint_manifest_sha256"])
             )
         )
 
@@ -1002,19 +1000,17 @@ class EnterpriseScheduler:
         )
 
     @staticmethod
-    async def _lock_enterprise(connection: asyncpg.Connection, enterprise_id: uuid.UUID) -> None:
+    async def _lock_team(connection: asyncpg.Connection, team_id: uuid.UUID) -> None:
         await connection.execute(
             "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))",
-            str(enterprise_id),
+            str(team_id),
         )
 
     @staticmethod
-    async def _try_lock_enterprise(
-        connection: asyncpg.Connection, enterprise_id: uuid.UUID
-    ) -> bool:
+    async def _try_lock_team(connection: asyncpg.Connection, team_id: uuid.UUID) -> bool:
         return bool(
             await connection.fetchval(
                 "SELECT pg_try_advisory_xact_lock(hashtextextended($1::text, 0))",
-                str(enterprise_id),
+                str(team_id),
             )
         )

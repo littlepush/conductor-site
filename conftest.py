@@ -17,7 +17,7 @@ import pytest_asyncio
 from aiohttp.test_utils import TestClient, TestServer
 
 from conductor_service.config import Config
-from conductor_service.enterprise_security import EndpointEncryptionConfig
+from conductor_service.team_security import EndpointEncryptionConfig
 from conductor_service.server import create_app
 
 PUBLIC_URL = "https://conductor.example"
@@ -163,6 +163,6 @@ async def service_config(database_url: str) -> Config:
 async def client(service_config: Config) -> AsyncIterator[TestClient]:
     """Run the real application with PostgreSQL and all request middleware."""
     async with TestClient(
-        TestServer(create_app(service_config, start_enterprise_scheduler=False))
+        TestServer(create_app(service_config, start_team_scheduler=False))
     ) as test_client:
         yield test_client

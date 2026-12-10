@@ -1,4 +1,4 @@
-"""Enterprise IAM credentials and encrypted LLM endpoint secrets."""
+"""Team IAM credentials and encrypted LLM endpoint secrets."""
 
 from __future__ import annotations
 
@@ -38,17 +38,17 @@ class EndpointCipher:
     def __init__(self, config: EndpointEncryptionConfig) -> None:
         self._config = config
 
-    def encrypt(self, api_key: str, enterprise_id: str, endpoint_id: str, revision: int) -> bytes:
+    def encrypt(self, api_key: str, team_id: str, endpoint_id: str, revision: int) -> bytes:
         key_id = self._config.active_key_id
         nonce = secrets.token_bytes(_NONCE_BYTES)
         encrypted = AESGCM(self._config.keys[key_id]).encrypt(
             nonce,
             api_key.encode("utf-8"),
-            endpoint_aad(enterprise_id, endpoint_id, revision),
+            endpoint_aad(team_id, endpoint_id, revision),
         )
         return key_id.encode("utf-8") + b"\x00" + nonce + encrypted
 
-    def decrypt(self, encrypted: bytes, enterprise_id: str, endpoint_id: str, revision: int) -> str:
+    def decrypt(self, encrypted: bytes, team_id: str, endpoint_id: str, revision: int) -> str:
         key_id_bytes, separator, payload = encrypted.partition(b"\x00")
         if not separator or len(payload) <= _NONCE_BYTES + _TAG_BYTES:
             raise ValueError("invalid encrypted endpoint token")
@@ -64,13 +64,13 @@ class EndpointCipher:
         plaintext = AESGCM(key).decrypt(
             nonce,
             ciphertext,
-            endpoint_aad(enterprise_id, endpoint_id, revision),
+            endpoint_aad(team_id, endpoint_id, revision),
         )
         return plaintext.decode("utf-8")
 
 
-def endpoint_aad(enterprise_id: str, endpoint_id: str, revision: int) -> bytes:
-    return f"{enterprise_id}:endpoint:{endpoint_id}:{revision}".encode()
+def endpoint_aad(team_id: str, endpoint_id: str, revision: int) -> bytes:
+    return f"{team_id}:endpoint:{endpoint_id}:{revision}".encode()
 
 
 def parse_endpoint_encryption_config(

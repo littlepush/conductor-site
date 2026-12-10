@@ -1,4 +1,4 @@
-"""Kubernetes resources for enterprise Podium runtime clusters."""
+"""Kubernetes resources for team Podium runtime clusters."""
 
 from __future__ import annotations
 
@@ -14,15 +14,15 @@ from urllib.parse import urlencode, urlsplit
 
 import aiohttp
 
-from conductor_service.config import EnterpriseRuntimeConfig
-from conductor_service.enterprise_artifacts import (
+from conductor_service.config import TeamRuntimeConfig
+from conductor_service.team_artifacts import (
     RegistryAdapter,
     RegistryCredentials,
     VolumeObservation,
-    enterprise_namespace,
+    team_namespace,
 )
-from conductor_service.enterprise_delivery import ManagedInstanceConnection
-from conductor_service.enterprise_resources import (
+from conductor_service.team_delivery import ManagedInstanceConnection
+from conductor_service.team_resources import (
     ResourceReconcileError,
     RuntimeClusterDeclaration,
     RuntimeInstanceObservation,
@@ -54,7 +54,7 @@ class KubernetesRuntimeResourceDriver:
         site_namespace_path: Path = _SERVICE_ACCOUNT_NAMESPACE,
         session: aiohttp.ClientSession | None = None,
         registry_adapter: RegistryAdapter | None = None,
-        runtime_config: EnterpriseRuntimeConfig | None = None,
+        runtime_config: TeamRuntimeConfig | None = None,
     ) -> None:
         self._database_url = database_url
         self._api_url = api_url or self._default_api_url()
@@ -72,18 +72,18 @@ class KubernetesRuntimeResourceDriver:
             self._session = None
 
     async def resolve_managed_instance(
-        self, enterprise_id: str, instance_id: str
+        self, team_id: str, instance_id: str
     ) -> ManagedInstanceConnection | None:
         """Resolve one managed instance through its Kubernetes ConfigMap and Secret."""
 
         if self._runtime_config is None:
             return None
         try:
-            canonical_enterprise_id = str(uuid.UUID(enterprise_id))
+            canonical_team_id = str(uuid.UUID(team_id))
             canonical_instance_id = str(uuid.UUID(instance_id))
         except (ValueError, TypeError):
             return None
-        namespace = enterprise_namespace(self._runtime_config, canonical_enterprise_id)
+        namespace = team_namespace(self._runtime_config, canonical_team_id)
         mapping = await self._get(f"/api/v1/namespaces/{namespace}/configmaps/podium-instances")
         if mapping is None:
             return None
@@ -934,8 +934,8 @@ http.server.ThreadingHTTPServer(("0.0.0.0", {_BOOT_INFO_PORT}), Handler).serve_f
                         secret_env("PODIUM_MANAGED_DATABASE_URL", "database-url"),
                         secret_env("PODIUM_MANAGED_TOKEN", "managed-token"),
                         {
-                            "name": "PODIUM_MANAGED_ENTERPRISE_ID",
-                            "value": declaration.enterprise_id,
+                            "name": "PODIUM_MANAGED_TEAM_ID",
+                            "value": declaration.team_id,
                         },
                         {
                             "name": "PODIUM_MAX_BATON_PROCESSES",

@@ -16,7 +16,6 @@ from conductor_service.config import (
     ENV_DATABASE_URL,
     ENV_ENDPOINT_ENCRYPTION_ACTIVE_KEY_ID,
     ENV_ENDPOINT_ENCRYPTION_KEYS,
-    ENV_ENTERPRISE_PROVISIONER_USER_IDS,
     ENV_GITHUB_CLIENT_ID,
     ENV_GITHUB_CLIENT_SECRET,
     ENV_GITHUB_ENABLED,
@@ -54,7 +53,6 @@ PROVIDER_ENV_NAMES = (
     ENV_OIDC_CLIENT_ID,
     ENV_OIDC_CLIENT_SECRET,
     ENV_OIDC_DISPLAY_NAME,
-    ENV_ENTERPRISE_PROVISIONER_USER_IDS,
     ENV_ENDPOINT_ENCRYPTION_KEYS,
     ENV_ENDPOINT_ENCRYPTION_ACTIVE_KEY_ID,
     ENV_RUNTIME_DEFAULT_IMAGE_ID,
@@ -371,27 +369,24 @@ def test_oidc_display_name_rejects_invalid_text(tmp_path, monkeypatch, display_n
         load_config()
 
 
-def test_enterprise_security_configuration_is_validated_and_redacted(monkeypatch) -> None:
-    provisioner_id = "30df2ab8-3c7b-4018-95cf-fd4d1222c87f"
+def test_team_security_configuration_is_validated_and_redacted(monkeypatch) -> None:
     encoded_key = base64.urlsafe_b64encode(bytes(range(32))).rstrip(b"=").decode()
-    monkeypatch.setenv(ENV_ENTERPRISE_PROVISIONER_USER_IDS, provisioner_id)
     monkeypatch.setenv(ENV_ENDPOINT_ENCRYPTION_KEYS, json.dumps({"current": encoded_key}))
     monkeypatch.setenv(ENV_ENDPOINT_ENCRYPTION_ACTIVE_KEY_ID, "current")
 
     config = load_config()
 
-    assert config.enterprise_provisioner_user_ids == frozenset({provisioner_id})
     assert config.endpoint_encryption is not None
     assert config.endpoint_encryption.keys["current"] == bytes(range(32))
     assert encoded_key not in repr(config)
 
 
-def test_enterprise_runtime_configuration_requires_complete_protected_values(monkeypatch) -> None:
+def test_team_runtime_configuration_requires_complete_protected_values(monkeypatch) -> None:
     image_id = "30df2ab8-3c7b-4018-95cf-fd4d1222c87f"
     values = {
         ENV_RUNTIME_DEFAULT_IMAGE_ID: image_id,
         ENV_RUNTIME_OFFICIAL_IMAGES: _official_images(image_id),
-        ENV_RUNTIME_NAMESPACE_PREFIX: "conductor-enterprise",
+        ENV_RUNTIME_NAMESPACE_PREFIX: "conductor-team",
         ENV_RUNTIME_STORAGE_CLASS: "rwx-storage",
         ENV_RUNTIME_STORAGE_SIZE_GIB: "20",
         ENV_RUNTIME_CPU_REQUEST_MILLICORES: "500",
@@ -402,7 +397,7 @@ def test_enterprise_runtime_configuration_requires_complete_protected_values(mon
     for name, value in values.items():
         monkeypatch.setenv(name, value)
 
-    runtime = load_config().enterprise_runtime
+    runtime = load_config().team_runtime
 
     assert runtime is not None
     assert runtime.default_image_id == image_id
@@ -411,7 +406,7 @@ def test_enterprise_runtime_configuration_requires_complete_protected_values(mon
     assert runtime.official_images[0].provider_versions["codex"] == "1.0.0"
 
 
-def test_enterprise_runtime_configuration_rejects_partial_values(monkeypatch) -> None:
+def test_team_runtime_configuration_rejects_partial_values(monkeypatch) -> None:
     monkeypatch.setenv(ENV_RUNTIME_STORAGE_CLASS, "")
     with pytest.raises(ValueError, match=ENV_RUNTIME_DEFAULT_IMAGE_ID):
         load_config()

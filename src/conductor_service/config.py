@@ -26,7 +26,7 @@ import uuid
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
-from conductor_service.enterprise_security import (
+from conductor_service.team_security import (
     EndpointEncryptionConfig,
     parse_endpoint_encryption_config,
 )
@@ -46,13 +46,12 @@ ENV_OIDC_ISSUER = "CONDUCTOR_SERVICE_OIDC_ISSUER"
 ENV_OIDC_CLIENT_ID = "CONDUCTOR_SERVICE_OIDC_CLIENT_ID"
 ENV_OIDC_CLIENT_SECRET = "CONDUCTOR_SERVICE_OIDC_CLIENT_SECRET"
 ENV_OIDC_DISPLAY_NAME = "CONDUCTOR_SERVICE_OIDC_DISPLAY_NAME"
-ENV_ENTERPRISE_PROVISIONER_USER_IDS = "CONDUCTOR_SERVICE_ENTERPRISE_PROVISIONER_USER_IDS"
-ENV_ENTERPRISE_MAX_QUEUED_TASKS = "CONDUCTOR_SERVICE_ENTERPRISE_MAX_QUEUED_TASKS"
+ENV_TEAM_MAX_QUEUED_TASKS = "CONDUCTOR_SERVICE_TEAM_MAX_QUEUED_TASKS"
 ENV_ENDPOINT_ENCRYPTION_KEYS = "CONDUCTOR_SERVICE_ENDPOINT_ENCRYPTION_KEYS"
 ENV_ENDPOINT_ENCRYPTION_ACTIVE_KEY_ID = "CONDUCTOR_SERVICE_ENDPOINT_ENCRYPTION_ACTIVE_KEY_ID"
 ENV_RUNTIME_DEFAULT_IMAGE_ID = "CONDUCTOR_SERVICE_DEFAULT_RUNTIME_IMAGE_ID"
 ENV_RUNTIME_OFFICIAL_IMAGES = "CONDUCTOR_SERVICE_OFFICIAL_RUNTIME_IMAGES"
-ENV_RUNTIME_NAMESPACE_PREFIX = "CONDUCTOR_SERVICE_ENTERPRISE_NAMESPACE_PREFIX"
+ENV_RUNTIME_NAMESPACE_PREFIX = "CONDUCTOR_SERVICE_TEAM_NAMESPACE_PREFIX"
 ENV_RUNTIME_STORAGE_CLASS = "PODIUM_STATE_STORAGE_CLASS"
 ENV_RUNTIME_STORAGE_SIZE_GIB = "PODIUM_STATE_STORAGE_SIZE_GIB"
 ENV_RUNTIME_CPU_REQUEST_MILLICORES = "PODIUM_CPU_REQUEST_MILLICORES"
@@ -63,7 +62,7 @@ ENV_RUNTIME_MEMORY_LIMIT_MIB = "PODIUM_MEMORY_LIMIT_MIB"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8420
 DEFAULT_PUBLIC_URL_HOST = "127.0.0.1"
-DEFAULT_ENTERPRISE_MAX_QUEUED_TASKS = 10_000
+DEFAULT_TEAM_MAX_QUEUED_TASKS = 10_000
 _SHA256_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
@@ -106,8 +105,8 @@ class OfficialRuntimeImage:
 
 
 @dataclass(frozen=True)
-class EnterpriseRuntimeConfig:
-    """Protected defaults used to declare one enterprise runtime cluster."""
+class TeamRuntimeConfig:
+    """Protected defaults used to declare one team runtime cluster."""
 
     default_image_id: str
     namespace_prefix: str
@@ -131,10 +130,9 @@ class Config:
     google: OAuthClientConfig | None = None
     github: OAuthClientConfig | None = None
     oidc: OIDCClientConfig | None = None
-    enterprise_provisioner_user_ids: frozenset[str] = frozenset()
-    enterprise_max_queued_tasks: int = DEFAULT_ENTERPRISE_MAX_QUEUED_TASKS
+    team_max_queued_tasks: int = DEFAULT_TEAM_MAX_QUEUED_TASKS
     endpoint_encryption: EndpointEncryptionConfig | None = field(default=None, repr=False)
-    enterprise_runtime: EnterpriseRuntimeConfig | None = None
+    team_runtime: TeamRuntimeConfig | None = None
 
     @property
     def public_origin(self) -> str:
@@ -281,22 +279,6 @@ def _oidc_client_from_env() -> OIDCClientConfig | None:
         client_secret=_required_env(ENV_OIDC_CLIENT_SECRET),
         display_name=display_name,
     )
-
-
-def _enterprise_provisioner_ids_from_env() -> frozenset[str]:
-    raw = os.environ.get(ENV_ENTERPRISE_PROVISIONER_USER_IDS, "")
-    values: set[str] = set()
-    for item in raw.split(","):
-        candidate = item.strip()
-        if not candidate:
-            continue
-        try:
-            values.add(str(uuid.UUID(candidate)))
-        except ValueError as exc:
-            raise ValueError(
-                f"{ENV_ENTERPRISE_PROVISIONER_USER_IDS} must contain comma-separated UUIDs"
-            ) from exc
-    return frozenset(values)
 
 
 def _endpoint_encryption_from_env() -> EndpointEncryptionConfig | None:
@@ -470,7 +452,7 @@ def _official_runtime_images_from_env() -> tuple[OfficialRuntimeImage, ...]:
     return tuple(images)
 
 
-def _enterprise_runtime_from_env() -> EnterpriseRuntimeConfig | None:
+def _team_runtime_from_env() -> TeamRuntimeConfig | None:
     names = (
         ENV_RUNTIME_DEFAULT_IMAGE_ID,
         ENV_RUNTIME_OFFICIAL_IMAGES,
@@ -513,7 +495,7 @@ def _enterprise_runtime_from_env() -> EnterpriseRuntimeConfig | None:
         raise ValueError("runtime CPU request must not exceed its limit")
     if memory_request > memory_limit:
         raise ValueError("runtime memory request must not exceed its limit")
-    return EnterpriseRuntimeConfig(
+    return TeamRuntimeConfig(
         default_image_id=default_image_id,
         namespace_prefix=namespace_prefix,
         storage_class=storage_class,
@@ -564,21 +546,18 @@ def load_config(
         ENV_GITHUB_ENABLED, ENV_GITHUB_CLIENT_ID, ENV_GITHUB_CLIENT_SECRET
     )
     oidc = _oidc_client_from_env()
-    enterprise_provisioner_user_ids = _enterprise_provisioner_ids_from_env()
-    raw_max_queued_tasks = os.environ.get(ENV_ENTERPRISE_MAX_QUEUED_TASKS)
+    raw_max_queued_tasks = os.environ.get(ENV_TEAM_MAX_QUEUED_TASKS)
     if raw_max_queued_tasks is None:
-        enterprise_max_queued_tasks = DEFAULT_ENTERPRISE_MAX_QUEUED_TASKS
+        team_max_queued_tasks = DEFAULT_TEAM_MAX_QUEUED_TASKS
     else:
         try:
-            enterprise_max_queued_tasks = int(raw_max_queued_tasks)
+            team_max_queued_tasks = int(raw_max_queued_tasks)
         except ValueError as exc:
-            raise ValueError(
-                f"{ENV_ENTERPRISE_MAX_QUEUED_TASKS} must be a positive integer"
-            ) from exc
-        if enterprise_max_queued_tasks <= 0:
-            raise ValueError(f"{ENV_ENTERPRISE_MAX_QUEUED_TASKS} must be a positive integer")
+            raise ValueError(f"{ENV_TEAM_MAX_QUEUED_TASKS} must be a positive integer") from exc
+        if team_max_queued_tasks <= 0:
+            raise ValueError(f"{ENV_TEAM_MAX_QUEUED_TASKS} must be a positive integer")
     endpoint_encryption = _endpoint_encryption_from_env()
-    enterprise_runtime = _enterprise_runtime_from_env()
+    team_runtime = _team_runtime_from_env()
     database_url = os.environ.get(ENV_DATABASE_URL)
     if database_url is None or not database_url.strip():
         raise ValueError(f"{ENV_DATABASE_URL} is required")
@@ -610,8 +589,7 @@ def load_config(
         google=google,
         github=github,
         oidc=oidc,
-        enterprise_provisioner_user_ids=enterprise_provisioner_user_ids,
-        enterprise_max_queued_tasks=enterprise_max_queued_tasks,
+        team_max_queued_tasks=team_max_queued_tasks,
         endpoint_encryption=endpoint_encryption,
-        enterprise_runtime=enterprise_runtime,
+        team_runtime=team_runtime,
     )

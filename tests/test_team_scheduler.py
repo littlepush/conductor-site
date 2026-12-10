@@ -1,4 +1,4 @@
-"""Enterprise session queue, admission, ownership, and deadline tests."""
+"""Team session queue, admission, ownership, and deadline tests."""
 
 from __future__ import annotations
 
@@ -14,32 +14,32 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from conductor_service.config import Config
 from conductor_service.db import Database
-from conductor_service.enterprise_delivery import (
-    EnterpriseDelivery,
+from conductor_service.keys import (
+    KEY_CONFIG,
+    KEY_DB,
+    KEY_TEAM_SCHEDULER,
+    KEY_TEAM_STORE,
+)
+from conductor_service.server import create_app
+from conductor_service.team_delivery import (
     ManagedApiError,
     ManagedInstanceConnection,
     ManagedPodiumClient,
     PendingAnswer,
+    TeamDelivery,
 )
-from conductor_service.enterprise_resources import ResourceReconcileError
-from conductor_service.enterprise_scheduler import (
-    EnterpriseScheduler,
+from conductor_service.team_resources import ResourceReconcileError
+from conductor_service.team_scheduler import (
     RuntimeOperation,
     SessionStateUnavailableError,
+    TeamScheduler,
 )
-from conductor_service.enterprise_security import EndpointCipher
-from conductor_service.keys import (
-    KEY_CONFIG,
-    KEY_DB,
-    KEY_ENTERPRISE_SCHEDULER,
-    KEY_ENTERPRISE_STORE,
-)
-from conductor_service.server import create_app
+from conductor_service.team_security import EndpointCipher
 
 
 @dataclass(frozen=True)
 class SchedulerContext:
-    enterprise_id: uuid.UUID
+    team_id: uuid.UUID
     cluster_id: uuid.UUID
     endpoint_id: uuid.UUID
     instance_ids: tuple[uuid.UUID, ...]
@@ -49,7 +49,7 @@ async def _create_context(
     client: TestClient, *, instance_count: int, capacity: int
 ) -> SchedulerContext:
     database = client.app[KEY_DB]
-    enterprise_id = uuid.uuid4()
+    team_id = uuid.uuid4()
     user_id = str(uuid.uuid4())
     image_id = uuid.uuid4()
     endpoint_id = uuid.uuid4()
@@ -65,15 +65,21 @@ async def _create_context(
         now.isoformat(),
     )
     await database.pool.execute(
-        "INSERT INTO enterprises(id, name, owner_user_id, created_at) VALUES ($1, $2, $3, $4)",
-        enterprise_id,
+        "INSERT INTO teams(id, name, created_at) VALUES ($1, $2, $3)",
+        team_id,
         "Scheduler Test",
+        now,
+    )
+    await database.pool.execute(
+        "INSERT INTO team_memberships(team_id, user_id, role, created_at)"
+        " VALUES ($1, $2, 'owner', $3)",
+        team_id,
         user_id,
         now,
     )
     await database.pool.execute(
-        "INSERT INTO enterprise_images("
-        " id, enterprise_id, base_image_id, name, reference, architecture,"
+        "INSERT INTO team_images("
+        " id, team_id, base_image_id, name, reference, architecture,"
         " runtime_contract_version, podium_version, baton_version, provider_versions,"
         " enabled, created_at)"
         " VALUES ($1, NULL, NULL, 'Official', $2, 'amd64', 1, '1.0', '1.0', $3, true, $4)",
@@ -83,38 +89,38 @@ async def _create_context(
         now,
     )
     await database.pool.execute(
-        "INSERT INTO enterprise_llm_endpoints("
-        " enterprise_id, id, name, provider, auth_mode, protocol, base_url, models,"
+        "INSERT INTO team_llm_endpoints("
+        " team_id, id, name, provider, auth_mode, protocol, base_url, models,"
         " encrypted_api_key, revision, enabled, created_at, updated_at)"
         " VALUES ($1, $2, 'Endpoint', 'codex', 'token', 'openai_responses',"
         " 'https://llm.example.test/v1', ARRAY['model-a'], $3, 1, true, $4, $4)",
-        enterprise_id,
+        team_id,
         endpoint_id,
         b"encrypted-test-value",
         now,
     )
     await database.pool.execute(
-        "INSERT INTO enterprise_runtime_clusters("
-        " enterprise_id, id, image_id, replicas, desired_replicas, max_baton_processes,"
+        "INSERT INTO team_runtime_clusters("
+        " team_id, id, image_id, replicas, desired_replicas, max_baton_processes,"
         " state_storage, state, created_at, updated_at)"
         " VALUES ($1, $2, $3, $4, $4, $5, $6, 'ready', $7, $7)",
-        enterprise_id,
+        team_id,
         cluster_id,
         image_id,
         instance_count,
         capacity,
-        json.dumps({"mode": "enterprise_shared"}),
+        json.dumps({"mode": "team_shared"}),
         now,
     )
     instance_ids = tuple(uuid.uuid4() for _ in range(instance_count))
     await database.pool.executemany(
-        "INSERT INTO enterprise_runtime_instances("
-        " enterprise_id, id, cluster_id, ordinal, admission_state, boot_id, pod_uid, state,"
+        "INSERT INTO team_runtime_instances("
+        " team_id, id, cluster_id, ordinal, admission_state, boot_id, pod_uid, state,"
         " first_ready_at, observed_admitted_turns, observed_at, created_at, updated_at)"
         " VALUES ($1, $2, $3, $4, 'active', $5, $6, 'ready', $7, 0, $7, $7, $7)",
         [
             (
-                enterprise_id,
+                team_id,
                 instance_id,
                 cluster_id,
                 ordinal,
@@ -125,7 +131,7 @@ async def _create_context(
             for ordinal, instance_id in enumerate(instance_ids)
         ],
     )
-    return SchedulerContext(enterprise_id, cluster_id, endpoint_id, instance_ids)
+    return SchedulerContext(team_id, cluster_id, endpoint_id, instance_ids)
 
 
 async def _create_session(
@@ -141,14 +147,14 @@ async def _create_session(
     session_id = uuid.uuid4()
     now = datetime.now(UTC)
     await client.app[KEY_DB].pool.execute(
-        "INSERT INTO enterprise_agent_sessions("
-        " enterprise_id, id, cluster_id, home_instance_id, owner_instance_id, owner_boot_id,"
+        "INSERT INTO team_agent_sessions("
+        " team_id, id, cluster_id, home_instance_id, owner_instance_id, owner_boot_id,"
         " checkpoint_generation, checkpoint_manifest_sha256, provider, model, endpoint_id,"
         " endpoint_revision, endpoint_snapshot, encrypted_api_key, workspace,"
         " created_at, updated_at)"
         " VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'codex', 'model-a', $9, 1, $10, $11,"
         " $12, $13, $13)",
-        context.enterprise_id,
+        context.team_id,
         session_id,
         context.cluster_id,
         home_instance_id,
@@ -166,7 +172,7 @@ async def _create_session(
 
 
 async def _enqueue(
-    scheduler: EnterpriseScheduler,
+    scheduler: TeamScheduler,
     context: SchedulerContext,
     session_id: uuid.UUID,
     *,
@@ -174,7 +180,7 @@ async def _enqueue(
 ) -> tuple[uuid.UUID, int]:
     task_id = uuid.uuid4()
     queued = await scheduler.enqueue_task(
-        enterprise_id=str(context.enterprise_id),
+        team_id=str(context.team_id),
         session_id=str(session_id),
         task_id=str(task_id),
         created_by_kind="iam",
@@ -196,7 +202,7 @@ async def _accept_task(
     ever_spawned: bool = False,
 ) -> None:
     await database.pool.execute(
-        "UPDATE enterprise_agent_tasks"
+        "UPDATE team_agent_tasks"
         " SET state = 'accepted', accepted_boot_id = $2, ever_spawned = $3"
         " WHERE id = $1",
         task_id,
@@ -211,12 +217,12 @@ async def _insert_execution_history(
     task_id = uuid.uuid4()
     now = datetime.now(UTC)
     await database.pool.execute(
-        "INSERT INTO enterprise_agent_tasks("
-        " enterprise_id, id, session_id, session_seq, created_by_kind, created_by_id,"
+        "INSERT INTO team_agent_tasks("
+        " team_id, id, session_id, session_seq, created_by_kind, created_by_id,"
         " request_body, request_hash, state, ever_spawned, processes_reaped, deadline_at,"
         " created_at, updated_at, finished_at)"
         " VALUES ($1, $2, $3, 1, 'iam', $4, $5, $6, 'completed', true, true, $7, $7, $7, $7)",
-        context.enterprise_id,
+        context.team_id,
         task_id,
         session_id,
         str(uuid.uuid4()),
@@ -225,14 +231,14 @@ async def _insert_execution_history(
         now,
     )
     await database.pool.execute(
-        "UPDATE enterprise_agent_sessions SET next_seq = 2 WHERE id = $1", session_id
+        "UPDATE team_agent_sessions SET next_seq = 2 WHERE id = $1", session_id
     )
 
 
 @pytest.mark.asyncio
 async def test_session_fifo_and_ready_ticket_fairness(client: TestClient) -> None:
     context = await _create_context(client, instance_count=1, capacity=1)
-    scheduler = client.app[KEY_ENTERPRISE_SCHEDULER]
+    scheduler = client.app[KEY_TEAM_SCHEDULER]
     first_session = await _create_session(client, context)
     second_session = await _create_session(client, context)
     deadline = datetime.now(UTC) + timedelta(hours=1)
@@ -244,11 +250,11 @@ async def test_session_fifo_and_ready_ticket_fairness(client: TestClient) -> Non
     )
     assert (first_seq, third_seq) == (1, 2)
 
-    first = await scheduler.reserve_ready_turns(str(context.enterprise_id), datetime.now(UTC))
+    first = await scheduler.reserve_ready_turns(str(context.team_id), datetime.now(UTC))
     assert [item.task_id for item in first] == [str(first_task)]
     await _accept_task(client.app[KEY_DB], first_task, boot_id=first[0].boot_id)
     assert not await scheduler.finish_confirmed_task(
-        enterprise_id=str(context.enterprise_id),
+        team_id=str(context.team_id),
         task_id=str(first_task),
         instance_id=first[0].instance_id,
         boot_id=str(uuid.uuid4()),
@@ -258,7 +264,7 @@ async def test_session_fifo_and_ready_ticket_fairness(client: TestClient) -> Non
         now=datetime.now(UTC),
     )
     assert await scheduler.finish_confirmed_task(
-        enterprise_id=str(context.enterprise_id),
+        team_id=str(context.team_id),
         task_id=str(first_task),
         instance_id=first[0].instance_id,
         boot_id=first[0].boot_id,
@@ -269,17 +275,17 @@ async def test_session_fifo_and_ready_ticket_fairness(client: TestClient) -> Non
     )
 
     tickets = await client.app[KEY_DB].pool.fetch(
-        "SELECT id, ready_ticket FROM enterprise_agent_sessions WHERE id = ANY($1::uuid[])",
+        "SELECT id, ready_ticket FROM team_agent_sessions WHERE id = ANY($1::uuid[])",
         [first_session, second_session],
     )
     ticket_by_session = {row["id"]: row["ready_ticket"] for row in tickets}
     assert ticket_by_session[second_session] < ticket_by_session[first_session]
 
-    second = await scheduler.reserve_ready_turns(str(context.enterprise_id), datetime.now(UTC))
+    second = await scheduler.reserve_ready_turns(str(context.team_id), datetime.now(UTC))
     assert [item.task_id for item in second] == [str(second_task)]
     await _accept_task(client.app[KEY_DB], second_task, boot_id=second[0].boot_id)
     assert await scheduler.finish_confirmed_task(
-        enterprise_id=str(context.enterprise_id),
+        team_id=str(context.team_id),
         task_id=str(second_task),
         instance_id=second[0].instance_id,
         boot_id=second[0].boot_id,
@@ -288,14 +294,14 @@ async def test_session_fifo_and_ready_ticket_fairness(client: TestClient) -> Non
         processes_reaped=True,
         now=datetime.now(UTC),
     )
-    third = await scheduler.reserve_ready_turns(str(context.enterprise_id), datetime.now(UTC))
+    third = await scheduler.reserve_ready_turns(str(context.team_id), datetime.now(UTC))
     assert [item.task_id for item in third] == [str(third_task)]
 
 
 @pytest.mark.asyncio
 async def test_concurrent_enqueues_assign_one_sequence_per_session(client: TestClient) -> None:
     context = await _create_context(client, instance_count=1, capacity=10)
-    scheduler = client.app[KEY_ENTERPRISE_SCHEDULER]
+    scheduler = client.app[KEY_TEAM_SCHEDULER]
     session_id = await _create_session(client, context)
     deadline = datetime.now(UTC) + timedelta(hours=1)
     queued = await asyncio.gather(
@@ -303,7 +309,7 @@ async def test_concurrent_enqueues_assign_one_sequence_per_session(client: TestC
     )
     assert sorted(sequence for _task_id, sequence in queued) == list(range(1, 21))
     session = await client.app[KEY_DB].pool.fetchrow(
-        "SELECT next_seq, ready_ticket FROM enterprise_agent_sessions WHERE id = $1", session_id
+        "SELECT next_seq, ready_ticket FROM team_agent_sessions WHERE id = $1", session_id
     )
     assert session["next_seq"] == 21
     assert session["ready_ticket"] is not None
@@ -314,13 +320,11 @@ async def test_full_home_instance_does_not_move_session_or_stop_other_sessions(
     client: TestClient,
 ) -> None:
     context = await _create_context(client, instance_count=2, capacity=1)
-    scheduler = client.app[KEY_ENTERPRISE_SCHEDULER]
+    scheduler = client.app[KEY_TEAM_SCHEDULER]
     deadline = datetime.now(UTC) + timedelta(hours=1)
     filling_session = await _create_session(client, context)
     filling_task, _ = await _enqueue(scheduler, context, filling_session, deadline_at=deadline)
-    filling = await scheduler.reserve_ready_turns(
-        str(context.enterprise_id), datetime.now(UTC), limit=1
-    )
+    filling = await scheduler.reserve_ready_turns(str(context.team_id), datetime.now(UTC), limit=1)
     assert filling[0].task_id == str(filling_task)
     assert filling[0].instance_id == str(context.instance_ids[0])
 
@@ -329,14 +333,12 @@ async def test_full_home_instance_does_not_move_session_or_stop_other_sessions(
     fixed_task, _ = await _enqueue(scheduler, context, fixed_session, deadline_at=deadline)
     free_task, _ = await _enqueue(scheduler, context, free_session, deadline_at=deadline)
 
-    reservations = await scheduler.reserve_ready_turns(
-        str(context.enterprise_id), datetime.now(UTC)
-    )
+    reservations = await scheduler.reserve_ready_turns(str(context.team_id), datetime.now(UTC))
     assert [item.task_id for item in reservations] == [str(free_task)]
     assert reservations[0].instance_id == str(context.instance_ids[1])
     fixed = await client.app[KEY_DB].pool.fetchrow(
         "SELECT home_instance_id, active_task_id, ready_ticket"
-        " FROM enterprise_agent_sessions WHERE id = $1",
+        " FROM team_agent_sessions WHERE id = $1",
         fixed_session,
     )
     assert fixed["home_instance_id"] == context.instance_ids[0]
@@ -344,7 +346,7 @@ async def test_full_home_instance_does_not_move_session_or_stop_other_sessions(
     assert fixed["ready_ticket"] is not None
     assert (
         await client.app[KEY_DB].pool.fetchval(
-            "SELECT state FROM enterprise_agent_tasks WHERE id = $1", fixed_task
+            "SELECT state FROM team_agent_tasks WHERE id = $1", fixed_task
         )
         == "queued"
     )
@@ -356,11 +358,11 @@ async def test_owner_transfer_requires_checkpoint_and_confirmed_old_boot(
 ) -> None:
     context = await _create_context(client, instance_count=2, capacity=10)
     database = client.app[KEY_DB]
-    scheduler = client.app[KEY_ENTERPRISE_SCHEDULER]
+    scheduler = client.app[KEY_TEAM_SCHEDULER]
     boots = {
         row["id"]: row["boot_id"]
         for row in await database.pool.fetch(
-            "SELECT id, boot_id FROM enterprise_runtime_instances WHERE cluster_id = $1",
+            "SELECT id, boot_id FROM team_runtime_instances WHERE cluster_id = $1",
             context.cluster_id,
         )
     }
@@ -378,42 +380,42 @@ async def test_owner_transfer_requires_checkpoint_and_confirmed_old_boot(
     await _insert_execution_history(database, context, transferable)
     transferable_task, _ = await _enqueue(scheduler, context, transferable, deadline_at=deadline)
     await database.pool.execute(
-        "UPDATE enterprise_runtime_instances SET admission_state = 'draining' WHERE id = $1",
+        "UPDATE team_runtime_instances SET admission_state = 'draining' WHERE id = $1",
         context.instance_ids[0],
     )
-    assert await scheduler.reserve_ready_turns(str(context.enterprise_id), datetime.now(UTC)) == []
+    assert await scheduler.reserve_ready_turns(str(context.team_id), datetime.now(UTC)) == []
     assert not await scheduler.confirm_session_owner_stopped(
-        enterprise_id=str(context.enterprise_id),
+        team_id=str(context.team_id),
         session_id=str(transferable),
         instance_id=str(context.instance_ids[0]),
         boot_id=str(boots[context.instance_ids[0]]),
         now=datetime.now(UTC),
     )
     assert not await scheduler.record_instance_boot_stopped(
-        enterprise_id=str(context.enterprise_id),
+        team_id=str(context.team_id),
         instance_id=str(context.instance_ids[0]),
         boot_id=str(boots[context.instance_ids[0]]),
         confirmed_at=datetime.now(UTC),
     )
     await database.pool.execute(
-        "UPDATE enterprise_runtime_instances"
+        "UPDATE team_runtime_instances"
         " SET admission_state = 'stopped', boot_id = NULL, state = 'unavailable' WHERE id = $1",
         context.instance_ids[0],
     )
     assert await scheduler.record_instance_boot_stopped(
-        enterprise_id=str(context.enterprise_id),
+        team_id=str(context.team_id),
         instance_id=str(context.instance_ids[0]),
         boot_id=str(boots[context.instance_ids[0]]),
         confirmed_at=datetime.now(UTC),
     )
     assert await scheduler.confirm_session_owner_stopped(
-        enterprise_id=str(context.enterprise_id),
+        team_id=str(context.team_id),
         session_id=str(transferable),
         instance_id=str(context.instance_ids[0]),
         boot_id=str(boots[context.instance_ids[0]]),
         now=datetime.now(UTC),
     )
-    transferred = await scheduler.reserve_ready_turns(str(context.enterprise_id), datetime.now(UTC))
+    transferred = await scheduler.reserve_ready_turns(str(context.team_id), datetime.now(UTC))
     assert [item.task_id for item in transferred] == [str(transferable_task)]
     assert transferred[0].instance_id == str(context.instance_ids[1])
 
@@ -426,9 +428,9 @@ async def test_owner_transfer_requires_checkpoint_and_confirmed_old_boot(
     )
     await _insert_execution_history(database, context, missing_checkpoint)
     missing_task, _ = await _enqueue(scheduler, context, missing_checkpoint, deadline_at=deadline)
-    assert await scheduler.reserve_ready_turns(str(context.enterprise_id), datetime.now(UTC)) == []
+    assert await scheduler.reserve_ready_turns(str(context.team_id), datetime.now(UTC)) == []
     assert not await scheduler.confirm_session_owner_stopped(
-        enterprise_id=str(context.enterprise_id),
+        team_id=str(context.team_id),
         session_id=str(missing_checkpoint),
         instance_id=str(context.instance_ids[0]),
         boot_id=str(boots[context.instance_ids[0]]),
@@ -436,7 +438,7 @@ async def test_owner_transfer_requires_checkpoint_and_confirmed_old_boot(
     )
     assert (
         await database.pool.fetchval(
-            "SELECT state FROM enterprise_agent_tasks WHERE id = $1", missing_task
+            "SELECT state FROM team_agent_tasks WHERE id = $1", missing_task
         )
         == "queued"
     )
@@ -453,19 +455,19 @@ async def test_owner_transfer_requires_checkpoint_and_confirmed_old_boot(
     await _insert_execution_history(database, context, stopped_session)
     stopped_task, _ = await _enqueue(scheduler, context, stopped_session, deadline_at=deadline)
     await database.pool.execute(
-        "UPDATE enterprise_runtime_instances"
+        "UPDATE team_runtime_instances"
         " SET admission_state = 'stopped', boot_id = NULL, state = 'unavailable' WHERE id = $1",
         context.instance_ids[0],
     )
-    assert await scheduler.reserve_ready_turns(str(context.enterprise_id), datetime.now(UTC)) == []
+    assert await scheduler.reserve_ready_turns(str(context.team_id), datetime.now(UTC)) == []
     assert await scheduler.confirm_session_owner_stopped(
-        enterprise_id=str(context.enterprise_id),
+        team_id=str(context.team_id),
         session_id=str(stopped_session),
         instance_id=str(context.instance_ids[0]),
         boot_id=str(boots[context.instance_ids[0]]),
         now=datetime.now(UTC),
     )
-    stopped = await scheduler.reserve_ready_turns(str(context.enterprise_id), datetime.now(UTC))
+    stopped = await scheduler.reserve_ready_turns(str(context.team_id), datetime.now(UTC))
     assert [item.task_id for item in stopped] == [str(stopped_task)]
     assert stopped[0].instance_id == str(context.instance_ids[1])
 
@@ -483,32 +485,32 @@ async def test_owner_transfer_requires_checkpoint_and_confirmed_old_boot(
     restarted_task, _ = await _enqueue(scheduler, context, restarted_session, deadline_at=deadline)
     new_boot = uuid.uuid4()
     await database.pool.execute(
-        "UPDATE enterprise_runtime_instances SET boot_id = $2 WHERE id = $1",
+        "UPDATE team_runtime_instances SET boot_id = $2 WHERE id = $1",
         context.instance_ids[1],
         new_boot,
     )
-    assert await scheduler.reserve_ready_turns(str(context.enterprise_id), datetime.now(UTC)) == []
+    assert await scheduler.reserve_ready_turns(str(context.team_id), datetime.now(UTC)) == []
     assert not await scheduler.confirm_session_owner_stopped(
-        enterprise_id=str(context.enterprise_id),
+        team_id=str(context.team_id),
         session_id=str(restarted_session),
         instance_id=str(context.instance_ids[1]),
         boot_id=str(old_boot),
         now=datetime.now(UTC),
     )
     assert await scheduler.record_instance_boot_stopped(
-        enterprise_id=str(context.enterprise_id),
+        team_id=str(context.team_id),
         instance_id=str(context.instance_ids[1]),
         boot_id=str(old_boot),
         confirmed_at=datetime.now(UTC),
     )
     assert await scheduler.confirm_session_owner_stopped(
-        enterprise_id=str(context.enterprise_id),
+        team_id=str(context.team_id),
         session_id=str(restarted_session),
         instance_id=str(context.instance_ids[1]),
         boot_id=str(old_boot),
         now=datetime.now(UTC),
     )
-    restarted = await scheduler.reserve_ready_turns(str(context.enterprise_id), datetime.now(UTC))
+    restarted = await scheduler.reserve_ready_turns(str(context.team_id), datetime.now(UTC))
     assert [item.task_id for item in restarted] == [str(restarted_task)]
     assert restarted[0].boot_id == str(new_boot)
 
@@ -519,7 +521,7 @@ async def test_terminal_release_requires_acceptance_cleanup_and_checkpoint(
 ) -> None:
     context = await _create_context(client, instance_count=1, capacity=1)
     database = client.app[KEY_DB]
-    scheduler = client.app[KEY_ENTERPRISE_SCHEDULER]
+    scheduler = client.app[KEY_TEAM_SCHEDULER]
     previous_checkpoint = uuid.uuid4()
     session_id = await _create_session(
         client,
@@ -533,11 +535,9 @@ async def test_terminal_release_requires_acceptance_cleanup_and_checkpoint(
         session_id,
         deadline_at=datetime.now(UTC) + timedelta(hours=1),
     )
-    reservation = (
-        await scheduler.reserve_ready_turns(str(context.enterprise_id), datetime.now(UTC))
-    )[0]
+    reservation = (await scheduler.reserve_ready_turns(str(context.team_id), datetime.now(UTC)))[0]
     common = {
-        "enterprise_id": str(context.enterprise_id),
+        "team_id": str(context.team_id),
         "task_id": str(task_id),
         "instance_id": reservation.instance_id,
         "boot_id": reservation.boot_id,
@@ -557,7 +557,7 @@ async def test_terminal_release_requires_acceptance_cleanup_and_checkpoint(
     )
 
     await database.pool.execute(
-        "UPDATE enterprise_runtime_instances SET admission_state = 'draining' WHERE id = $1",
+        "UPDATE team_runtime_instances SET admission_state = 'draining' WHERE id = $1",
         uuid.UUID(reservation.instance_id),
     )
     checkpoint_generation = uuid.uuid4()
@@ -569,13 +569,13 @@ async def test_terminal_release_requires_acceptance_cleanup_and_checkpoint(
         checkpoint_bindings=[{"provider": "codex", "conversation": "conversation-1"}],
     )
     task = await database.pool.fetchrow(
-        "SELECT state, admitted, processes_reaped FROM enterprise_agent_tasks WHERE id = $1",
+        "SELECT state, admitted, processes_reaped FROM team_agent_tasks WHERE id = $1",
         task_id,
     )
     session = await database.pool.fetchrow(
         "SELECT active_task_id, owner_instance_id, owner_boot_id,"
         " checkpoint_generation, checkpoint_manifest_sha256"
-        " FROM enterprise_agent_sessions WHERE id = $1",
+        " FROM team_agent_sessions WHERE id = $1",
         session_id,
     )
     assert tuple(task) == ("completed", False, True)
@@ -592,7 +592,7 @@ async def test_incomplete_releases_capacity_and_checks_previous_checkpoint(
 ) -> None:
     context = await _create_context(client, instance_count=1, capacity=2)
     database = client.app[KEY_DB]
-    scheduler = client.app[KEY_ENTERPRISE_SCHEDULER]
+    scheduler = client.app[KEY_TEAM_SCHEDULER]
     previous_checkpoint = uuid.uuid4()
     recoverable_session = await _create_session(
         client,
@@ -610,9 +610,7 @@ async def test_incomplete_releases_capacity_and_checks_previous_checkpoint(
     )
     blocked_task, _ = await _enqueue(scheduler, context, blocked_session, deadline_at=deadline)
     blocked_next, _ = await _enqueue(scheduler, context, blocked_session, deadline_at=deadline)
-    reservations = await scheduler.reserve_ready_turns(
-        str(context.enterprise_id), datetime.now(UTC)
-    )
+    reservations = await scheduler.reserve_ready_turns(str(context.team_id), datetime.now(UTC))
     by_task = {item.task_id: item for item in reservations}
     assert set(by_task) == {str(recoverable_task), str(blocked_task)}
 
@@ -620,7 +618,7 @@ async def test_incomplete_releases_capacity_and_checks_previous_checkpoint(
         reservation = by_task[str(task_id)]
         await _accept_task(database, task_id, boot_id=reservation.boot_id, ever_spawned=True)
         assert await scheduler.finish_confirmed_task(
-            enterprise_id=str(context.enterprise_id),
+            team_id=str(context.team_id),
             task_id=str(task_id),
             instance_id=reservation.instance_id,
             boot_id=reservation.boot_id,
@@ -633,7 +631,7 @@ async def test_incomplete_releases_capacity_and_checks_previous_checkpoint(
 
     sessions = await database.pool.fetch(
         "SELECT id, active_task_id, ready_ticket, blocked_reason"
-        " FROM enterprise_agent_sessions WHERE id = ANY($1::uuid[])",
+        " FROM team_agent_sessions WHERE id = ANY($1::uuid[])",
         [recoverable_session, blocked_session],
     )
     by_session = {row["id"]: row for row in sessions}
@@ -644,7 +642,7 @@ async def test_incomplete_releases_capacity_and_checks_previous_checkpoint(
     assert by_session[blocked_session]["ready_ticket"] is None
     assert by_session[blocked_session]["blocked_reason"] == "session_state_unavailable"
     tasks = await database.pool.fetch(
-        "SELECT id, state, admitted FROM enterprise_agent_tasks WHERE id = ANY($1::uuid[])",
+        "SELECT id, state, admitted FROM team_agent_tasks WHERE id = ANY($1::uuid[])",
         [recoverable_task, recoverable_next, blocked_task, blocked_next],
     )
     task_state = {row["id"]: (row["state"], row["admitted"]) for row in tasks}
@@ -653,7 +651,7 @@ async def test_incomplete_releases_capacity_and_checks_previous_checkpoint(
     assert task_state[recoverable_next] == ("queued", False)
     assert task_state[blocked_next] == ("queued", False)
     blocked_next_seq = await database.pool.fetchval(
-        "SELECT next_seq FROM enterprise_agent_sessions WHERE id = $1", blocked_session
+        "SELECT next_seq FROM team_agent_sessions WHERE id = $1", blocked_session
     )
     with pytest.raises(SessionStateUnavailableError) as error:
         await _enqueue(scheduler, context, blocked_session, deadline_at=deadline)
@@ -661,13 +659,13 @@ async def test_incomplete_releases_capacity_and_checks_previous_checkpoint(
     assert error.value.http_status == 409
     assert (
         await database.pool.fetchval(
-            "SELECT next_seq FROM enterprise_agent_sessions WHERE id = $1", blocked_session
+            "SELECT next_seq FROM team_agent_sessions WHERE id = $1", blocked_session
         )
         == blocked_next_seq
     )
     assert (
         await database.pool.fetchval(
-            "SELECT COUNT(*) FROM enterprise_agent_tasks WHERE session_id = $1", blocked_session
+            "SELECT COUNT(*) FROM team_agent_tasks WHERE session_id = $1", blocked_session
         )
         == 2
     )
@@ -678,7 +676,7 @@ async def test_deadline_scan_expires_queue_and_keeps_admitted_capacity(
     client: TestClient,
 ) -> None:
     context = await _create_context(client, instance_count=1, capacity=1)
-    scheduler = client.app[KEY_ENTERPRISE_SCHEDULER]
+    scheduler = client.app[KEY_TEAM_SCHEDULER]
     queued_session = await _create_session(client, context)
     active_session = await _create_session(client, context)
     now = datetime.now(UTC)
@@ -692,33 +690,31 @@ async def test_deadline_scan_expires_queue_and_keeps_admitted_capacity(
         scheduler, context, active_session, deadline_at=now + timedelta(hours=1)
     )
 
-    scan = await scheduler.scan_deadlines(str(context.enterprise_id), now)
+    scan = await scheduler.scan_deadlines(str(context.team_id), now)
     assert scan.timed_out_task_ids == (str(expired_task),)
     expired = await client.app[KEY_DB].pool.fetchrow(
-        "SELECT state, admitted, processes_reaped, error_code"
-        " FROM enterprise_agent_tasks WHERE id = $1",
+        "SELECT state, admitted, processes_reaped, error_code FROM team_agent_tasks WHERE id = $1",
         expired_task,
     )
     assert tuple(expired) == ("timed_out", False, True, "deadline_exceeded")
 
-    reservations = await scheduler.reserve_ready_turns(str(context.enterprise_id), now)
+    reservations = await scheduler.reserve_ready_turns(str(context.team_id), now)
     assert [item.task_id for item in reservations] == [str(active_task)]
     later = now + timedelta(seconds=2)
     await client.app[KEY_DB].pool.execute(
-        "UPDATE enterprise_agent_tasks SET deadline_at = $2 WHERE id = $1",
+        "UPDATE team_agent_tasks SET deadline_at = $2 WHERE id = $1",
         active_task,
         now - timedelta(seconds=1),
     )
-    scan = await scheduler.scan_deadlines(str(context.enterprise_id), later)
+    scan = await scheduler.scan_deadlines(str(context.team_id), later)
     assert scan.cancellation_task_ids == (str(active_task),)
     active = await client.app[KEY_DB].pool.fetchrow(
-        "SELECT state, admitted, terminal_target, error_code"
-        " FROM enterprise_agent_tasks WHERE id = $1",
+        "SELECT state, admitted, terminal_target, error_code FROM team_agent_tasks WHERE id = $1",
         active_task,
     )
     assert tuple(active) == ("cancelling", True, "timed_out", "deadline_exceeded")
     valid = await client.app[KEY_DB].pool.fetchrow(
-        "SELECT state FROM enterprise_agent_tasks WHERE id = $1", valid_task
+        "SELECT state FROM team_agent_tasks WHERE id = $1", valid_task
     )
     assert valid["state"] == "queued"
 
@@ -730,17 +726,14 @@ async def test_five_instances_reserve_fifty_turns_once_across_schedulers(
     context = await _create_context(client, instance_count=5, capacity=10)
     deadline = datetime.now(UTC) + timedelta(hours=1)
     sessions = [await _create_session(client, context) for _ in range(51)]
-    scheduler = client.app[KEY_ENTERPRISE_SCHEDULER]
+    scheduler = client.app[KEY_TEAM_SCHEDULER]
     tasks = await asyncio.gather(
         *(_enqueue(scheduler, context, session_id, deadline_at=deadline) for session_id in sessions)
     )
     task_ids = {str(task_id) for task_id, _sequence in tasks}
-    schedulers = [EnterpriseScheduler(client.app[KEY_DB]) for _ in range(4)]
+    schedulers = [TeamScheduler(client.app[KEY_DB]) for _ in range(4)]
     reservation_groups = await asyncio.gather(
-        *(
-            item.reserve_ready_turns(str(context.enterprise_id), datetime.now(UTC))
-            for item in schedulers
-        )
+        *(item.reserve_ready_turns(str(context.team_id), datetime.now(UTC)) for item in schedulers)
     )
     reservations = [reservation for group in reservation_groups for reservation in group]
     assert len(reservations) == 50
@@ -749,16 +742,15 @@ async def test_five_instances_reserve_fifty_turns_once_across_schedulers(
 
     counts = await client.app[KEY_DB].pool.fetch(
         "SELECT instance_id, COUNT(*) AS reserved"
-        " FROM enterprise_agent_tasks WHERE enterprise_id = $1 AND admitted"
+        " FROM team_agent_tasks WHERE team_id = $1 AND admitted"
         " GROUP BY instance_id ORDER BY instance_id",
-        context.enterprise_id,
+        context.team_id,
     )
     assert sorted(int(row["reserved"]) for row in counts) == [10, 10, 10, 10, 10]
     assert (
         await client.app[KEY_DB].pool.fetchval(
-            "SELECT COUNT(*) FROM enterprise_agent_tasks"
-            " WHERE enterprise_id = $1 AND state = 'queued'",
-            context.enterprise_id,
+            "SELECT COUNT(*) FROM team_agent_tasks WHERE team_id = $1 AND state = 'queued'",
+            context.team_id,
         )
         == 1
     )
@@ -770,7 +762,7 @@ async def test_application_runs_periodic_deadline_and_admission_checks(
 ) -> None:
     async with TestClient(TestServer(create_app(service_config))) as client:
         context = await _create_context(client, instance_count=1, capacity=1)
-        scheduler = client.app[KEY_ENTERPRISE_SCHEDULER]
+        scheduler = client.app[KEY_TEAM_SCHEDULER]
         expired_session = await _create_session(client, context)
         ready_session = await _create_session(client, context)
         now = datetime.now(UTC)
@@ -785,7 +777,7 @@ async def test_application_runs_periodic_deadline_and_admission_checks(
         states: dict[uuid.UUID, str] = {}
         while asyncio.get_running_loop().time() < end_at:
             rows = await client.app[KEY_DB].pool.fetch(
-                "SELECT id, state FROM enterprise_agent_tasks WHERE id = ANY($1::uuid[])",
+                "SELECT id, state FROM team_agent_tasks WHERE id = ANY($1::uuid[])",
                 [expired_task, ready_task],
             )
             states = {row["id"]: row["state"] for row in rows}
@@ -921,14 +913,14 @@ class _ManagedClient:
         return operation
 
 
-async def _delivery(client: TestClient, managed_client: _ManagedClient) -> EnterpriseDelivery:
-    async def resolve(_enterprise_id: str, _instance_id: str) -> ManagedInstanceConnection:
+async def _delivery(client: TestClient, managed_client: _ManagedClient) -> TeamDelivery:
+    async def resolve(_team_id: str, _instance_id: str) -> ManagedInstanceConnection:
         return ManagedInstanceConnection("https://podium.example.test", "private-token")
 
-    return EnterpriseDelivery(
+    return TeamDelivery(
         client.app[KEY_DB],
-        client.app[KEY_ENTERPRISE_STORE],
-        client.app[KEY_ENTERPRISE_SCHEDULER],
+        client.app[KEY_TEAM_STORE],
+        client.app[KEY_TEAM_SCHEDULER],
         managed_client,  # type: ignore[arg-type]
         resolve,
     )
@@ -940,7 +932,7 @@ async def _set_valid_session_secret(
     config = client.app[KEY_CONFIG].endpoint_encryption
     assert config is not None
     encrypted = EndpointCipher(config).encrypt(
-        "enterprise-secret", str(context.enterprise_id), str(context.endpoint_id), 1
+        "team-secret", str(context.team_id), str(context.endpoint_id), 1
     )
     snapshot = {
         "endpoint_id": str(context.endpoint_id),
@@ -952,7 +944,7 @@ async def _set_valid_session_secret(
         "model": "model-a",
     }
     await client.app[KEY_DB].pool.execute(
-        "UPDATE enterprise_agent_sessions"
+        "UPDATE team_agent_sessions"
         " SET endpoint_snapshot = $2, encrypted_api_key = $3 WHERE id = $1",
         session_id,
         json.dumps(snapshot),
@@ -968,24 +960,24 @@ async def test_instance_resolution_failure_does_not_stop_delivery_round(
     session_id = await _create_session(client, context)
     await _set_valid_session_secret(client, context, session_id)
     task_id, _ = await _enqueue(
-        client.app[KEY_ENTERPRISE_SCHEDULER],
+        client.app[KEY_TEAM_SCHEDULER],
         context,
         session_id,
         deadline_at=datetime.now(UTC) + timedelta(hours=1),
     )
-    await client.app[KEY_ENTERPRISE_SCHEDULER].reserve_ready_turns(
-        str(context.enterprise_id), datetime.now(UTC)
+    await client.app[KEY_TEAM_SCHEDULER].reserve_ready_turns(
+        str(context.team_id), datetime.now(UTC)
     )
 
-    async def unavailable(_enterprise_id: str, _instance_id: str) -> ManagedInstanceConnection:
+    async def unavailable(_team_id: str, _instance_id: str) -> ManagedInstanceConnection:
         raise ResourceReconcileError(
             "resource_temporarily_unavailable", "Kubernetes is temporarily unavailable"
         )
 
-    delivery = EnterpriseDelivery(
+    delivery = TeamDelivery(
         client.app[KEY_DB],
-        client.app[KEY_ENTERPRISE_STORE],
-        client.app[KEY_ENTERPRISE_SCHEDULER],
+        client.app[KEY_TEAM_STORE],
+        client.app[KEY_TEAM_SCHEDULER],
         _ManagedClient(),  # type: ignore[arg-type]
         unavailable,
     )
@@ -1007,7 +999,7 @@ async def test_instance_resolution_failure_does_not_stop_delivery_round(
 
     await delivery.run_once(datetime.now(UTC))
 
-    task = await delivery.get_task(str(context.enterprise_id), str(task_id))
+    task = await delivery.get_task(str(context.team_id), str(task_id))
     assert task is not None
     assert (task["state"], task["error_code"]) == (
         "runtime_unconfirmed",
@@ -1024,13 +1016,13 @@ async def test_delivery_retries_lost_response_and_releases_only_verified_termina
     session_id = await _create_session(client, context)
     await _set_valid_session_secret(client, context, session_id)
     task_id, _ = await _enqueue(
-        client.app[KEY_ENTERPRISE_SCHEDULER],
+        client.app[KEY_TEAM_SCHEDULER],
         context,
         session_id,
         deadline_at=datetime.now(UTC) + timedelta(hours=1),
     )
-    reservations = await client.app[KEY_ENTERPRISE_SCHEDULER].reserve_ready_turns(
-        str(context.enterprise_id), datetime.now(UTC)
+    reservations = await client.app[KEY_TEAM_SCHEDULER].reserve_ready_turns(
+        str(context.team_id), datetime.now(UTC)
     )
     assert len(reservations) == 1
 
@@ -1038,12 +1030,12 @@ async def test_delivery_retries_lost_response_and_releases_only_verified_termina
     managed.lose_first_put_response = True
     delivery = await _delivery(client, managed)
     await delivery.run_once(datetime.now(UTC))
-    uncertain = await delivery.get_task(str(context.enterprise_id), str(task_id))
+    uncertain = await delivery.get_task(str(context.team_id), str(task_id))
     assert uncertain is not None
     assert (uncertain["state"], uncertain["admitted"]) == ("runtime_unconfirmed", True)
 
     await delivery.run_once(datetime.now(UTC))
-    accepted = await delivery.get_task(str(context.enterprise_id), str(task_id))
+    accepted = await delivery.get_task(str(context.team_id), str(task_id))
     assert accepted is not None
     assert accepted["state"] == "accepted"
     assert accepted["admitted"] is True
@@ -1067,7 +1059,7 @@ async def test_delivery_retries_lost_response_and_releases_only_verified_termina
         }
     )
     await delivery.run_once(datetime.now(UTC))
-    unverified = await delivery.get_task(str(context.enterprise_id), str(task_id))
+    unverified = await delivery.get_task(str(context.team_id), str(task_id))
     assert unverified is not None
     assert (unverified["state"], unverified["admitted"]) == (
         "runtime_unconfirmed",
@@ -1075,7 +1067,7 @@ async def test_delivery_retries_lost_response_and_releases_only_verified_termina
     )
 
     await client.app[KEY_DB].pool.execute(
-        "UPDATE enterprise_agent_sessions"
+        "UPDATE team_agent_sessions"
         " SET checkpoint_generation = $2, checkpoint_manifest_sha256 = $3,"
         " checkpoint_bindings = '[]'::jsonb WHERE id = $1",
         session_id,
@@ -1083,7 +1075,7 @@ async def test_delivery_retries_lost_response_and_releases_only_verified_termina
         "a" * 64,
     )
     await delivery.run_once(datetime.now(UTC))
-    completed = await delivery.get_task(str(context.enterprise_id), str(task_id))
+    completed = await delivery.get_task(str(context.team_id), str(task_id))
     assert completed is not None
     assert (completed["state"], completed["admitted"], completed["response"]) == (
         "completed",
@@ -1098,18 +1090,18 @@ async def test_delivery_declares_shared_workspace_to_runtime(client: TestClient)
     session_id = await _create_session(client, context)
     await _set_valid_session_secret(client, context, session_id)
     await client.app[KEY_DB].pool.execute(
-        "UPDATE enterprise_agent_sessions SET workspace = $2 WHERE id = $1",
+        "UPDATE team_agent_sessions SET workspace = $2 WHERE id = $1",
         session_id,
         json.dumps({"kind": "shared", "path": "teams/alpha"}),
     )
     await _enqueue(
-        client.app[KEY_ENTERPRISE_SCHEDULER],
+        client.app[KEY_TEAM_SCHEDULER],
         context,
         session_id,
         deadline_at=datetime.now(UTC) + timedelta(hours=1),
     )
-    await client.app[KEY_ENTERPRISE_SCHEDULER].reserve_ready_turns(
-        str(context.enterprise_id), datetime.now(UTC)
+    await client.app[KEY_TEAM_SCHEDULER].reserve_ready_turns(
+        str(context.team_id), datetime.now(UTC)
     )
 
     managed = _ManagedClient()
@@ -1126,13 +1118,13 @@ async def test_delivery_persists_cancel_and_answer_results(client: TestClient) -
     session_id = await _create_session(client, context)
     await _set_valid_session_secret(client, context, session_id)
     task_id, _ = await _enqueue(
-        client.app[KEY_ENTERPRISE_SCHEDULER],
+        client.app[KEY_TEAM_SCHEDULER],
         context,
         session_id,
         deadline_at=datetime.now(UTC) + timedelta(hours=1),
     )
-    await client.app[KEY_ENTERPRISE_SCHEDULER].reserve_ready_turns(
-        str(context.enterprise_id), datetime.now(UTC)
+    await client.app[KEY_TEAM_SCHEDULER].reserve_ready_turns(
+        str(context.team_id), datetime.now(UTC)
     )
     managed = _ManagedClient()
     delivery = await _delivery(client, managed)
@@ -1158,14 +1150,14 @@ async def test_delivery_persists_cancel_and_answer_results(client: TestClient) -
         }
     )
     await delivery.run_once(datetime.now(UTC))
-    waiting_task = await delivery.get_task(str(context.enterprise_id), str(task_id))
+    waiting_task = await delivery.get_task(str(context.team_id), str(task_id))
     assert waiting_task is not None
     stored_waiting = json.loads(waiting_task["waiting"])
     assert stored_waiting["token"] == waiting_revision
     assert stored_waiting["podium_waiting_revision"] == waiting_revision
     answer_id = str(uuid.uuid4())
     status = await delivery.enqueue_answer(
-        enterprise_id=str(context.enterprise_id),
+        team_id=str(context.team_id),
         task_id=str(task_id),
         answer_id=answer_id,
         waiting_revision=waiting_revision,
@@ -1177,20 +1169,20 @@ async def test_delivery_persists_cancel_and_answer_results(client: TestClient) -
     await client.app[KEY_DB].pool.execute("CREATE SCHEMA podium_runtime")
     await client.app[KEY_DB].pool.execute(
         "CREATE TABLE podium_runtime.managed_answers("
-        " enterprise_id UUID NOT NULL, answer_id UUID NOT NULL, result_json JSONB NOT NULL,"
-        " PRIMARY KEY(enterprise_id, answer_id))"
+        " team_id UUID NOT NULL, answer_id UUID NOT NULL, result_json JSONB NOT NULL,"
+        " PRIMARY KEY(team_id, answer_id))"
     )
     await client.app[KEY_DB].pool.execute(
-        "INSERT INTO podium_runtime.managed_answers(enterprise_id, answer_id, result_json)"
+        "INSERT INTO podium_runtime.managed_answers(team_id, answer_id, result_json)"
         " VALUES ($1, $2, $3)",
-        context.enterprise_id,
+        context.team_id,
         uuid.UUID(answer_id),
         json.dumps({"accepted": None, "operation_id": str(task_id)}),
     )
     managed.lose_first_answer_response = True
     await delivery.run_once(datetime.now(UTC))
     pending = await client.app[KEY_DB].pool.fetchrow(
-        "SELECT state, result_code FROM enterprise_task_answers WHERE id = $1",
+        "SELECT state, result_code FROM team_task_answers WHERE id = $1",
         uuid.UUID(answer_id),
     )
     assert pending is not None and tuple(pending) == ("pending", None)
@@ -1198,7 +1190,7 @@ async def test_delivery_persists_cancel_and_answer_results(client: TestClient) -
 
     await delivery.run_once(datetime.now(UTC))
     still_pending = await client.app[KEY_DB].pool.fetchrow(
-        "SELECT state, result_code FROM enterprise_task_answers WHERE id = $1",
+        "SELECT state, result_code FROM team_task_answers WHERE id = $1",
         uuid.UUID(answer_id),
     )
     assert still_pending is not None and tuple(still_pending) == ("pending", None)
@@ -1206,24 +1198,24 @@ async def test_delivery_persists_cancel_and_answer_results(client: TestClient) -
 
     await client.app[KEY_DB].pool.execute(
         "UPDATE podium_runtime.managed_answers SET result_json = $3"
-        " WHERE enterprise_id = $1 AND answer_id = $2",
-        context.enterprise_id,
+        " WHERE team_id = $1 AND answer_id = $2",
+        context.team_id,
         uuid.UUID(answer_id),
         json.dumps({"accepted": True, "code": None, "message": None}),
     )
     await delivery.run_once(datetime.now(UTC))
     answer = await client.app[KEY_DB].pool.fetchrow(
-        "SELECT state, result_code FROM enterprise_task_answers WHERE id = $1",
+        "SELECT state, result_code FROM team_task_answers WHERE id = $1",
         uuid.UUID(answer_id),
     )
-    task = await delivery.get_task(str(context.enterprise_id), str(task_id))
+    task = await delivery.get_task(str(context.team_id), str(task_id))
     assert answer is not None and tuple(answer) == ("accepted", None)
     assert task is not None and task["state"] == "running"
     assert managed.answer_attempts == 2
 
     assert (
         await delivery.request_cancel(
-            enterprise_id=str(context.enterprise_id),
+            team_id=str(context.team_id),
             task_id=str(task_id),
             reason="user_cancelled",
             now=datetime.now(UTC),
@@ -1232,7 +1224,7 @@ async def test_delivery_persists_cancel_and_answer_results(client: TestClient) -
     )
     generation = uuid.uuid4()
     await client.app[KEY_DB].pool.execute(
-        "UPDATE enterprise_agent_sessions"
+        "UPDATE team_agent_sessions"
         " SET checkpoint_generation = $2, checkpoint_manifest_sha256 = $3 WHERE id = $1",
         session_id,
         generation,
@@ -1247,7 +1239,7 @@ async def test_delivery_persists_cancel_and_answer_results(client: TestClient) -
         }
     )
     await delivery.run_once(datetime.now(UTC))
-    cancelled = await delivery.get_task(str(context.enterprise_id), str(task_id))
+    cancelled = await delivery.get_task(str(context.team_id), str(task_id))
     assert cancelled is not None
     assert (cancelled["state"], cancelled["admitted"]) == ("cancelled", False)
 
@@ -1258,13 +1250,13 @@ async def test_cancel_before_put_persists_private_cancel_record(client: TestClie
     session_id = await _create_session(client, context)
     await _set_valid_session_secret(client, context, session_id)
     task_id, _ = await _enqueue(
-        client.app[KEY_ENTERPRISE_SCHEDULER],
+        client.app[KEY_TEAM_SCHEDULER],
         context,
         session_id,
         deadline_at=datetime.now(UTC) + timedelta(hours=1),
     )
-    await client.app[KEY_ENTERPRISE_SCHEDULER].reserve_ready_turns(
-        str(context.enterprise_id), datetime.now(UTC)
+    await client.app[KEY_TEAM_SCHEDULER].reserve_ready_turns(
+        str(context.team_id), datetime.now(UTC)
     )
     managed = _ManagedClient()
     delivery = await _delivery(client, managed)
@@ -1272,7 +1264,7 @@ async def test_cancel_before_put_persists_private_cancel_record(client: TestClie
     assert len(claims) == 1
     assert (
         await delivery.request_cancel(
-            enterprise_id=str(context.enterprise_id),
+            team_id=str(context.team_id),
             task_id=str(task_id),
             reason="user_cancelled",
             now=datetime.now(UTC),
@@ -1280,7 +1272,7 @@ async def test_cancel_before_put_persists_private_cancel_record(client: TestClie
         == "cancelling"
     )
     await delivery._deliver_claim(claims[0])
-    task = await delivery.get_task(str(context.enterprise_id), str(task_id))
+    task = await delivery.get_task(str(context.team_id), str(task_id))
     assert task is not None
     assert (task["state"], task["admitted"], task["ever_spawned"]) == (
         "cancelled",
@@ -1302,14 +1294,14 @@ async def test_runtime_observations_do_not_wait_for_an_unreachable_task(
     task_ids = []
     for session_id in session_ids:
         task_id, _ = await _enqueue(
-            client.app[KEY_ENTERPRISE_SCHEDULER],
+            client.app[KEY_TEAM_SCHEDULER],
             context,
             session_id,
             deadline_at=datetime.now(UTC) + timedelta(hours=1),
         )
         task_ids.append(task_id)
-    await client.app[KEY_ENTERPRISE_SCHEDULER].reserve_ready_turns(
-        str(context.enterprise_id), datetime.now(UTC)
+    await client.app[KEY_TEAM_SCHEDULER].reserve_ready_turns(
+        str(context.team_id), datetime.now(UTC)
     )
     managed = _ManagedClient()
     delivery = await _delivery(client, managed)
@@ -1319,12 +1311,12 @@ async def test_runtime_observations_do_not_wait_for_an_unreachable_task(
     managed.blocked_operation_id = blocked_id
     managed.fast_operation_id = fast_id
     await client.app[KEY_DB].pool.execute(
-        "UPDATE enterprise_agent_tasks SET observed_at = $2 WHERE id = $1",
+        "UPDATE team_agent_tasks SET observed_at = $2 WHERE id = $1",
         uuid.UUID(blocked_id),
         datetime(2000, 1, 1, tzinfo=UTC),
     )
     await client.app[KEY_DB].pool.execute(
-        "UPDATE enterprise_agent_tasks SET observed_at = $2 WHERE id = $1",
+        "UPDATE team_agent_tasks SET observed_at = $2 WHERE id = $1",
         uuid.UUID(fast_id),
         datetime(2001, 1, 1, tzinfo=UTC),
     )
@@ -1343,13 +1335,13 @@ async def test_older_runtime_observation_cannot_clear_waiting_input(client: Test
     session_id = await _create_session(client, context)
     await _set_valid_session_secret(client, context, session_id)
     task_id, _ = await _enqueue(
-        client.app[KEY_ENTERPRISE_SCHEDULER],
+        client.app[KEY_TEAM_SCHEDULER],
         context,
         session_id,
         deadline_at=datetime.now(UTC) + timedelta(hours=1),
     )
-    await client.app[KEY_ENTERPRISE_SCHEDULER].reserve_ready_turns(
-        str(context.enterprise_id), datetime.now(UTC)
+    await client.app[KEY_TEAM_SCHEDULER].reserve_ready_turns(
+        str(context.team_id), datetime.now(UTC)
     )
     managed = _ManagedClient()
     delivery = await _delivery(client, managed)
@@ -1387,7 +1379,7 @@ async def test_older_runtime_observation_cannot_clear_waiting_input(client: Test
         }
     )
     await delivery.run_once(datetime.now(UTC))
-    task = await delivery.get_task(str(context.enterprise_id), str(task_id))
+    task = await delivery.get_task(str(context.team_id), str(task_id))
     assert task is not None
     assert task["state"] == "waiting_input"
     stored_waiting = json.loads(task["waiting"])

@@ -1,4 +1,4 @@
-"""Public enterprise session and task persistence operations."""
+"""Public team session and task persistence operations."""
 
 from __future__ import annotations
 
@@ -11,11 +11,11 @@ from typing import Literal
 import asyncpg
 
 from conductor_service.db import Database
-from conductor_service.enterprise_delivery import EnterpriseDelivery
-from conductor_service.enterprise_scheduler import EnterpriseScheduler, SessionStateUnavailableError
-from conductor_service.enterprise_store import (
-    EnterpriseStore,
+from conductor_service.team_delivery import TeamDelivery
+from conductor_service.team_scheduler import SessionStateUnavailableError, TeamScheduler
+from conductor_service.team_store import (
     RequestResourceIds,
+    TeamStore,
     canonical_request_hash,
 )
 
@@ -35,7 +35,7 @@ TASK_STATES = frozenset(
 _OBSERVATION_MAX_AGE = timedelta(seconds=10)
 
 
-class EnterpriseTaskError(Exception):
+class TeamTaskError(Exception):
     """A public task request cannot be accepted."""
 
     def __init__(self, status: int, code: str, message: str, *, retry_after: int | None = None):
@@ -52,15 +52,15 @@ class TaskView:
     queue_reason: str | None
 
 
-class EnterpriseTasks:
-    """Create and query public enterprise sessions and tasks."""
+class TeamTasks:
+    """Create and query public team sessions and tasks."""
 
     def __init__(
         self,
         database: Database,
-        store: EnterpriseStore,
-        scheduler: EnterpriseScheduler,
-        delivery: EnterpriseDelivery,
+        store: TeamStore,
+        scheduler: TeamScheduler,
+        delivery: TeamDelivery,
         max_queued_tasks: int,
     ) -> None:
         self._db = database
@@ -72,7 +72,7 @@ class EnterpriseTasks:
     async def create_session(
         self,
         *,
-        enterprise_id: str,
+        team_id: str,
         created_by_kind: Literal["user", "iam"],
         created_by_id: str,
         endpoint_id: str,
@@ -93,41 +93,41 @@ class EnterpriseTasks:
         task_id = str(uuid.uuid4())
 
         async def create(connection: asyncpg.Connection) -> RequestResourceIds:
-            enterprise_uuid = uuid.UUID(enterprise_id)
-            await EnterpriseScheduler._lock_enterprise(connection, enterprise_uuid)
+            team_uuid = uuid.UUID(team_id)
+            await TeamScheduler._lock_team(connection, team_uuid)
             endpoint = await connection.fetchrow(
                 "SELECT id, revision, provider, auth_mode, protocol, base_url, models,"
-                " encrypted_api_key, enabled FROM enterprise_llm_endpoints"
-                " WHERE enterprise_id = $1 AND id = $2 FOR SHARE",
-                enterprise_uuid,
+                " encrypted_api_key, enabled FROM team_llm_endpoints"
+                " WHERE team_id = $1 AND id = $2 FOR SHARE",
+                team_uuid,
                 uuid.UUID(endpoint_id),
             )
             if endpoint is None:
-                raise EnterpriseTaskError(404, "not_found", "LLM endpoint not found")
+                raise TeamTaskError(404, "not_found", "LLM endpoint not found")
             if not endpoint["enabled"]:
-                raise EnterpriseTaskError(409, "endpoint_disabled", "LLM endpoint is disabled")
+                raise TeamTaskError(409, "endpoint_disabled", "LLM endpoint is disabled")
             if model not in endpoint["models"]:
-                raise EnterpriseTaskError(
+                raise TeamTaskError(
                     400, "invalid_request", "model is not available from the LLM endpoint"
                 )
             cluster = await connection.fetchrow(
-                "SELECT c.id, i.provider_versions FROM enterprise_runtime_clusters c"
-                " JOIN enterprise_images i ON i.id = c.image_id"
-                " WHERE c.enterprise_id = $1 FOR SHARE OF c, i",
-                enterprise_uuid,
+                "SELECT c.id, i.provider_versions FROM team_runtime_clusters c"
+                " JOIN team_images i ON i.id = c.image_id"
+                " WHERE c.team_id = $1 FOR SHARE OF c, i",
+                team_uuid,
             )
             if cluster is None:
-                raise EnterpriseTaskError(
+                raise TeamTaskError(
                     409, "runtime_cluster_required", "runtime cluster has not been created"
                 )
             provider_versions = _json_object(cluster["provider_versions"])
             if endpoint["provider"] not in provider_versions:
-                raise EnterpriseTaskError(
+                raise TeamTaskError(
                     409,
                     "provider_unavailable",
                     "runtime image does not provide the selected LLM provider",
                 )
-            await self._require_queue_capacity(connection, enterprise_uuid)
+            await self._require_queue_capacity(connection, team_uuid)
             snapshot = {
                 "endpoint_id": str(endpoint["id"]),
                 "revision": int(endpoint["revision"]),
@@ -138,12 +138,12 @@ class EnterpriseTasks:
                 "model": model,
             }
             await connection.execute(
-                "INSERT INTO enterprise_agent_sessions("
-                " enterprise_id, id, cluster_id, provider, model, endpoint_id,"
+                "INSERT INTO team_agent_sessions("
+                " team_id, id, cluster_id, provider, model, endpoint_id,"
                 " endpoint_revision, endpoint_snapshot, encrypted_api_key, workspace,"
                 " created_at, updated_at)"
                 " VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)",
-                enterprise_uuid,
+                team_uuid,
                 uuid.UUID(session_id),
                 cluster["id"],
                 endpoint["provider"],
@@ -157,7 +157,7 @@ class EnterpriseTasks:
             )
             queued = await self._scheduler.enqueue_task_on(
                 connection,
-                enterprise_id=enterprise_id,
+                team_id=team_id,
                 session_id=session_id,
                 task_id=task_id,
                 created_by_kind=created_by_kind,
@@ -171,7 +171,7 @@ class EnterpriseTasks:
             return RequestResourceIds(session_id=session_id, task_id=task_id)
 
         result = await self._store.execute_idempotent_request(
-            enterprise_id=enterprise_id,
+            team_id=team_id,
             operation="create_session",
             parent_id="",
             key=request_key,
@@ -179,21 +179,21 @@ class EnterpriseTasks:
             create_resource=create,
         )
         if result.status == "conflict":
-            raise EnterpriseTaskError(
+            raise TeamTaskError(
                 409,
                 "idempotency_conflict",
                 "Idempotency-Key was already used for a different request",
             )
         assert result.session_id is not None and result.task_id is not None
-        session = await self.get_session(enterprise_id, result.session_id)
-        task = await self.get_task(enterprise_id, result.task_id, now)
+        session = await self.get_session(team_id, result.session_id)
+        task = await self.get_task(team_id, result.task_id, now)
         assert session is not None and task is not None
         return result.status, session, task
 
     async def create_task(
         self,
         *,
-        enterprise_id: str,
+        team_id: str,
         session_id: str,
         created_by_kind: Literal["user", "iam"],
         created_by_id: str,
@@ -205,21 +205,20 @@ class EnterpriseTasks:
         task_id = str(uuid.uuid4())
 
         async def create(connection: asyncpg.Connection) -> RequestResourceIds:
-            enterprise_uuid = uuid.UUID(enterprise_id)
-            await EnterpriseScheduler._lock_enterprise(connection, enterprise_uuid)
+            team_uuid = uuid.UUID(team_id)
+            await TeamScheduler._lock_team(connection, team_uuid)
             exists = await connection.fetchval(
-                "SELECT EXISTS(SELECT 1 FROM enterprise_agent_sessions"
-                " WHERE enterprise_id = $1 AND id = $2)",
-                enterprise_uuid,
+                "SELECT EXISTS(SELECT 1 FROM team_agent_sessions WHERE team_id = $1 AND id = $2)",
+                team_uuid,
                 uuid.UUID(session_id),
             )
             if not exists:
-                raise EnterpriseTaskError(404, "not_found", "session not found")
-            await self._require_queue_capacity(connection, enterprise_uuid)
+                raise TeamTaskError(404, "not_found", "session not found")
+            await self._require_queue_capacity(connection, team_uuid)
             try:
                 queued = await self._scheduler.enqueue_task_on(
                     connection,
-                    enterprise_id=enterprise_id,
+                    team_id=team_id,
                     session_id=session_id,
                     task_id=task_id,
                     created_by_kind=created_by_kind,
@@ -230,13 +229,13 @@ class EnterpriseTasks:
                     now=now,
                 )
             except SessionStateUnavailableError as exc:
-                raise EnterpriseTaskError(409, exc.code, str(exc)) from exc
+                raise TeamTaskError(409, exc.code, str(exc)) from exc
             if queued is None:
-                raise EnterpriseTaskError(404, "not_found", "session not found")
+                raise TeamTaskError(404, "not_found", "session not found")
             return RequestResourceIds(task_id=task_id)
 
         result = await self._store.execute_idempotent_request(
-            enterprise_id=enterprise_id,
+            team_id=team_id,
             operation="create_task",
             parent_id=session_id,
             key=request_key,
@@ -244,20 +243,20 @@ class EnterpriseTasks:
             create_resource=create,
         )
         if result.status == "conflict":
-            raise EnterpriseTaskError(
+            raise TeamTaskError(
                 409,
                 "idempotency_conflict",
                 "Idempotency-Key was already used for a different request",
             )
         assert result.task_id is not None
-        view = await self.get_task(enterprise_id, result.task_id, now)
+        view = await self.get_task(team_id, result.task_id, now)
         assert view is not None
         return result.status, view
 
     async def create_answer(
         self,
         *,
-        enterprise_id: str,
+        team_id: str,
         task_id: str,
         waiting_revision: str,
         answer: dict[str, object],
@@ -270,7 +269,7 @@ class EnterpriseTasks:
 
         async def create(connection: asyncpg.Connection) -> RequestResourceIds:
             result = await self._delivery.enqueue_answer(
-                enterprise_id=enterprise_id,
+                team_id=team_id,
                 task_id=task_id,
                 answer_id=answer_id,
                 waiting_revision=waiting_revision,
@@ -280,13 +279,13 @@ class EnterpriseTasks:
                 connection=connection,
             )
             if result == "not_found":
-                raise EnterpriseTaskError(404, "not_found", "task not found")
+                raise TeamTaskError(404, "not_found", "task not found")
             if result == "not_waiting":
-                raise EnterpriseTaskError(409, "not_waiting", "task is not waiting for this answer")
+                raise TeamTaskError(409, "not_waiting", "task is not waiting for this answer")
             return RequestResourceIds(task_id=task_id, answer_id=answer_id)
 
         result = await self._store.execute_idempotent_request(
-            enterprise_id=enterprise_id,
+            team_id=team_id,
             operation="answer_task",
             parent_id=task_id,
             key=request_key,
@@ -294,71 +293,71 @@ class EnterpriseTasks:
             create_resource=create,
         )
         if result.status == "conflict":
-            raise EnterpriseTaskError(
+            raise TeamTaskError(
                 409,
                 "idempotency_conflict",
                 "Idempotency-Key was already used for a different request",
             )
-        view = await self.get_task(enterprise_id, task_id, now)
+        view = await self.get_task(team_id, task_id, now)
         if view is None:
-            raise EnterpriseTaskError(404, "not_found", "task not found")
+            raise TeamTaskError(404, "not_found", "task not found")
         return result.status, view
 
-    async def cancel_task(self, enterprise_id: str, task_id: str, now: datetime) -> TaskView:
+    async def cancel_task(self, team_id: str, task_id: str, now: datetime) -> TaskView:
         state = await self._delivery.request_cancel(
-            enterprise_id=enterprise_id,
+            team_id=team_id,
             task_id=task_id,
             reason="user_cancelled",
             now=now,
         )
         if state is None:
-            raise EnterpriseTaskError(404, "not_found", "task not found")
-        view = await self.get_task(enterprise_id, task_id, now)
+            raise TeamTaskError(404, "not_found", "task not found")
+        view = await self.get_task(team_id, task_id, now)
         assert view is not None
         return view
 
-    async def get_session(self, enterprise_id: str, session_id: str) -> asyncpg.Record | None:
+    async def get_session(self, team_id: str, session_id: str) -> asyncpg.Record | None:
         return await self._db.pool.fetchrow(
-            "SELECT s.*, (SELECT COUNT(*) FROM enterprise_agent_tasks t"
-            " WHERE t.enterprise_id = s.enterprise_id AND t.session_id = s.id"
+            "SELECT s.*, (SELECT COUNT(*) FROM team_agent_tasks t"
+            " WHERE t.team_id = s.team_id AND t.session_id = s.id"
             "   AND t.state = 'queued') AS queued_tasks"
-            " FROM enterprise_agent_sessions s WHERE s.enterprise_id = $1 AND s.id = $2",
-            uuid.UUID(enterprise_id),
+            " FROM team_agent_sessions s WHERE s.team_id = $1 AND s.id = $2",
+            uuid.UUID(team_id),
             uuid.UUID(session_id),
         )
 
     async def list_sessions(
-        self, enterprise_id: str, limit: int, offset: int
+        self, team_id: str, limit: int, offset: int
     ) -> tuple[list[asyncpg.Record], int]:
-        enterprise_uuid = uuid.UUID(enterprise_id)
+        team_uuid = uuid.UUID(team_id)
         rows = await self._db.pool.fetch(
-            "SELECT s.*, (SELECT COUNT(*) FROM enterprise_agent_tasks t"
-            " WHERE t.enterprise_id = s.enterprise_id AND t.session_id = s.id"
+            "SELECT s.*, (SELECT COUNT(*) FROM team_agent_tasks t"
+            " WHERE t.team_id = s.team_id AND t.session_id = s.id"
             "   AND t.state = 'queued') AS queued_tasks"
-            " FROM enterprise_agent_sessions s WHERE s.enterprise_id = $1"
+            " FROM team_agent_sessions s WHERE s.team_id = $1"
             " ORDER BY s.created_at DESC, s.id DESC LIMIT $2 OFFSET $3",
-            enterprise_uuid,
+            team_uuid,
             limit,
             offset,
         )
         total = await self._db.pool.fetchval(
-            "SELECT COUNT(*) FROM enterprise_agent_sessions WHERE enterprise_id = $1",
-            enterprise_uuid,
+            "SELECT COUNT(*) FROM team_agent_sessions WHERE team_id = $1",
+            team_uuid,
         )
         return list(rows), int(total)
 
-    async def get_task(self, enterprise_id: str, task_id: str, now: datetime) -> TaskView | None:
+    async def get_task(self, team_id: str, task_id: str, now: datetime) -> TaskView | None:
         rows = await self._task_rows(
-            enterprise_id, task_id=task_id, session_id=None, state=None, limit=1, offset=0
+            team_id, task_id=task_id, session_id=None, state=None, limit=1, offset=0
         )
         if not rows:
             return None
-        reasons = await self._queue_reasons(enterprise_id, rows, now)
+        reasons = await self._queue_reasons(team_id, rows, now)
         return TaskView(rows[0], reasons.get(rows[0]["id"]))
 
     async def list_tasks(
         self,
-        enterprise_id: str,
+        team_id: str,
         *,
         session_id: str | None,
         state: str | None,
@@ -368,7 +367,7 @@ class EnterpriseTasks:
         now: datetime,
     ) -> tuple[list[TaskView], int]:
         rows = await self._task_rows(
-            enterprise_id,
+            team_id,
             task_id=None,
             session_id=session_id,
             state=state,
@@ -376,22 +375,22 @@ class EnterpriseTasks:
             offset=offset,
             session_order=session_order,
         )
-        enterprise_uuid = uuid.UUID(enterprise_id)
+        team_uuid = uuid.UUID(team_id)
         session_uuid = uuid.UUID(session_id) if session_id else None
         total = await self._db.pool.fetchval(
-            "SELECT COUNT(*) FROM enterprise_agent_tasks"
-            " WHERE enterprise_id = $1 AND ($2::uuid IS NULL OR session_id = $2)"
+            "SELECT COUNT(*) FROM team_agent_tasks"
+            " WHERE team_id = $1 AND ($2::uuid IS NULL OR session_id = $2)"
             "   AND ($3::text IS NULL OR state = $3)",
-            enterprise_uuid,
+            team_uuid,
             session_uuid,
             state,
         )
-        reasons = await self._queue_reasons(enterprise_id, rows, now)
+        reasons = await self._queue_reasons(team_id, rows, now)
         return [TaskView(row, reasons.get(row["id"])) for row in rows], int(total)
 
     async def _task_rows(
         self,
-        enterprise_id: str,
+        team_id: str,
         *,
         task_id: str | None,
         session_id: str | None,
@@ -404,20 +403,20 @@ class EnterpriseTasks:
         rows = await self._db.pool.fetch(
             "SELECT t.*, s.active_task_id AS session_active_task_id,"
             " s.blocked_reason AS session_blocked_reason, s.home_instance_id, s.cluster_id,"
-            " EXISTS(SELECT 1 FROM enterprise_agent_tasks earlier"
-            "   WHERE earlier.enterprise_id = t.enterprise_id"
+            " EXISTS(SELECT 1 FROM team_agent_tasks earlier"
+            "   WHERE earlier.team_id = t.team_id"
             "     AND earlier.session_id = t.session_id"
             "     AND earlier.session_seq < t.session_seq"
             "     AND earlier.state NOT IN ('completed','failed','cancelled','timed_out','incomplete'))"
             "   AS earlier_nonterminal"
-            " FROM enterprise_agent_tasks t"
-            " JOIN enterprise_agent_sessions s"
-            "   ON s.enterprise_id = t.enterprise_id AND s.id = t.session_id"
-            " WHERE t.enterprise_id = $1 AND ($2::uuid IS NULL OR t.id = $2)"
+            " FROM team_agent_tasks t"
+            " JOIN team_agent_sessions s"
+            "   ON s.team_id = t.team_id AND s.id = t.session_id"
+            " WHERE t.team_id = $1 AND ($2::uuid IS NULL OR t.id = $2)"
             "   AND ($3::uuid IS NULL OR t.session_id = $3)"
             "   AND ($4::text IS NULL OR t.state = $4)"
             f" ORDER BY {order} LIMIT $5 OFFSET $6",
-            uuid.UUID(enterprise_id),
+            uuid.UUID(team_id),
             uuid.UUID(task_id) if task_id else None,
             uuid.UUID(session_id) if session_id else None,
             state,
@@ -427,7 +426,7 @@ class EnterpriseTasks:
         return list(rows)
 
     async def _queue_reasons(
-        self, enterprise_id: str, rows: list[asyncpg.Record], now: datetime
+        self, team_id: str, rows: list[asyncpg.Record], now: datetime
     ) -> dict[uuid.UUID, str | None]:
         if not any(row["state"] == "queued" for row in rows):
             return {}
@@ -435,20 +434,20 @@ class EnterpriseTasks:
         instances = await self._db.pool.fetch(
             "SELECT i.id, i.cluster_id, i.admission_state, i.state, i.observed_at,"
             " c.state AS cluster_state, c.max_baton_processes,"
-            " (SELECT COUNT(*) FROM enterprise_agent_tasks t"
-            "   WHERE t.enterprise_id = i.enterprise_id AND t.instance_id = i.id"
+            " (SELECT COUNT(*) FROM team_agent_tasks t"
+            "   WHERE t.team_id = i.team_id AND t.instance_id = i.id"
             "     AND t.admitted) AS admitted_turns"
-            " FROM enterprise_runtime_instances i"
-            " JOIN enterprise_runtime_clusters c"
-            "   ON c.enterprise_id = i.enterprise_id AND c.id = i.cluster_id"
-            " WHERE i.enterprise_id = $1 AND i.cluster_id = ANY($2::uuid[])",
-            uuid.UUID(enterprise_id),
+            " FROM team_runtime_instances i"
+            " JOIN team_runtime_clusters c"
+            "   ON c.team_id = i.team_id AND c.id = i.cluster_id"
+            " WHERE i.team_id = $1 AND i.cluster_id = ANY($2::uuid[])",
+            uuid.UUID(team_id),
             cluster_ids,
         )
         clusters = await self._db.pool.fetch(
-            "SELECT id, state FROM enterprise_runtime_clusters"
-            " WHERE enterprise_id = $1 AND id = ANY($2::uuid[])",
-            uuid.UUID(enterprise_id),
+            "SELECT id, state FROM team_runtime_clusters"
+            " WHERE team_id = $1 AND id = ANY($2::uuid[])",
+            uuid.UUID(team_id),
             cluster_ids,
         )
         cluster_states = {row["id"]: row["state"] for row in clusters}
@@ -495,18 +494,17 @@ class EnterpriseTasks:
         return reasons
 
     async def _require_queue_capacity(
-        self, connection: asyncpg.Connection, enterprise_id: uuid.UUID
+        self, connection: asyncpg.Connection, team_id: uuid.UUID
     ) -> None:
         count = await connection.fetchval(
-            "SELECT COUNT(*) FROM enterprise_agent_tasks"
-            " WHERE enterprise_id = $1 AND state = 'queued'",
-            enterprise_id,
+            "SELECT COUNT(*) FROM team_agent_tasks WHERE team_id = $1 AND state = 'queued'",
+            team_id,
         )
         if int(count) >= self._max_queued_tasks:
-            raise EnterpriseTaskError(
+            raise TeamTaskError(
                 429,
                 "queue_full",
-                "enterprise task queue is full",
+                "team task queue is full",
                 retry_after=1,
             )
 

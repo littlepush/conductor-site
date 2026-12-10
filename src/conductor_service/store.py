@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import hmac
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Literal
 
 import asyncpg
@@ -76,23 +78,54 @@ class Store:
         ):
             yield connection
 
+    async def _ensure_team_membership(self, transaction: asyncpg.Connection, user_id: str) -> None:
+        """Create one default Team when the locked user has no membership."""
+        locked_user = await transaction.fetchval(
+            "SELECT id FROM users WHERE id = $1 FOR UPDATE", user_id
+        )
+        if locked_user is None:
+            raise ValueError("user does not exist")
+        has_membership = await transaction.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM team_memberships WHERE user_id = $1)", user_id
+        )
+        if has_membership:
+            return
+        team_id = uuid.uuid4()
+        created_at = datetime.now(UTC)
+        await transaction.execute(
+            "INSERT INTO teams(id, name, created_at) VALUES ($1, 'user_default_team', $2)",
+            team_id,
+            created_at,
+        )
+        await transaction.execute(
+            "INSERT INTO team_memberships(team_id, user_id, role, created_at)"
+            " VALUES ($1, $2, 'owner', $3)",
+            team_id,
+            user_id,
+            created_at,
+        )
+
     # ---- users ----
 
     async def create_user(
         self, user_id: str, email: str, password_salt: bytes, password_hash: bytes, created_at: str
     ) -> bool:
         """Insert an account; return False when the normalized email already exists."""
-        inserted_id = await self._db.pool.fetchval(
-            "INSERT INTO users(id, email, password_salt, password_hash, created_at)"
-            " VALUES ($1, $2, $3, $4, $5)"
-            " ON CONFLICT(email) DO NOTHING RETURNING id",
-            user_id,
-            email,
-            password_salt,
-            password_hash,
-            created_at,
-        )
-        return inserted_id is not None
+        async with self._transaction() as transaction:
+            inserted_id = await transaction.fetchval(
+                "INSERT INTO users(id, email, password_salt, password_hash, created_at)"
+                " VALUES ($1, $2, $3, $4, $5)"
+                " ON CONFLICT(email) DO NOTHING RETURNING id",
+                user_id,
+                email,
+                password_salt,
+                password_hash,
+                created_at,
+            )
+            if inserted_id is None:
+                return False
+            await self._ensure_team_membership(transaction, user_id)
+            return True
 
     async def get_user_by_email(self, email: str) -> asyncpg.Record | None:
         """Return the account row for a normalized email."""
@@ -140,6 +173,7 @@ class Store:
                 subject,
             )
             if identity_user is not None:
+                await self._ensure_team_membership(transaction, identity_user["id"])
                 return ExternalAccountResult(
                     status="existing",
                     user_id=identity_user["id"],
@@ -165,6 +199,7 @@ class Store:
                 user_id,
                 created_at,
             )
+            await self._ensure_team_membership(transaction, user_id)
             return ExternalAccountResult(status="created", user_id=user_id, email=email)
 
     # ---- external login requests ----
@@ -268,6 +303,7 @@ class Store:
     ) -> None:
         """Store one App login code after deleting expired codes."""
         async with self._transaction() as transaction:
+            await self._ensure_team_membership(transaction, user_id)
             await transaction.execute("DELETE FROM app_login_codes WHERE expires_at <= $1", now)
             await transaction.execute(
                 "INSERT INTO app_login_codes(code_hash, user_id, code_challenge, expires_at)"
@@ -303,6 +339,7 @@ class Store:
             )
             if user is None:
                 return None
+            await self._ensure_team_membership(transaction, user["id"])
             await transaction.execute("DELETE FROM app_tokens WHERE expires_at <= $1", now)
             await transaction.execute(
                 "INSERT INTO app_tokens(token_hash, user_id, created_at, expires_at)"
@@ -321,6 +358,7 @@ class Store:
     ) -> None:
         """Mint a browser session and delete expired sessions atomically."""
         async with self._transaction() as transaction:
+            await self._ensure_team_membership(transaction, user_id)
             await transaction.execute("DELETE FROM web_sessions WHERE expires_at <= $1", created_at)
             await transaction.execute(
                 "INSERT INTO web_sessions(id_hash, user_id, created_at, expires_at)"
@@ -352,6 +390,7 @@ class Store:
     ) -> None:
         """Mint an app token and delete expired tokens atomically."""
         async with self._transaction() as transaction:
+            await self._ensure_team_membership(transaction, user_id)
             await transaction.execute("DELETE FROM app_tokens WHERE expires_at <= $1", created_at)
             await transaction.execute(
                 "INSERT INTO app_tokens(token_hash, user_id, created_at, expires_at)"
@@ -474,6 +513,7 @@ class Store:
             )
             if user is None:
                 return None
+            await self._ensure_team_membership(transaction, user["id"])
             await transaction.execute("DELETE FROM app_tokens WHERE expires_at <= $1", now)
             await transaction.execute(
                 "INSERT INTO app_tokens(token_hash, user_id, created_at, expires_at)"

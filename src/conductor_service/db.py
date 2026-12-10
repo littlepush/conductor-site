@@ -3,7 +3,7 @@
 The service uses one asyncpg pool per process. Startup takes a PostgreSQL
 transaction advisory lock before it examines the public schema, so concurrent
 processes either create the complete schema once or observe the committed
-result. This service uses schema version 5 and intentionally has no
+result. This service uses schema version 6 and intentionally has no
 SQLite migration, backup, or restore path.
 
 Usage example:
@@ -21,9 +21,9 @@ from pathlib import Path
 
 import asyncpg
 
-SCHEMA_VERSION = "5"
+SCHEMA_VERSION = "6"
 SCHEMA_LOCK_KEY = 842001
-_ENTERPRISE_SCHEMA_RESOURCE = "enterprise_foundation.sql"
+_TEAM_SCHEMA_RESOURCE = "team_foundation.sql"
 _RUNTIME_CONFIG_SCHEMA_RESOURCE = "runtime_image_config.sql"
 
 TABLE_NAMES = frozenset(
@@ -40,23 +40,24 @@ TABLE_NAMES = frozenset(
         "external_login_requests",
         "app_login_codes",
         "client_tokens",
-        "enterprises",
-        "enterprise_iam_accounts",
-        "enterprise_iam_credentials",
-        "enterprise_llm_endpoints",
-        "enterprise_image_uploads",
-        "enterprise_images",
-        "enterprise_volumes",
-        "enterprise_runtime_clusters",
-        "enterprise_runtime_instances",
-        "enterprise_agent_sessions",
-        "enterprise_agent_tasks",
-        "enterprise_request_keys",
-        "enterprise_task_answers",
-        "enterprise_scale_operations",
+        "teams",
+        "team_memberships",
+        "team_iam_accounts",
+        "team_iam_credentials",
+        "team_llm_endpoints",
+        "team_image_uploads",
+        "team_images",
+        "team_volumes",
+        "team_runtime_clusters",
+        "team_runtime_instances",
+        "team_agent_sessions",
+        "team_agent_tasks",
+        "team_request_keys",
+        "team_task_answers",
+        "team_scale_operations",
         "site_config",
         "site_admin_tokens",
-        "enterprise_upgrade_operations",
+        "team_upgrade_operations",
     }
 )
 
@@ -76,11 +77,11 @@ def _load_change_schema(resource: str, change_name: str, marker: str) -> str:
     return schema
 
 
-def _load_enterprise_schema() -> str:
+def _load_team_schema() -> str:
     """Load the version-4 schema shared with the release migration."""
     return _load_change_schema(
-        _ENTERPRISE_SCHEMA_RESOURCE,
-        "20261208_0004_enterprise_foundation.sql",
+        _TEAM_SCHEMA_RESOURCE,
+        "20261208_0004_team_foundation.sql",
         "UPDATE meta SET value = '4' WHERE key = 'schema_version' AND value = '3';",
     )
 
@@ -229,14 +230,14 @@ _SCHEMA_STATEMENTS = (
     )
     """,
     "CREATE INDEX idx_app_login_codes_expires ON app_login_codes(expires_at)",
-    _load_enterprise_schema(),
+    _load_team_schema(),
     _load_runtime_image_config_schema(),
-    "INSERT INTO meta(key, value) VALUES ('schema_version', '5')",
+    "INSERT INTO meta(key, value) VALUES ('schema_version', '6')",
 )
 
 
 class DatabaseSchemaError(RuntimeError):
-    """The public schema is not empty and does not match schema version 5."""
+    """The public schema is not empty and does not match schema version 6."""
 
 
 async def _setup_connection(connection: asyncpg.Connection) -> None:
@@ -270,11 +271,11 @@ class Database:
         )
 
     async def init_schema(self) -> None:
-        """Create schema version 5 in an empty public schema or verify an existing one.
+        """Create schema version 6 in an empty public schema or verify an existing one.
 
         Any object using one of the expected table names makes this an existing
         schema. Existing schemas must contain every name as ordinary tables
-        and must record version 5. The advisory lock and all checks or creates
+        and must record version 6. The advisory lock and all checks or creates
         share one READ COMMITTED transaction.
         """
         async with (

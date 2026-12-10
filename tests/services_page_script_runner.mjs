@@ -168,85 +168,98 @@ function accountCard(root, name) {
 
 function makePage(document) {
   const tags = {
-    "enterprise-select": "select",
-    "enterprise-refresh": "button",
-    "enterprise-iam-create-form": "form",
-    "enterprise-iam-create": "button",
-    "enterprise-iam-name": "input",
-    "enterprise-iam-create-permissions": "fieldset",
-    "enterprise-iam-refresh": "button",
-    "enterprise-iam-previous": "button",
-    "enterprise-iam-next": "button",
-    "enterprise-token-copy": "button",
-    "enterprise-token-dismiss": "button",
-    "enterprise-endpoint-select": "select",
-    "enterprise-model-select": "select",
-    "enterprise-session-select": "select",
-    "enterprise-session-form": "form",
-    "enterprise-followup-form": "form",
-    "enterprise-tasks-refresh": "button",
-    "enterprise-tasks-previous": "button",
-    "enterprise-tasks-next": "button",
-    "enterprise-first-task": "textarea",
-    "enterprise-followup-task": "textarea",
-    "enterprise-runtime-refresh": "button",
-    "enterprise-runtime-upgrade": "button",
+    "team-select": "select",
+    "team-refresh": "button",
+    "team-create-form": "form",
+    "team-create-name": "input",
+    "team-create": "button",
+    "team-rename-form": "form",
+    "team-rename-name": "input",
+    "team-rename": "button",
+    "team-iam-create-form": "form",
+    "team-iam-create": "button",
+    "team-iam-name": "input",
+    "team-iam-create-permissions": "fieldset",
+    "team-iam-refresh": "button",
+    "team-iam-previous": "button",
+    "team-iam-next": "button",
+    "team-token-copy": "button",
+    "team-token-dismiss": "button",
+    "team-endpoint-select": "select",
+    "team-model-select": "select",
+    "team-session-select": "select",
+    "team-session-form": "form",
+    "team-followup-form": "form",
+    "team-tasks-refresh": "button",
+    "team-tasks-previous": "button",
+    "team-tasks-next": "button",
+    "team-first-task": "textarea",
+    "team-followup-task": "textarea",
+    "team-runtime-refresh": "button",
+    "team-runtime-upgrade": "button",
   };
   const ids = [
-    "enterprise-select",
-    "enterprise-content",
-    "enterprise-loading",
-    "enterprise-empty",
-    "enterprise-error",
-    "enterprise-refresh",
-    "enterprise-iam-create-form",
-    "enterprise-iam-create",
-    "enterprise-iam-name",
-    "enterprise-iam-create-permissions",
-    "enterprise-iam-list",
-    "enterprise-iam-loading",
-    "enterprise-iam-empty",
-    "enterprise-iam-error",
-    "enterprise-iam-success",
-    "enterprise-iam-refresh",
-    "enterprise-iam-pagination",
-    "enterprise-iam-previous",
-    "enterprise-iam-next",
-    "enterprise-iam-page-status",
-    "enterprise-token",
-    "enterprise-token-value",
-    "enterprise-token-expiry",
-    "enterprise-token-copy",
-    "enterprise-token-dismiss",
-    "enterprise-endpoint-select",
-    "enterprise-model-select",
-    "enterprise-session-select",
-    "enterprise-task-forms",
-    "enterprise-task-list",
-    "enterprise-tasks-loading",
-    "enterprise-tasks-error",
-    "enterprise-task-pagination",
-    "enterprise-tasks-previous",
-    "enterprise-tasks-next",
-    "enterprise-task-page-status",
-    "enterprise-tasks-refresh",
-    "enterprise-session-form",
-    "enterprise-followup-form",
-    "enterprise-first-task",
-    "enterprise-followup-task",
-    "enterprise-runtime-loading",
-    "enterprise-runtime-empty",
-    "enterprise-runtime-summary",
-    "enterprise-runtime-image",
-    "enterprise-runtime-version",
-    "enterprise-runtime-state",
-    "enterprise-runtime-instances",
-    "enterprise-runtime-upgrade-panel",
-    "enterprise-runtime-upgrade-hint",
-    "enterprise-runtime-upgrade",
-    "enterprise-runtime-progress",
-    "enterprise-runtime-error",
-    "enterprise-runtime-refresh",
+    "team-select",
+    "team-content",
+    "team-loading",
+    "team-empty",
+    "team-error",
+    "team-refresh",
+    "team-create-form",
+    "team-create-name",
+    "team-create",
+    "team-rename-form",
+    "team-rename-name",
+    "team-rename",
+    "team-owner-controls",
+    "team-iam-create-form",
+    "team-iam-create",
+    "team-iam-name",
+    "team-iam-create-permissions",
+    "team-iam-list",
+    "team-iam-loading",
+    "team-iam-empty",
+    "team-iam-error",
+    "team-iam-success",
+    "team-iam-refresh",
+    "team-iam-pagination",
+    "team-iam-previous",
+    "team-iam-next",
+    "team-iam-page-status",
+    "team-token",
+    "team-token-value",
+    "team-token-expiry",
+    "team-token-copy",
+    "team-token-dismiss",
+    "team-endpoint-select",
+    "team-model-select",
+    "team-session-select",
+    "team-task-forms",
+    "team-task-list",
+    "team-tasks-loading",
+    "team-tasks-error",
+    "team-task-pagination",
+    "team-tasks-previous",
+    "team-tasks-next",
+    "team-task-page-status",
+    "team-tasks-refresh",
+    "team-session-form",
+    "team-followup-form",
+    "team-first-task",
+    "team-followup-task",
+    "team-runtime-loading",
+    "team-runtime-empty",
+    "team-runtime-summary",
+    "team-runtime-image",
+    "team-runtime-version",
+    "team-runtime-state",
+    "team-runtime-instances",
+    "team-runtime-upgrade-panel",
+    "team-runtime-upgrade-hint",
+    "team-runtime-upgrade",
+    "team-runtime-progress",
+    "team-runtime-error",
+    "team-runtime-refresh",
   ];
   for (const id of ids) document.register(id, tags[id] || "div");
   for (const permission of [
@@ -261,7 +274,7 @@ function makePage(document) {
     input.type = "checkbox";
     input.name = "permissions";
     input.value = permission;
-    document.getElementById("enterprise-iam-create-permissions").appendChild(input);
+    document.getElementById("team-iam-create-permissions").appendChild(input);
   }
 }
 
@@ -276,8 +289,8 @@ function lifecycleFetch(state, requests) {
   return async (path, options = {}) => {
     const method = options.method || "GET";
     requests.push({ path, method, body: options.body ? JSON.parse(options.body) : null });
-    if (path.endsWith("/enterprises?limit=100")) {
-      return response(200, { items: [{ id: "e1", name: "Example" }], total: 1 });
+    if (path.endsWith("/teams?limit=100")) {
+      return response(200, { items: [{ id: "e1", name: "Example", role: "owner" }], total: 1 });
     }
     const task = taskResponse(path);
     if (task) return task;
@@ -304,7 +317,7 @@ function lifecycleFetch(state, requests) {
       const payload = JSON.parse(options.body);
       state.accounts.unshift({
         id: "a2",
-        enterprise_id: "e1",
+        team_id: "e1",
         name: payload.name,
         permissions: payload.permissions,
         enabled: true,
@@ -364,7 +377,7 @@ async function run(scriptPath, mode) {
     accounts: [
       {
         id: "a1",
-        enterprise_id: "e1",
+        team_id: "e1",
         name: "Automation",
         permissions: ["tasks:create", "tasks:read"],
         enabled: true,
@@ -392,7 +405,7 @@ async function run(scriptPath, mode) {
       const number = String(index + 1).padStart(3, "0");
       return {
         id: `account-${number}`,
-        enterprise_id: "e1",
+        team_id: "e1",
         name: `Account ${number}`,
         permissions: ["tasks:read"],
         enabled: true,
@@ -410,15 +423,40 @@ async function run(scriptPath, mode) {
       };
     });
     fetchImpl = lifecycleFetch(state, requests);
+  } else if (mode === "team-management") {
+    scenario.teams = [{ id: "e1", name: "Default Team", role: "owner" }];
+    fetchImpl = async (path, options = {}) => {
+      const method = options.method || "GET";
+      const body = options.body ? JSON.parse(options.body) : null;
+      requests.push({ path, method, body });
+      if (method === "GET" && path.endsWith("/teams?limit=100")) {
+        return response(200, { items: scenario.teams.map((item) => ({ ...item })), total: scenario.teams.length });
+      }
+      if (method === "POST" && path.endsWith("/teams")) {
+        const created = { id: "e2", name: body.name, role: "owner" };
+        scenario.teams.unshift(created);
+        return response(201, created);
+      }
+      if (method === "PATCH" && path.endsWith("/teams/e2")) {
+        scenario.teams[0].name = body.name;
+        return response(200, { ...scenario.teams[0] });
+      }
+      const task = taskResponse(path);
+      if (task) return task;
+      if (method === "GET" && path.includes("/iam-accounts?limit=100&offset=0")) {
+        return response(200, { items: [], total: 0 });
+      }
+      throw new Error(`Unexpected request: ${method} ${path}`);
+    };
   } else if (mode === "stale-selection") {
     pendingAccounts = deferred();
     fetchImpl = async (path, options = {}) => {
       requests.push({ path, method: options.method || "GET" });
-      if (path.endsWith("/enterprises?limit=100")) {
+      if (path.endsWith("/teams?limit=100")) {
         return response(200, {
           items: [
-            { id: "e1", name: "First" },
-            { id: "e2", name: "Second" },
+            { id: "e1", name: "First", role: "owner" },
+            { id: "e2", name: "Second", role: "owner" },
           ],
           total: 2,
         });
@@ -437,19 +475,19 @@ async function run(scriptPath, mode) {
       }
       throw new Error(`Unexpected request: ${path}`);
     };
-  } else if (mode === "enterprise-refresh-switch") {
-    scenario.enterpriseListCalls = 0;
-    scenario.pendingEnterpriseRefresh = deferred();
+  } else if (mode === "team-refresh-switch") {
+    scenario.teamListCalls = 0;
+    scenario.pendingTeamRefresh = deferred();
     fetchImpl = async (path, options = {}) => {
       const method = options.method || "GET";
       requests.push({ path, method });
-      if (path.endsWith("/enterprises?limit=100")) {
-        scenario.enterpriseListCalls += 1;
-        if (scenario.enterpriseListCalls === 2) return scenario.pendingEnterpriseRefresh.promise;
+      if (path.endsWith("/teams?limit=100")) {
+        scenario.teamListCalls += 1;
+        if (scenario.teamListCalls === 2) return scenario.pendingTeamRefresh.promise;
         return response(200, {
           items: [
-            { id: "e1", name: "First" },
-            { id: "e2", name: "Second" },
+            { id: "e1", name: "First", role: "owner" },
+            { id: "e2", name: "Second", role: "owner" },
           ],
           total: 2,
         });
@@ -483,18 +521,18 @@ async function run(scriptPath, mode) {
             expires_at: "2027-01-09T10:00:00.000Z",
             revoked_at: null,
           },
-          token: "ei_second-enterprise-token",
+          token: "ei_second-team-token",
         });
       }
       throw new Error(`Unexpected request: ${method} ${path}`);
     };
-  } else if (mode === "same-enterprise-order") {
+  } else if (mode === "same-team-order") {
     scenario.pendingRefresh = deferred();
     scenario.accountListCalls = 0;
     fetchImpl = async (path, options = {}) => {
       requests.push({ path, method: options.method || "GET" });
-      if (path.endsWith("/enterprises?limit=100")) {
-        return response(200, { items: [{ id: "e1", name: "Example" }], total: 1 });
+      if (path.endsWith("/teams?limit=100")) {
+        return response(200, { items: [{ id: "e1", name: "Example", role: "owner" }], total: 1 });
       }
       const task = taskResponse(path);
       if (task) return task;
@@ -526,8 +564,8 @@ async function run(scriptPath, mode) {
     fetchImpl = async (path, options = {}) => {
       const method = options.method || "GET";
       requests.push({ path, method, body: options.body ? JSON.parse(options.body) : null });
-      if (path.endsWith("/enterprises?limit=100")) {
-        return response(200, { items: [{ id: "e1", name: "Example" }], total: 1 });
+      if (path.endsWith("/teams?limit=100")) {
+        return response(200, { items: [{ id: "e1", name: "Example", role: "owner" }], total: 1 });
       }
       const task = taskResponse(path);
       if (task) return task;
@@ -589,13 +627,13 @@ async function run(scriptPath, mode) {
   vm.runInContext(source, context, { filename: scriptPath });
 
   if (mode === "stale-selection") {
-    const initial = context.initEnterpriseTasks();
+    const initial = context.initTeamTasks();
     await waitFor(() =>
       requests.some((item) => item.path.endsWith("/e1/iam-accounts?limit=100&offset=0")),
     );
-    document.getElementById("enterprise-token").hidden = false;
-    document.getElementById("enterprise-token-value").textContent = "ei_old-enterprise-token";
-    const select = document.getElementById("enterprise-select");
+    document.getElementById("team-token").hidden = false;
+    document.getElementById("team-token-value").textContent = "ei_old-team-token";
+    const select = document.getElementById("team-select");
     select.value = "e2";
     await select.trigger("change");
     pendingAccounts.resolve(response(200, {
@@ -605,40 +643,54 @@ async function run(scriptPath, mode) {
     await initial;
     return {
       selected: select.value,
-      iamText: document.getElementById("enterprise-iam-list").innerText,
-      tokenHidden: document.getElementById("enterprise-token").hidden,
-      tokenValue: document.getElementById("enterprise-token-value").textContent,
+      iamText: document.getElementById("team-iam-list").innerText,
+      tokenHidden: document.getElementById("team-token").hidden,
+      tokenValue: document.getElementById("team-token-value").textContent,
     };
   }
 
-  if (mode === "enterprise-refresh-switch") {
-    await context.initEnterpriseTasks();
-    const refresh = document.getElementById("enterprise-refresh").trigger("click");
-    await waitFor(() => scenario.enterpriseListCalls === 2);
-    const select = document.getElementById("enterprise-select");
+  if (mode === "team-management") {
+    await context.initTeamTasks();
+    document.getElementById("team-create-name").value = "Project Team";
+    await document.getElementById("team-create-form").trigger("submit");
+    document.getElementById("team-rename-name").value = "Renamed Project";
+    await document.getElementById("team-rename-form").trigger("submit");
+    return {
+      selected: document.getElementById("team-select").value,
+      options: document.getElementById("team-select").children.map((item) => item.textContent),
+      renameHidden: document.getElementById("team-rename-form").hidden,
+      mutations: requests.filter((item) => item.method !== "GET"),
+    };
+  }
+
+  if (mode === "team-refresh-switch") {
+    await context.initTeamTasks();
+    const refresh = document.getElementById("team-refresh").trigger("click");
+    await waitFor(() => scenario.teamListCalls === 2);
+    const select = document.getElementById("team-select");
     select.value = "e2";
     await select.trigger("change");
-    const card = accountCard(document.getElementById("enterprise-iam-list"), "Second account");
+    const card = accountCard(document.getElementById("team-iam-list"), "Second account");
     await findByText(card, "button", "Issue credential").click();
-    scenario.pendingEnterpriseRefresh.resolve(response(200, {
+    scenario.pendingTeamRefresh.resolve(response(200, {
       items: [
-        { id: "e1", name: "First" },
-        { id: "e2", name: "Second" },
+        { id: "e1", name: "First", role: "owner" },
+        { id: "e2", name: "Second", role: "owner" },
       ],
       total: 2,
     }));
     await refresh;
     return {
       selected: select.value,
-      iamText: document.getElementById("enterprise-iam-list").innerText,
-      tokenHidden: document.getElementById("enterprise-token").hidden,
-      tokenValue: document.getElementById("enterprise-token-value").textContent,
+      iamText: document.getElementById("team-iam-list").innerText,
+      tokenHidden: document.getElementById("team-token").hidden,
+      tokenValue: document.getElementById("team-token-value").textContent,
     };
   }
 
-  if (mode === "same-enterprise-order") {
-    await context.initEnterpriseTasks();
-    const refresh = document.getElementById("enterprise-iam-refresh");
+  if (mode === "same-team-order") {
+    await context.initTeamTasks();
+    const refresh = document.getElementById("team-iam-refresh");
     const earlierRefresh = refresh.trigger("click");
     await waitFor(() => scenario.accountListCalls === 2);
     await refresh.trigger("click");
@@ -647,30 +699,30 @@ async function run(scriptPath, mode) {
       total: 1,
     }));
     await earlierRefresh;
-    return { iamText: document.getElementById("enterprise-iam-list").innerText };
+    return { iamText: document.getElementById("team-iam-list").innerText };
   }
 
   if (mode === "pagination") {
-    await context.initEnterpriseTasks();
-    const iamList = document.getElementById("enterprise-iam-list");
+    await context.initTeamTasks();
+    const iamList = document.getElementById("team-iam-list");
     const firstAccountPage = {
-      status: document.getElementById("enterprise-iam-page-status").textContent,
+      status: document.getElementById("team-iam-page-status").textContent,
       text: iamList.innerText,
     };
-    await document.getElementById("enterprise-iam-next").click();
+    await document.getElementById("team-iam-next").click();
     let card = accountCard(iamList, "Account 101");
     await findByText(card, "button", "Disable account").click();
     const secondAccountPage = {
-      status: document.getElementById("enterprise-iam-page-status").textContent,
+      status: document.getElementById("team-iam-page-status").textContent,
       text: iamList.innerText,
     };
-    document.getElementById("enterprise-iam-name").value = "Newest account";
+    document.getElementById("team-iam-name").value = "Newest account";
     document
-      .getElementById("enterprise-iam-create-permissions")
+      .getElementById("team-iam-create-permissions")
       .querySelectorAll('input[name="permissions"]')[0].checked = true;
-    await document.getElementById("enterprise-iam-create-form").trigger("submit");
+    await document.getElementById("team-iam-create-form").trigger("submit");
     const pageAfterCreate = {
-      status: document.getElementById("enterprise-iam-page-status").textContent,
+      status: document.getElementById("team-iam-page-status").textContent,
       text: iamList.innerText,
     };
     card = accountCard(iamList, "Account 001");
@@ -687,22 +739,22 @@ async function run(scriptPath, mode) {
   }
 
   if (mode === "failure-states") {
-    await context.initEnterpriseTasks();
-    const createForm = document.getElementById("enterprise-iam-create-form");
-    document.getElementById("enterprise-iam-name").value = "Invalid account";
+    await context.initTeamTasks();
+    const createForm = document.getElementById("team-iam-create-form");
+    document.getElementById("team-iam-name").value = "Invalid account";
     document
-      .getElementById("enterprise-iam-create-permissions")
+      .getElementById("team-iam-create-permissions")
       .querySelectorAll('input[name="permissions"]')[0].checked = true;
     const errors = [];
     for (let attempt = 0; attempt < 3; attempt += 1) {
       await createForm.trigger("submit");
-      errors.push(document.getElementById("enterprise-iam-error").textContent);
+      errors.push(document.getElementById("team-iam-error").textContent);
     }
-    const card = accountCard(document.getElementById("enterprise-iam-list"), "Automation");
+    const card = accountCard(document.getElementById("team-iam-list"), "Automation");
     await findByText(card, "button", "Issue credential").click();
-    const credentialError = document.getElementById("enterprise-iam-error").textContent;
+    const credentialError = document.getElementById("team-iam-error").textContent;
     scenario.expireSession();
-    await document.getElementById("enterprise-iam-refresh").click();
+    await document.getElementById("team-iam-refresh").click();
     return {
       errors,
       credentialError,
@@ -713,39 +765,39 @@ async function run(scriptPath, mode) {
     };
   }
 
-  await context.initEnterpriseTasks();
-  const iamList = document.getElementById("enterprise-iam-list");
+  await context.initTeamTasks();
+  const iamList = document.getElementById("team-iam-list");
   const initialIamText = iamList.innerText;
-  const taskErrorVisible = !document.getElementById("enterprise-tasks-error").hidden;
+  const taskErrorVisible = !document.getElementById("team-tasks-error").hidden;
 
-  document.getElementById("enterprise-iam-name").value = "Reporter";
+  document.getElementById("team-iam-name").value = "Reporter";
   const createPermissions = document
-    .getElementById("enterprise-iam-create-permissions")
+    .getElementById("team-iam-create-permissions")
     .querySelectorAll('input[name="permissions"]');
   createPermissions[0].checked = true;
   createPermissions[1].checked = true;
-  await document.getElementById("enterprise-iam-create-form").trigger("submit");
+  await document.getElementById("team-iam-create-form").trigger("submit");
 
   let card = accountCard(iamList, "Automation");
   await findByText(card, "button", "Disable account").click();
 
   card = accountCard(iamList, "Automation");
-  const editForm = findByClass(card, "enterprise-iam-edit");
-  findByClass(editForm, "enterprise-field").children[1].value = "Automation updated";
+  const editForm = findByClass(card, "team-iam-edit");
+  findByClass(editForm, "team-field").children[1].value = "Automation updated";
   await editForm.trigger("submit");
 
   card = accountCard(iamList, "Automation updated");
   await findByText(card, "button", "Issue credential").click();
   const tokenShown = {
-    hidden: document.getElementById("enterprise-token").hidden,
-    value: document.getElementById("enterprise-token-value").textContent,
+    hidden: document.getElementById("team-token").hidden,
+    value: document.getElementById("team-token-value").textContent,
   };
-  await document.getElementById("enterprise-refresh").click();
-  const tokenAfterEnterpriseRefresh = {
-    hidden: document.getElementById("enterprise-token").hidden,
-    value: document.getElementById("enterprise-token-value").textContent,
+  await document.getElementById("team-refresh").click();
+  const tokenAfterTeamRefresh = {
+    hidden: document.getElementById("team-token").hidden,
+    value: document.getElementById("team-token-value").textContent,
   };
-  await document.getElementById("enterprise-token-dismiss").click();
+  await document.getElementById("team-token-dismiss").click();
 
   card = accountCard(iamList, "Automation updated");
   await findByText(card, "button", "Revoke").click();
@@ -755,8 +807,8 @@ async function run(scriptPath, mode) {
     taskErrorVisible,
     finalIamText: iamList.innerText,
     tokenShown,
-    tokenAfterEnterpriseRefresh,
-    tokenCleared: document.getElementById("enterprise-token-value").textContent,
+    tokenAfterTeamRefresh,
+    tokenCleared: document.getElementById("team-token-value").textContent,
     accounts: state.accounts,
     credentials: state.credentials,
     mutations: requests.filter((item) => item.method !== "GET"),

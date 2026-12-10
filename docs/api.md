@@ -49,7 +49,7 @@ This document describes all external behaviors of the conductor service: website
 | Personal Access Token (PAT) | `Authorization: Bearer <token>` | 30 days after password, external-login, or approved device-login issuance | Account API (`/me`, `/services`), reverse-token issuance, client-token issuance, current PAT revocation |
 | Reverse Token | `Authorization: Bearer <token>` | Valid until replaced or the device is deleted | `/connect/v1`, `DELETE /api/conductor/devices/{device_id}` (device self-deletion) |
 | Client Token | `Authorization: Bearer <token>` | The earlier of one hour after issuance and the parent PAT expiry | Proxy paths for exactly one service |
-| Enterprise IAM Credential | `Authorization: Bearer ei_<credential-uuid>.<random>` | The configured expiration time, unless the credential is revoked earlier or the IAM account is disabled | Enterprise API operations allowed by the credential permissions for exactly one enterprise |
+| Team IAM Credential | `Authorization: Bearer ei_<credential-uuid>.<random>` | The configured expiration time, unless the credential is revoked earlier or the IAM account is disabled | Team API operations allowed by the credential permissions for exactly one team |
 - Account APIs accept the credential types stated by their endpoint. Proxy requests with an `Authorization` header validate only a client token and never fall back to a Cookie or PAT. Proxy requests without that header may use the website Cookie.
 - Website users obtain only the session Cookie. Podium obtains a PAT from the device-code process, uses that PAT to register, and stores the returned reverse token for the tunnel. Native clients obtain a PAT from password or external App sign-in, list services with it, and request a separate client token for each service they open.
 - When a proxy request supplies an `Authorization` header and Site rejects that Bearer credential as expired, revoked, the wrong type, or otherwise invalid, the 401 response includes `WWW-Authenticate: Bearer realm="conductor-proxy"`. A request without an `Authorization` header uses website Cookie authentication and does not receive this marker when its website session is rejected. Native clients use the marker to distinguish Site authentication failure from a 401 returned by the proxied Podium API.
@@ -266,13 +266,13 @@ database's `public` schema. Each process owns one asyncpg pool with one initial
 connection and at most ten connections. New connections run
 `SET search_path TO public`, and transactions use PostgreSQL's default
 `READ COMMITTED` isolation. UTC time is standardized as
-`YYYY-MM-DDTHH:MM:SS.sssZ`; account records use text UUIDs and enterprise
+`YYYY-MM-DDTHH:MM:SS.sssZ`; account records use text UUIDs and team
 records use PostgreSQL UUID columns; credentials and sessions store only
 digests where their table definition requires a digest.
 
 The table below describes the account, sign-in, device, and proxy records.
-Enterprise records are summarized in §9.2 and are fully defined by
-`database/changes/20261208_0004_enterprise_foundation.sql`. Columns marked with
+Team records are summarized in §9.2 and are fully defined by
+`database/changes/20261208_0004_team_foundation.sql`. Columns marked with
 `COLLATE "C"` use
 byte-by-byte PostgreSQL text ordering. All columns are `NOT NULL` except
 `device_codes.user_id`, `services.last_seen_at`,
@@ -282,7 +282,7 @@ either both be null or both contain canonical 43-character base64url values.
 
 | Table | Fields (Full Definition) | Purpose |
 |---|---|---|
-| `meta` | `key TEXT COLLATE "C" PRIMARY KEY`; `value TEXT COLLATE "C"` | Metadata; contains `('schema_version', '5')` |
+| `meta` | `key TEXT COLLATE "C" PRIMARY KEY`; `value TEXT COLLATE "C"` | Metadata; contains `('schema_version', '6')` |
 | `users` | `id TEXT COLLATE "C" PRIMARY KEY`; `email TEXT COLLATE "C" UNIQUE`; `password_salt BYTEA`; `password_hash BYTEA`; `created_at TEXT COLLATE "C"` | Accounts |
 | `web_sessions` | `id_hash BYTEA PRIMARY KEY`; `user_id TEXT COLLATE "C" REFERENCES users(id) ON DELETE CASCADE`; `created_at TEXT COLLATE "C"`; `expires_at TEXT COLLATE "C"` | Website sessions, valid for 7 days after issuance |
 | `app_tokens` | `token_hash BYTEA PRIMARY KEY`; `user_id TEXT COLLATE "C" REFERENCES users(id) ON DELETE CASCADE`; `created_at TEXT COLLATE "C"`; `expires_at TEXT COLLATE "C"` | PATs, valid for 30 days after issuance |
@@ -308,17 +308,17 @@ and `idx_app_login_codes_expires ON app_login_codes(expires_at)`.
 
 ### 6.1 Schema initialization
 
-The current `schema_version` is `5`. Before the HTTP listener opens, the
+The current `schema_version` is `6`. Before the HTTP listener opens, the
 service begins a `READ COMMITTED` transaction, sets the local search path to
 `public`, and runs `SELECT pg_advisory_xact_lock(842001::bigint)`. It queries
-`pg_catalog.pg_class` and `pg_catalog.pg_namespace` for the 29 required table
-names: the twelve account and proxy tables above plus the seventeen enterprise
+`pg_catalog.pg_class` and `pg_catalog.pg_namespace` for the 30 required table
+names: the twelve account and proxy tables above plus the eighteen Team
 tables listed in §9.2.
 
 - If none of the names exist, the service creates every table and index and
-  inserts `meta('schema_version', '5')` in the same transaction.
-- If any name exists, all 29 names must exist as ordinary tables and `meta`
-  must contain schema version `5`.
+  inserts `meta('schema_version', '6')` in the same transaction.
+- If any name exists, all 30 names must exist as ordinary tables and `meta`
+  must contain schema version `6`.
 - A missing table, a name used by another PostgreSQL object type, a missing
   version row, or an unsupported version stops startup before the listener
   opens.
@@ -336,13 +336,18 @@ existing schema during startup.
 `20261201_0003_service_tokens.sql` then upgrades version 2 to version 3 by
 adding the required registration-key digest to `devices`, creating
 `client_tokens`, and adding its PAT, service, and expiry indexes.
-`20261208_0004_enterprise_foundation.sql` upgrades version 3 to version 4 by
-adding enterprise ownership, IAM, LLM endpoint, image, volume, runtime,
+`20261208_0004_team_foundation.sql` upgrades version 3 to version 4 by
+adding Team, IAM, LLM endpoint, image, volume, runtime,
 session, task, request-key, answer, and scale-operation records.
 `20261210_0005_runtime_image_config.sql` upgrades version 4 to version 5 by
 adding `site_config` for dynamic site settings, `site_admin_tokens` for site
-administration credentials, and `enterprise_upgrade_operations` for rolling
+administration credentials, and `team_upgrade_operations` for rolling
 runtime image upgrades.
+`20261210_0006_team_memberships.sql` upgrades version 5 to version 6. It
+removes former business rows, applies Team identifiers, creates
+`team_memberships`, and gives each retained Site user without a membership one
+`user_default_team` Owner membership. Reapplying its initialization keeps
+existing Team rows unchanged.
 
 The database itself must exist before the process starts. The service does not
 read, import, or delete the former SQLite database and has no SQLite migration
@@ -354,14 +359,22 @@ clients must authenticate and authorize their devices again.
 
 - Account registration uses the `users.email` unique constraint and
   `INSERT ... ON CONFLICT(email) DO NOTHING RETURNING id` to determine whether
-  the response is 201 or 409.
+  the response is 201 or 409. The new user, `user_default_team`, and Owner
+  membership commit together.
+- Successful session, PAT, App-code, and device-code issuance locks the user
+  row and checks `team_memberships` in the same transaction. If no membership
+  exists, it creates one default Team and Owner membership before writing the
+  usable credential. Concurrent logins therefore cannot create duplicate
+  default Teams. Any existing member or Owner relationship prevents default
+  Team creation.
 - External account creation runs in one `READ COMMITTED` transaction. It takes
   transaction advisory lock
   `(8421, hashtext(jsonb_build_array($1::text, $2::text)::text))`, with issuer
   and subject bound in that order. The JSON array preserves the boundary
   between the two values. After obtaining the lock, the service checks the
   full issuer and subject, inserts the user only when the email is unused, and
-  then inserts the identity. Any failure rolls back both rows.
+  then inserts the identity and its initial Team membership. Any failure rolls
+  back all related rows.
 - External login request consumption locks the matching state row with
   `FOR UPDATE`. An expired request or a request saved for different provider
   settings is deleted. A browser digest mismatch leaves the request in place.
@@ -484,11 +497,11 @@ and enforces `Accept-Encoding: identity`; the local target address is determined
 - Origin rules override all modification requests with Cookies and browser WS handshakes (§1.4).
 - Deleting sessions, PATs, or devices takes effect immediately. PAT revocation deletes its client tokens and closes their active flows. Device deletion cascades to services and client tokens, closes their active flows, and disconnects the reverse tunnel.
 
-## 9. Enterprise API
+## 9. Team API
 
-The enterprise API is the public integration point for enterprise ownership,
+The Team API is the public integration point for Team membership,
 machine credentials, LLM settings, Kubernetes runtime resources, sessions, and
-agent tasks. Its prefix is `/api/conductor/enterprise/v1`. Enterprise clients
+agent tasks. Its prefix is `/api/conductor/team/v1`. Team clients
 do not receive direct Podium credentials and do not call the private managed
 Podium API.
 
@@ -498,20 +511,26 @@ Podium API.
   `YYYY-MM-DDTHH:mm:ss.sssZ` form. JSON requests reject unknown fields and
   missing required fields. JSON responses use `Cache-Control: no-store`.
 - Errors use `{"error":{"code":"...","message":"..."}}`. A resource from
-  another enterprise is reported as 404. Error messages never contain an IAM
+  another team is reported as 404. Error messages never contain an IAM
   credential, LLM API token, registry password, or private Podium credential.
 - `limit` defaults to 50 and must be 1–100. `offset` defaults to 0 and must be
   non-negative. Collection responses are `{"items":[],"total":0}`.
-- An enterprise owner uses the owner's website session or PAT. IAM uses only
+- A Team member uses the member's website session or PAT. IAM uses only
   `Authorization: Bearer ei_<credential-uuid>.<43-character-base64url>`. IAM
-  credentials are valid for one enterprise and are checked for expiry,
+  credentials are valid for one team and are checked for expiry,
   revocation, account enablement, and permission on every request.
-- Creating an enterprise requires a Site user whose ID appears in
-  `CONDUCTOR_SERVICE_ENTERPRISE_PROVISIONER_USER_IDS`. Only an enterprise owner
-  can create, update, list, or revoke IAM accounts and credentials.
+- Every authenticated Site user can create an additional Team. Team creation
+  creates the caller's Owner membership in the same transaction and rejects a
+  caller-supplied owner. Only an Owner can rename the Team or create, update,
+  list, or revoke IAM accounts and credentials.
+- Successful registration and token or session issuance ensure that the Site
+  user has a Team membership. When none exists, the same transaction creates
+  exactly one `user_default_team` and an Owner membership. Existing member and
+  Owner relationships are preserved.
 - IAM permissions are `tasks:create`, `tasks:read`, `tasks:cancel`,
   `tasks:answer`, `config:read`, and `config:write`. Owners have all six
-  permissions. `tasks:read` reads every task in the enterprise, not only tasks
+  permissions. Members have task permissions and `config:read`; Owner-only
+  management operations remain unavailable. `tasks:read` reads every task in the Team, not only tasks
   created by that IAM account.
 - Session creation, task creation, task answers, and cluster scaling require
   `Idempotency-Key`. Session, task, and answer keys must be 1–128 ASCII
@@ -521,43 +540,43 @@ Podium API.
 - Cookie-authenticated modifying requests remain subject to §1.4. IAM bearer
   requests do not use a browser cookie. Production clients must use HTTPS.
 
-The seventeen enterprise tables are `enterprises`, `enterprise_iam_accounts`,
-`enterprise_iam_credentials`, `enterprise_llm_endpoints`,
-`enterprise_image_uploads`, `enterprise_images`, `enterprise_volumes`,
-`enterprise_runtime_clusters`, `enterprise_runtime_instances`,
-`enterprise_agent_sessions`, `enterprise_agent_tasks`,
-`enterprise_request_keys`, `enterprise_task_answers`,
-`enterprise_scale_operations`, `site_config`, `site_admin_tokens`, and
-`enterprise_upgrade_operations`. Foreign keys include the enterprise ID so a
-request cannot associate records from different enterprises. IAM credential
+The eighteen Team and administration tables are `teams`, `team_memberships`, `team_iam_accounts`,
+`team_iam_credentials`, `team_llm_endpoints`,
+`team_image_uploads`, `team_images`, `team_volumes`,
+`team_runtime_clusters`, `team_runtime_instances`,
+`team_agent_sessions`, `team_agent_tasks`,
+`team_request_keys`, `team_task_answers`,
+`team_scale_operations`, `site_config`, `site_admin_tokens`, and
+`team_upgrade_operations`. Foreign keys include the team ID so a
+request cannot associate records from different teams. IAM credential
 tokens and site administration tokens are stored as SHA-256 digests, registry
 passwords are not persisted,
 and LLM API tokens are encrypted with AES-256-GCM and are never returned by
 read APIs.
 
-### 9.2 Enterprise and IAM resources
+### 9.2 Team and IAM resources
 
 | Method and path | Authentication | Request | Success |
 |---|---|---|---|
-| `POST /enterprises` | Configured enterprise provisioner | `name`, `owner_user_id` | 201 Enterprise |
-| `GET /enterprises` | Site user | Pagination | 200 enterprises owned by that user |
-| `GET /enterprises/{enterprise_id}` | Owner or enterprise IAM | None | 200 Enterprise |
-| `POST /enterprises/{enterprise_id}/iam-accounts` | Owner | `name`, non-empty `permissions` | 201 IamAccount |
-| `GET /enterprises/{enterprise_id}/iam-accounts` | Owner | Pagination | 200 list |
-| `PATCH /enterprises/{enterprise_id}/iam-accounts/{iam_account_id}` | Owner | At least one of `name`, `permissions`, `enabled` | 200 IamAccount |
-| `POST /enterprises/{enterprise_id}/iam-accounts/{iam_account_id}/credentials` | Owner | Optional `ttl_seconds` | 201 credential and one-time token |
-| `GET /enterprises/{enterprise_id}/iam-accounts/{iam_account_id}/credentials` | Owner | Pagination | 200 list without tokens |
-| `DELETE /enterprises/{enterprise_id}/iam-accounts/{iam_account_id}/credentials/{credential_id}` | Owner | None | 204; repeated revocation is also 204 |
+| `POST /teams` | Site user | `name` | 201 Team plus caller's Owner membership |
+| `GET /teams` | Site user | Pagination | 200 Teams joined by that user, including `role` |
+| `GET /teams/{team_id}` | Member or Team IAM | None | 200 Team |
+| `PATCH /teams/{team_id}` | Owner | `name` | 200 Team with the same ID |
+| `POST /teams/{team_id}/iam-accounts` | Owner | `name`, non-empty `permissions` | 201 IamAccount |
+| `GET /teams/{team_id}/iam-accounts` | Owner | Pagination | 200 list |
+| `PATCH /teams/{team_id}/iam-accounts/{iam_account_id}` | Owner | At least one of `name`, `permissions`, `enabled` | 200 IamAccount |
+| `POST /teams/{team_id}/iam-accounts/{iam_account_id}/credentials` | Owner | Optional `ttl_seconds` | 201 credential and one-time token |
+| `GET /teams/{team_id}/iam-accounts/{iam_account_id}/credentials` | Owner | Pagination | 200 list without tokens |
+| `DELETE /teams/{team_id}/iam-accounts/{iam_account_id}/credentials/{credential_id}` | Owner | None | 204; repeated revocation is also 204 |
 
-`name` is trimmed and must contain 1–80 characters. `owner_user_id` must name an
-existing Site user. `ttl_seconds` defaults to 2,592,000 and must be
+`name` is trimmed and must contain 1–80 characters. `ttl_seconds` defaults to 2,592,000 and must be
 3,600–7,776,000. A credential token is returned only by the create response;
 store it before discarding that response.
 
 | Resource | Response fields |
 |---|---|
-| Enterprise | `id`, `name`, `owner_user_id`, `created_at` |
-| IamAccount | `id`, `enterprise_id`, `name`, `permissions`, `enabled`, `created_at`, `updated_at` |
+| Team | `id`, `name`, `created_at`; membership lists and create/rename responses also include `role` |
+| IamAccount | `id`, `team_id`, `name`, `permissions`, `enabled`, `created_at`, `updated_at` |
 | Credential | `id`, `iam_account_id`, `created_at`, `expires_at`, `revoked_at` |
 
 Disabling an IAM account makes all its credentials fail immediately. Updating
@@ -572,10 +591,10 @@ is not configured.
 
 | Method and path | Permission | Request | Success |
 |---|---|---|---|
-| `POST /enterprises/{enterprise_id}/llm-endpoints` | `config:write` | All create fields below | 201 Endpoint |
-| `GET /enterprises/{enterprise_id}/llm-endpoints` | `config:read` | Pagination | 200 list |
-| `GET /enterprises/{enterprise_id}/llm-endpoints/{endpoint_id}` | `config:read` | None | 200 Endpoint |
-| `PATCH /enterprises/{enterprise_id}/llm-endpoints/{endpoint_id}` | `config:write` | At least one mutable field plus `If-Match` | 200 Endpoint |
+| `POST /teams/{team_id}/llm-endpoints` | `config:write` | All create fields below | 201 Endpoint |
+| `GET /teams/{team_id}/llm-endpoints` | `config:read` | Pagination | 200 list |
+| `GET /teams/{team_id}/llm-endpoints/{endpoint_id}` | `config:read` | None | 200 Endpoint |
+| `PATCH /teams/{team_id}/llm-endpoints/{endpoint_id}` | `config:write` | At least one mutable field plus `If-Match` | 200 Endpoint |
 
 | Field | Rule |
 |---|---|
@@ -588,7 +607,7 @@ is not configured.
 | `api_key` | Required on create; 1–8,192 UTF-8 bytes; write-only |
 | `enabled` | Optional on create, default `true`; mutable |
 
-Endpoint responses contain `id`, `enterprise_id`, `name`, `provider`,
+Endpoint responses contain `id`, `team_id`, `name`, `provider`,
 `auth_mode`, `protocol`, `base_url`, `models`, `enabled`, `revision`,
 `has_api_key`, `created_at`, and `updated_at`. They never contain `api_key`.
 PATCH accepts only `name`, `base_url`, `models`, `api_key`, and `enabled` and
@@ -601,7 +620,7 @@ token for their job only; it is not written to an image or provider checkpoint.
 
 ### 9.4 Runtime images and volumes
 
-Official images have `enterprise_id: null` and `base_image_id: null`. They are
+Official images have `team_id: null` and `base_image_id: null`. They are
 registered in the database: on the first start with an empty image table, the
 service seeds them from the protected
 `CONDUCTOR_SERVICE_OFFICIAL_RUNTIME_IMAGES` declaration; after that, the
@@ -609,26 +628,26 @@ database is the only source of truth and the site administration API (§9.9)
 registers new official images without a service restart. The default official
 image for new clusters is the dynamic `site_config` value
 `default_runtime_image_id`; the environment declaration only seeds it on the
-first start. Enterprise images must extend one enabled official image and
+first start. Team images must extend one enabled official image and
 retain its Linux architecture, base layers, entry point, runtime user,
 protected `/opt/conductor` files, provider versions, and reserved environment
 settings.
 
 | Method and path | Permission | Request | Success |
 |---|---|---|---|
-| `POST /enterprises/{enterprise_id}/image-uploads` | `config:write` | `name` | 201 upload plus temporary registry credentials |
-| `GET /enterprises/{enterprise_id}/image-uploads/{upload_id}` | `config:read` | None | 200 Upload |
-| `POST /enterprises/{enterprise_id}/image-uploads/{upload_id}/complete` | `config:write` | `digest`, `architecture`, `base_image_id` | 201 Image, or 200 for an identical replay |
-| `GET /enterprises/{enterprise_id}/images` | `config:read` | Pagination | 200 visible official and enterprise images |
-| `PATCH /enterprises/{enterprise_id}/images/{image_id}` | `config:write` | `enabled` | 200 Image |
-| `POST /enterprises/{enterprise_id}/volumes` | `config:write` | `name`, `claim_name` | 201 Volume |
-| `GET /enterprises/{enterprise_id}/volumes` | `config:read` | Pagination | 200 list |
-| `PATCH /enterprises/{enterprise_id}/volumes/{volume_id}` | `config:write` | `enabled` | 200 Volume |
+| `POST /teams/{team_id}/image-uploads` | `config:write` | `name` | 201 upload plus temporary registry credentials |
+| `GET /teams/{team_id}/image-uploads/{upload_id}` | `config:read` | None | 200 Upload |
+| `POST /teams/{team_id}/image-uploads/{upload_id}/complete` | `config:write` | `digest`, `architecture`, `base_image_id` | 201 Image, or 200 for an identical replay |
+| `GET /teams/{team_id}/images` | `config:read` | Pagination | 200 visible official and team images |
+| `PATCH /teams/{team_id}/images/{image_id}` | `config:write` | `enabled` | 200 Image |
+| `POST /teams/{team_id}/volumes` | `config:write` | `name`, `claim_name` | 201 Volume |
+| `GET /teams/{team_id}/volumes` | `config:read` | Pagination | 200 list |
+| `PATCH /teams/{team_id}/volumes/{volume_id}` | `config:write` | `enabled` | 200 Volume |
 
 The image upload creation response is
 `{"upload":Upload,"registry_url":string,"repository":string,"username":string,"password":string}`.
 Credentials expire after one hour and apply only to
-`enterprise/{enterprise_id}/{upload_id}`. Push through the standard OCI
+`team/{team_id}/{upload_id}`. Push through the standard OCI
 registry API, then complete with a lowercase `sha256:<64 hex digits>` digest,
 `amd64` or `arm64`, and an official `base_image_id`.
 
@@ -640,17 +659,17 @@ digest reference. Expected conflict codes include `upload_expired`,
 `image_architecture_mismatch`, and `image_contract_invalid`. Official images
 cannot be disabled and return 409 `image_immutable`.
 
-Image responses contain `id`, `enterprise_id`, `base_image_id`, `name`,
+Image responses contain `id`, `team_id`, `base_image_id`, `name`,
 `reference`, `architecture`, `runtime_contract_version`, `podium_version`,
 `baton_version`, `provider_versions`, `enabled`, and `created_at`. Upload
-responses contain `id`, `enterprise_id`, `name`, `repository`, `state`,
+responses contain `id`, `team_id`, `name`, `repository`, `state`,
 `expires_at`, `image_id`, and `created_at`.
 
-Volume registration inspects an existing PVC in the enterprise namespace. Its
+Volume registration inspects an existing PVC in the team namespace. Its
 name must be a valid DNS subdomain of at most 253 characters. The claim must be
 Bound, use filesystem volume mode, and include `ReadWriteMany`; otherwise the
 API returns `volume_not_found` or `volume_access_incompatible`. Volume responses
-contain `id`, `enterprise_id`, `name`, `claim_name`, `access_mode`, `enabled`,
+contain `id`, `team_id`, `name`, `claim_name`, `access_mode`, `enabled`,
 and `created_at`. Disabling an image or volume prevents future selection and
 does not alter an existing cluster.
 
@@ -662,29 +681,29 @@ the Kubernetes runtime integration; without it they return 503
 
 ### 9.5 Runtime cluster and scaling
 
-Each enterprise has at most one runtime cluster. Create it after selecting the
+Each team has at most one runtime cluster. Create it after selecting the
 image and optional registered shared volume.
 
 | Method and path | Permission | Request | Success |
 |---|---|---|---|
-| `POST /enterprises/{enterprise_id}/runtime-cluster` | `config:write` | Optional `image_id`, `replicas`, `max_baton_processes`, `shared_volume_id` | 201 RuntimeCluster |
-| `GET /enterprises/{enterprise_id}/runtime-cluster` | `config:read` | None | 200 RuntimeCluster |
-| `GET /enterprises/{enterprise_id}/runtime-cluster/instances` | `config:read` | Pagination | 200 list |
-| `POST /enterprises/{enterprise_id}/runtime-cluster/scale` | `config:write` | `replicas` and `Idempotency-Key` | 202 ScaleOperation, or 200 when already complete |
-| `GET /enterprises/{enterprise_id}/runtime-cluster/scale-operations/{operation_id}` | `config:read` | None | 200 ScaleOperation |
-| `POST /enterprises/{enterprise_id}/runtime-cluster/upgrade` | `config:write` | `image_id` and `Idempotency-Key` | 202 UpgradeOperation, or 200 when already complete |
-| `GET /enterprises/{enterprise_id}/runtime-cluster/upgrade` | `config:read` | None | 200 most recent UpgradeOperation |
-| `GET /enterprises/{enterprise_id}/runtime-cluster/upgrade-operations/{operation_id}` | `config:read` | None | 200 UpgradeOperation |
+| `POST /teams/{team_id}/runtime-cluster` | `config:write` | Optional `image_id`, `replicas`, `max_baton_processes`, `shared_volume_id` | 201 RuntimeCluster |
+| `GET /teams/{team_id}/runtime-cluster` | `config:read` | None | 200 RuntimeCluster |
+| `GET /teams/{team_id}/runtime-cluster/instances` | `config:read` | Pagination | 200 list |
+| `POST /teams/{team_id}/runtime-cluster/scale` | `config:write` | `replicas` and `Idempotency-Key` | 202 ScaleOperation, or 200 when already complete |
+| `GET /teams/{team_id}/runtime-cluster/scale-operations/{operation_id}` | `config:read` | None | 200 ScaleOperation |
+| `POST /teams/{team_id}/runtime-cluster/upgrade` | `config:write` | `image_id` and `Idempotency-Key` | 202 UpgradeOperation, or 200 when already complete |
+| `GET /teams/{team_id}/runtime-cluster/upgrade` | `config:read` | None | 200 most recent UpgradeOperation |
+| `GET /teams/{team_id}/runtime-cluster/upgrade-operations/{operation_id}` | `config:read` | None | 200 UpgradeOperation |
 
 `image_id` defaults to the dynamic default official image recorded in
 `site_config` (§9.4); a missing or unavailable default returns 409
 `default_image_unavailable`. `replicas` defaults to 5
 and must be 1–100. `max_baton_processes` defaults to 10 and must be 1–100. When
-`shared_volume_id` is omitted, Site creates the configured enterprise RWX state
+`shared_volume_id` is omitted, Site creates the configured team RWX state
 claim. When it is present, it must select an enabled registered volume from the
-same enterprise. A second cluster returns 409 `runtime_cluster_exists`.
+same team. A second cluster returns 409 `runtime_cluster_exists`.
 
-RuntimeCluster fields are `id`, `enterprise_id`, `image_id`, `replicas`,
+RuntimeCluster fields are `id`, `team_id`, `image_id`, `replicas`,
 `desired_replicas`, `max_baton_processes`, `shared_volume_id`, `state_storage`,
 `state`, `failure_code`, `created_at`, `updated_at`, and
 `default_image_id`. Cluster states are
@@ -697,7 +716,7 @@ count; `desired_replicas` is the requested count during scaling.
 
 ```json
 {
-  "mode": "enterprise_shared",
+  "mode": "team_shared",
   "persistent": true,
   "claim_name": "string",
   "claim_uid": null,
@@ -726,7 +745,7 @@ and `stopped`; instance states are `starting`, `ready`, `unavailable`, and
 `recovery_required`. A missing or older-than-ten-seconds observation cannot
 admit new work.
 
-ScaleOperation fields are `id`, `enterprise_id`, `cluster_id`,
+ScaleOperation fields are `id`, `team_id`, `cluster_id`,
 `from_replicas`, `target_replicas`, `state`, `retiring_instance_ids`,
 `blocked_sessions`, `active_tasks`, `error`, `created_at`, and `updated_at`.
 States are `scaling_up`, `draining`, `applying`, `completed`, and `failed`.
@@ -735,11 +754,11 @@ admission on retiring instances, waits for active tasks and checkpoints, and
 changes session ownership only after the old runtime is confirmed stopped.
 There is no forced scale-down field.
 
-UpgradeOperation fields are `id`, `enterprise_id`, `cluster_id`,
+UpgradeOperation fields are `id`, `team_id`, `cluster_id`,
 `from_image_id`, `target_image_id`, `state`, `current_ordinal`, `error`,
 `created_at`, and `updated_at`. States are `draining`, `replacing`,
 `completed`, and `failed`. The upgrade target must be an enabled image visible
-to the enterprise with the same architecture as the current image; otherwise
+to the team with the same architecture as the current image; otherwise
 the request returns 404 `image_not_found` or 409
 `image_architecture_mismatch`. Only one unfinished upgrade is allowed per
 cluster, and an upgrade cannot start while a scale operation is unfinished
@@ -767,7 +786,7 @@ workspace for its lifetime. Tasks in one session execute in `session_seq` order;
 different sessions can run concurrently.
 
 Site assigns `ready_ticket` values from a PostgreSQL sequence to runnable
-sessions, not to every task in one enterprise-wide queue. An idle session gets
+sessions, not to every task in one team-wide queue. An idle session gets
 a ticket when it has a queued head task. When its current task reaches a
 confirmed terminal state and another queued task remains, Site assigns a new
 ticket; sessions that were already waiting therefore remain ahead of that
@@ -786,15 +805,15 @@ offer a public priority field.
 
 | Method and path | Permission | Request | Success |
 |---|---|---|---|
-| `POST /enterprises/{enterprise_id}/sessions` | `tasks:create` | SessionCreate and `Idempotency-Key` | 202 session and first task |
-| `GET /enterprises/{enterprise_id}/sessions` | `tasks:read` | Pagination | 200 list |
-| `GET /enterprises/{enterprise_id}/sessions/{session_id}` | `tasks:read` | None | 200 Session |
-| `POST /enterprises/{enterprise_id}/sessions/{session_id}/tasks` | `tasks:create` | TaskCreate and `Idempotency-Key` | 202 Task |
-| `GET /enterprises/{enterprise_id}/sessions/{session_id}/tasks` | `tasks:read` | Pagination | 200 tasks in `session_seq` order |
-| `GET /enterprises/{enterprise_id}/tasks` | `tasks:read` | Pagination; optional `state` and `session_id` | 200 enterprise task list |
-| `GET /enterprises/{enterprise_id}/tasks/{task_id}` | `tasks:read` | None | 200 Task detail |
-| `POST /enterprises/{enterprise_id}/tasks/{task_id}/cancel` | `tasks:cancel` | Empty JSON object | 202 while stopping, otherwise 200 terminal Task |
-| `POST /enterprises/{enterprise_id}/tasks/{task_id}/answers` | `tasks:answer` | `waiting_token`, `answer`, and `Idempotency-Key` | 202 Task |
+| `POST /teams/{team_id}/sessions` | `tasks:create` | SessionCreate and `Idempotency-Key` | 202 session and first task |
+| `GET /teams/{team_id}/sessions` | `tasks:read` | Pagination | 200 list |
+| `GET /teams/{team_id}/sessions/{session_id}` | `tasks:read` | None | 200 Session |
+| `POST /teams/{team_id}/sessions/{session_id}/tasks` | `tasks:create` | TaskCreate and `Idempotency-Key` | 202 Task |
+| `GET /teams/{team_id}/sessions/{session_id}/tasks` | `tasks:read` | Pagination | 200 tasks in `session_seq` order |
+| `GET /teams/{team_id}/tasks` | `tasks:read` | Pagination; optional `state` and `session_id` | 200 team task list |
+| `GET /teams/{team_id}/tasks/{task_id}` | `tasks:read` | None | 200 Task detail |
+| `POST /teams/{team_id}/tasks/{task_id}/cancel` | `tasks:cancel` | Empty JSON object | 202 while stopping, otherwise 200 terminal Task |
+| `POST /teams/{team_id}/tasks/{task_id}/answers` | `tasks:answer` | `waiting_token`, `answer`, and `Idempotency-Key` | 202 Task |
 
 SessionCreate contains required `llm_endpoint_id`, required `model`, optional
 `workspace`, and required `first_task`. The endpoint must be enabled, the model
@@ -811,7 +830,7 @@ endpoint, model, image, cluster, or workspace through a later task.
 
 | Session field | Meaning |
 |---|---|
-| `id`, `enterprise_id`, `cluster_id` | Stable UUIDs |
+| `id`, `team_id`, `cluster_id` | Stable UUIDs |
 | `home_instance_id` | Preferred instance, or null before assignment or after safe release |
 | `owner_instance_id`, `owner_boot_id`, `owner_epoch` | Current execution owner and monotonic ownership version |
 | `checkpoint_generation`, `checkpoint_manifest_sha256` | Last committed provider checkpoint, or null |
@@ -821,7 +840,7 @@ endpoint, model, image, cluster, or workspace through a later task.
 | `active_task_id`, `queued_tasks`, `blocked_reason` | Current queue state |
 | `created_at`, `updated_at` | Timestamps |
 
-Task fields are `id`, `enterprise_id`, `session_id`, `session_seq`,
+Task fields are `id`, `team_id`, `session_id`, `session_seq`,
 `created_by`, `state`, `queue_reason`, `instance_id`, `podium_session_id`,
 `podium_turn_id`, `response`, `waiting`, `error`, `created_at`, `updated_at`,
 `deadline_at`, `started_at`, `finished_at`, `observed_at`, `phase`, and
@@ -839,7 +858,7 @@ For queued tasks, `queue_reason` is null when runnable or one of
 `session_busy`, `capacity_full`, `home_unavailable`, `runtime_starting`, and
 `recovery_required`. A session with lost required state has
 `blocked_reason: "session_state_unavailable"` and rejects new tasks. When the
-enterprise queue reaches `CONDUCTOR_SERVICE_ENTERPRISE_MAX_QUEUED_TASKS`, new
+team queue reaches `CONDUCTOR_SERVICE_TEAM_MAX_QUEUED_TASKS`, new
 tasks return 429 `queue_full` with `Retry-After: 1`.
 
 Cancellation and deadlines have these public meanings:
@@ -896,35 +915,35 @@ same task; changing the token or content returns an idempotency conflict.
 
 ### 9.8 Integration sequence and operating requirements
 
-1. Sign in as a configured provisioner and create the enterprise for an
-   existing Site user.
-2. As the owner, create an IAM account with only the required permissions and
+1. Sign in normally. If the Site user has no Team membership, Site creates
+   `user_default_team` and the user's Owner membership in the login transaction.
+2. As an Owner, optionally rename the Team, then create an IAM account with only the required permissions and
    issue its credential. Save the returned token once.
 3. Configure endpoint encryption, then create a token-authenticated Codex or
    OpenCode endpoint. Read it back and retain its `id` and `revision`.
-4. List official images. To use an enterprise image, create an upload, push to
+4. List official images. To use a Team image, create an upload, push to
    the returned repository, complete the upload by digest, and use its image ID.
-5. Optionally register an existing Bound Filesystem RWX claim in the enterprise
+5. Optionally register an existing Bound Filesystem RWX claim in the team
    namespace. Otherwise let Site create the default retained RWX claim.
 6. Create the runtime cluster. Poll the cluster and instances until the cluster
    is `ready` and at least one active instance has a fresh `ready` observation.
 7. Create a session with its first task. Poll task detail until a terminal state
    or `waiting_input`; submit an answer with the current waiting token when
-   required. Use the enterprise task list for fleet-wide status.
+   required. Use the team task list for fleet-wide status.
 8. Scale through the scale endpoint and poll its operation. Do not start a
    release or remove storage while an operation is draining sessions.
 
 The Site deployment supplies the worker service account and namespace. The
 worker uses its Kubernetes-projected service account token and CA certificate;
-it never uses enterprise IAM or a runtime Pod credential for Kubernetes API
+it never uses team IAM or a runtime Pod credential for Kubernetes API
 access. Protected deployment RBAC must allow namespace creation and observation
-only for the configured enterprise prefix. A deployment-owned RoleBinding
+only for the configured team prefix. A deployment-owned RoleBinding
 template or admission policy must grant the worker `get`, `list`, `watch`,
 `create`, `update`, and `patch` access to StatefulSets, Services, PVCs, Secrets,
 NetworkPolicies, service accounts, and the required RoleBindings in each
-enterprise namespace. Pods and Pod status allow only `get`, `list`, and `watch`
+team namespace. Pods and Pod status allow only `get`, `list`, and `watch`
 for readiness and termination diagnostics. The binding must be active before
-runtime resources are created in a new enterprise namespace. It must not grant
+runtime resources are created in a new team namespace. It must not grant
 unrestricted cluster administrator, Pod exec, node modification, or arbitrary
 role-binding permissions.
 
@@ -934,18 +953,18 @@ also creates the namespace-local `podium-runtime` Opaque Secret. Its
 `managed-token` is a random Site-generated Bearer credential and its
 `database-url` comes from protected Site configuration; they provide private
 Site-to-Podium authentication and managed PostgreSQL access. This Secret is
-separate from enterprise IAM, LLM endpoint tokens, and registry pull
+separate from team IAM, LLM endpoint tokens, and registry pull
 credentials.
 
 The storage class must provide RWX filesystem claims with durable write and
 rename behavior. The registry integration must restrict upload and pull
 credentials to one repository. Managed instance resolution must use the
 private instance credential and address selected by Site; neither value is
-returned to enterprise clients.
+returned to team clients.
 
 Official images use runtime contract version 1, entry point
 `/opt/conductor/bin/runtime-start`, and user `10001:10001`. They contain fixed
-Podium, Baton, Codex, and OpenCode versions. Enterprise images may add business
+Podium, Baton, Codex, and OpenCode versions. Team images may add business
 tools and dependencies but cannot replace protected runtime files, provider
 versions, authentication behavior, entry point, runtime user, reserved
 environment values, or `/data` storage. Runtime startup uses the image contents
@@ -956,7 +975,7 @@ directly and does not download Podium into a task Pod.
 The site administration routes under `/api/conductor/site-admin/v1` register
 official runtime images and change the dynamic default image configuration.
 They authenticate with a site administration token in the
-`Authorization: Bearer` header, independent of user accounts and enterprise
+`Authorization: Bearer` header, independent of user accounts and team
 IAM. Tokens are created with
 `python -m conductor_service admin-token create --label <name>` inside the
 Site deployment; the plaintext token is printed exactly once and only its
@@ -973,7 +992,7 @@ The image `id` is supplied by the caller; release automation derives it with
 `uuid5` over the image reference so a repeated release replays idempotently.
 Registering a different declaration under an existing id returns 409
 `image_conflict`; identity fields are immutable, matching the database
-trigger on `enterprise_images`. Setting the default image requires a
+trigger on `team_images`. Setting the default image requires a
 registered and enabled official image, otherwise 404 `image_not_found` or 409
 `image_unavailable`. New runtime clusters read the default from `site_config`
 at creation time, so a default change takes effect immediately without a

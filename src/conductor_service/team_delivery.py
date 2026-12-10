@@ -1,4 +1,4 @@
-"""Durable delivery and observation of enterprise tasks on managed Podium instances."""
+"""Durable delivery and observation of team tasks on managed Podium instances."""
 
 from __future__ import annotations
 
@@ -17,9 +17,9 @@ import aiohttp
 import asyncpg
 
 from conductor_service.db import Database
-from conductor_service.enterprise_resources import ResourceReconcileError
-from conductor_service.enterprise_scheduler import EnterpriseScheduler, RuntimeOperation
-from conductor_service.enterprise_store import EndpointSnapshot, EnterpriseStore
+from conductor_service.team_resources import ResourceReconcileError
+from conductor_service.team_scheduler import RuntimeOperation, TeamScheduler
+from conductor_service.team_store import EndpointSnapshot, TeamStore
 
 logger = logging.getLogger(__name__)
 
@@ -178,7 +178,7 @@ class ManagedPodiumClient:
 
 @dataclass(frozen=True)
 class DispatchClaim:
-    enterprise_id: str
+    team_id: str
     task_id: str
     instance_id: str
     claim_id: str
@@ -186,7 +186,7 @@ class DispatchClaim:
 
 @dataclass(frozen=True)
 class DeliveryContext:
-    enterprise_id: str
+    team_id: str
     task_id: str
     session_id: str
     session_seq: int
@@ -206,7 +206,7 @@ class DeliveryContext:
 
 @dataclass(frozen=True)
 class PendingAnswer:
-    enterprise_id: str
+    team_id: str
     answer_id: str
     task_id: str
     instance_id: str
@@ -216,14 +216,14 @@ class PendingAnswer:
     answer: dict[str, object]
 
 
-class EnterpriseDelivery:
+class TeamDelivery:
     """Coordinate idempotent private delivery while Site remains the durable query source."""
 
     def __init__(
         self,
         database: Database,
-        store: EnterpriseStore,
-        scheduler: EnterpriseScheduler,
+        store: TeamStore,
+        scheduler: TeamScheduler,
         client: ManagedPodiumClient,
         resolve_instance: ManagedInstanceResolver,
     ) -> None:
@@ -244,9 +244,9 @@ class EnterpriseDelivery:
                     except asyncio.CancelledError:
                         raise
                     except Exception:
-                        logger.exception("enterprise delivery iteration failed")
+                        logger.exception("team delivery iteration failed")
                 round_task = asyncio.create_task(
-                    self.run_once(datetime.now(UTC)), name="enterprise-delivery-round"
+                    self.run_once(datetime.now(UTC)), name="team-delivery-round"
                 )
                 rounds.add(round_task)
                 await asyncio.sleep(poll_interval)
@@ -271,8 +271,8 @@ class EnterpriseDelivery:
         claim_until = now + _CLAIM_LIFETIME
         async with self._db.pool.acquire() as connection, connection.transaction():
             rows = await connection.fetch(
-                "SELECT enterprise_id, id, instance_id"
-                " FROM enterprise_agent_tasks"
+                "SELECT team_id, id, instance_id"
+                " FROM team_agent_tasks"
                 " WHERE admitted AND accepted_boot_id IS NULL"
                 "   AND state IN ('dispatching', 'runtime_unconfirmed')"
                 "   AND (dispatch_claim_until IS NULL OR dispatch_claim_until <= $1)"
@@ -284,10 +284,10 @@ class EnterpriseDelivery:
             for row in rows:
                 claim_id = uuid.uuid4()
                 updated = await connection.fetchval(
-                    "UPDATE enterprise_agent_tasks"
+                    "UPDATE team_agent_tasks"
                     " SET dispatch_claim_id = $3, dispatch_claim_until = $4"
-                    " WHERE enterprise_id = $1 AND id = $2 AND admitted RETURNING id",
-                    row["enterprise_id"],
+                    " WHERE team_id = $1 AND id = $2 AND admitted RETURNING id",
+                    row["team_id"],
                     row["id"],
                     claim_id,
                     claim_until,
@@ -295,7 +295,7 @@ class EnterpriseDelivery:
                 if updated is not None:
                     claims.append(
                         DispatchClaim(
-                            str(row["enterprise_id"]),
+                            str(row["team_id"]),
                             str(row["id"]),
                             str(row["instance_id"]),
                             str(claim_id),
@@ -306,24 +306,24 @@ class EnterpriseDelivery:
     async def request_cancel(
         self,
         *,
-        enterprise_id: str,
+        team_id: str,
         task_id: str,
         reason: Literal["user_cancelled", "deadline_exceeded"],
         now: datetime,
     ) -> str | None:
-        enterprise_uuid = uuid.UUID(enterprise_id)
+        team_uuid = uuid.UUID(team_id)
         task_uuid = uuid.UUID(task_id)
         target = "timed_out" if reason == "deadline_exceeded" else "cancelled"
         async with self._db.pool.acquire() as connection, connection.transaction():
-            await EnterpriseScheduler._lock_enterprise(connection, enterprise_uuid)
+            await TeamScheduler._lock_team(connection, team_uuid)
             await connection.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
                 self._task_lock_name(task_uuid),
             )
             row = await connection.fetchrow(
-                "SELECT session_id, state, admitted, phase FROM enterprise_agent_tasks"
-                " WHERE enterprise_id = $1 AND id = $2 FOR UPDATE",
-                enterprise_uuid,
+                "SELECT session_id, state, admitted, phase FROM team_agent_tasks"
+                " WHERE team_id = $1 AND id = $2 FOR UPDATE",
+                team_uuid,
                 task_uuid,
             )
             if row is None:
@@ -334,11 +334,11 @@ class EnterpriseDelivery:
                 return row["state"]
             if not row["admitted"]:
                 await connection.execute(
-                    "UPDATE enterprise_agent_tasks"
+                    "UPDATE team_agent_tasks"
                     " SET state = $3, terminal_target = $3, processes_reaped = true,"
                     " error_code = $4, error_message = $5, finished_at = $6, updated_at = $6"
-                    " WHERE enterprise_id = $1 AND id = $2",
-                    enterprise_uuid,
+                    " WHERE team_id = $1 AND id = $2",
+                    team_uuid,
                     task_uuid,
                     target,
                     reason,
@@ -347,17 +347,17 @@ class EnterpriseDelivery:
                     else "task was cancelled before admission",
                     now,
                 )
-                await EnterpriseScheduler._activate_next_head(
-                    connection, enterprise_uuid, row["session_id"], now
+                await TeamScheduler._activate_next_head(
+                    connection, team_uuid, row["session_id"], now
                 )
                 return target
             await connection.execute(
-                "UPDATE enterprise_agent_tasks"
+                "UPDATE team_agent_tasks"
                 " SET state = 'cancelling', terminal_target = COALESCE(terminal_target, $3),"
                 " cancel_requested_at = COALESCE(cancel_requested_at, $4),"
                 " error_code = COALESCE(error_code, $5), updated_at = $4"
-                " WHERE enterprise_id = $1 AND id = $2",
-                enterprise_uuid,
+                " WHERE team_id = $1 AND id = $2",
+                team_uuid,
                 task_uuid,
                 target,
                 now,
@@ -368,7 +368,7 @@ class EnterpriseDelivery:
     async def enqueue_answer(
         self,
         *,
-        enterprise_id: str,
+        team_id: str,
         task_id: str,
         answer_id: str,
         waiting_revision: str,
@@ -380,7 +380,7 @@ class EnterpriseDelivery:
         if connection is None:
             async with self._db.pool.acquire() as acquired, acquired.transaction():
                 return await self.enqueue_answer(
-                    enterprise_id=enterprise_id,
+                    team_id=team_id,
                     task_id=task_id,
                     answer_id=answer_id,
                     waiting_revision=waiting_revision,
@@ -389,14 +389,13 @@ class EnterpriseDelivery:
                     now=now,
                     connection=acquired,
                 )
-        enterprise_uuid = uuid.UUID(enterprise_id)
+        team_uuid = uuid.UUID(team_id)
         task_uuid = uuid.UUID(task_id)
         answer_uuid = uuid.UUID(answer_id)
         revision_uuid = uuid.UUID(waiting_revision)
         task = await connection.fetchrow(
-            "SELECT state, waiting FROM enterprise_agent_tasks"
-            " WHERE enterprise_id = $1 AND id = $2 FOR UPDATE",
-            enterprise_uuid,
+            "SELECT state, waiting FROM team_agent_tasks WHERE team_id = $1 AND id = $2 FOR UPDATE",
+            team_uuid,
             task_uuid,
         )
         if task is None:
@@ -409,11 +408,11 @@ class EnterpriseDelivery:
         ):
             return "not_waiting"
         await connection.execute(
-            "INSERT INTO enterprise_task_answers("
-            " enterprise_id, id, task_id, waiting_revision, answer, request_hash,"
+            "INSERT INTO team_task_answers("
+            " team_id, id, task_id, waiting_revision, answer, request_hash,"
             " state, created_at, updated_at)"
             " VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $7)",
-            enterprise_uuid,
+            team_uuid,
             answer_uuid,
             task_uuid,
             revision_uuid,
@@ -423,16 +422,16 @@ class EnterpriseDelivery:
         )
         return "pending"
 
-    async def get_task(self, enterprise_id: str, task_id: str) -> asyncpg.Record | None:
+    async def get_task(self, team_id: str, task_id: str) -> asyncpg.Record | None:
         return await self._db.pool.fetchrow(
-            "SELECT * FROM enterprise_agent_tasks WHERE enterprise_id = $1 AND id = $2",
-            uuid.UUID(enterprise_id),
+            "SELECT * FROM team_agent_tasks WHERE team_id = $1 AND id = $2",
+            uuid.UUID(team_id),
             uuid.UUID(task_id),
         )
 
     async def list_tasks(
         self,
-        enterprise_id: str,
+        team_id: str,
         *,
         session_id: str | None = None,
         state: str | None = None,
@@ -441,24 +440,24 @@ class EnterpriseDelivery:
     ) -> tuple[list[asyncpg.Record], int]:
         if not 1 <= limit <= 100 or offset < 0:
             raise ValueError("task pagination is invalid")
-        enterprise_uuid = uuid.UUID(enterprise_id)
+        team_uuid = uuid.UUID(team_id)
         session_uuid = uuid.UUID(session_id) if session_id is not None else None
         rows = await self._db.pool.fetch(
-            "SELECT * FROM enterprise_agent_tasks"
-            " WHERE enterprise_id = $1 AND ($2::uuid IS NULL OR session_id = $2)"
+            "SELECT * FROM team_agent_tasks"
+            " WHERE team_id = $1 AND ($2::uuid IS NULL OR session_id = $2)"
             "   AND ($3::text IS NULL OR state = $3)"
             " ORDER BY created_at DESC, id DESC LIMIT $4 OFFSET $5",
-            enterprise_uuid,
+            team_uuid,
             session_uuid,
             state,
             limit,
             offset,
         )
         total = await self._db.pool.fetchval(
-            "SELECT COUNT(*) FROM enterprise_agent_tasks"
-            " WHERE enterprise_id = $1 AND ($2::uuid IS NULL OR session_id = $2)"
+            "SELECT COUNT(*) FROM team_agent_tasks"
+            " WHERE team_id = $1 AND ($2::uuid IS NULL OR session_id = $2)"
             "   AND ($3::text IS NULL OR state = $3)",
-            enterprise_uuid,
+            team_uuid,
             session_uuid,
             state,
         )
@@ -472,7 +471,7 @@ class EnterpriseDelivery:
             self._renew_claim(claim), name=f"dispatch-claim-{claim.task_id}"
         )
         try:
-            connection = await self._resolve_connection(context.enterprise_id, context.instance_id)
+            connection = await self._resolve_connection(context.team_id, context.instance_id)
             if connection is None:
                 await self._mark_unconfirmed(
                     context, "runtime_unreachable", "runtime is unavailable"
@@ -531,7 +530,7 @@ class EnterpriseDelivery:
                 await renewal
 
     async def _observe_context(self, context: DeliveryContext) -> None:
-        connection = await self._resolve_connection(context.enterprise_id, context.instance_id)
+        connection = await self._resolve_connection(context.team_id, context.instance_id)
         if connection is None:
             await self._mark_unconfirmed(context, "runtime_unreachable", "runtime is unavailable")
             return
@@ -555,7 +554,7 @@ class EnterpriseDelivery:
             await self._mark_unconfirmed(context, code, "runtime operation could not be confirmed")
 
     async def _deliver_answer(self, answer: PendingAnswer) -> None:
-        connection = await self._resolve_connection(answer.enterprise_id, answer.instance_id)
+        connection = await self._resolve_connection(answer.team_id, answer.instance_id)
         if connection is None:
             return
         try:
@@ -582,14 +581,14 @@ class EnterpriseDelivery:
         await self._reconcile_answer_result(answer)
 
     async def _resolve_connection(
-        self, enterprise_id: str, instance_id: str
+        self, team_id: str, instance_id: str
     ) -> ManagedInstanceConnection | None:
         try:
-            return await self._resolve_instance(enterprise_id, instance_id)
+            return await self._resolve_instance(team_id, instance_id)
         except ResourceReconcileError as exc:
             logger.warning(
-                "managed instance resolution failed for enterprise %s instance %s: %s",
-                enterprise_id,
+                "managed instance resolution failed for team %s instance %s: %s",
+                team_id,
                 instance_id,
                 exc.code,
             )
@@ -597,7 +596,7 @@ class EnterpriseDelivery:
 
     async def _record(self, context: DeliveryContext, operation: RuntimeOperation) -> bool:
         recorded = await self._scheduler.record_runtime_operation(
-            enterprise_id=context.enterprise_id,
+            team_id=context.team_id,
             task_id=context.task_id,
             instance_id=context.instance_id,
             expected_boot_id=context.boot_id,
@@ -616,14 +615,14 @@ class EnterpriseDelivery:
     async def _mark_unconfirmed(self, context: DeliveryContext, code: str, message: str) -> None:
         now = datetime.now(UTC)
         await self._db.pool.execute(
-            "UPDATE enterprise_agent_tasks"
+            "UPDATE team_agent_tasks"
             " SET state = CASE WHEN terminal_target IS NULL"
             "   THEN 'runtime_unconfirmed' ELSE 'cancelling' END,"
             " error_code = $3, error_message = $4,"
             " dispatch_claim_id = NULL, dispatch_claim_until = NULL, updated_at = $5"
-            " WHERE enterprise_id = $1 AND id = $2 AND admitted"
+            " WHERE team_id = $1 AND id = $2 AND admitted"
             "   AND instance_id = $6 AND owner_epoch = $7",
-            uuid.UUID(context.enterprise_id),
+            uuid.UUID(context.team_id),
             uuid.UUID(context.task_id),
             code,
             message,
@@ -637,10 +636,10 @@ class EnterpriseDelivery:
             await asyncio.sleep(_CLAIM_RENEWAL_SECONDS)
             now = datetime.now(UTC)
             updated = await self._db.pool.fetchval(
-                "UPDATE enterprise_agent_tasks SET dispatch_claim_until = $4"
-                " WHERE enterprise_id = $1 AND id = $2 AND dispatch_claim_id = $3"
+                "UPDATE team_agent_tasks SET dispatch_claim_until = $4"
+                " WHERE team_id = $1 AND id = $2 AND dispatch_claim_id = $3"
                 "   AND admitted RETURNING id",
-                uuid.UUID(claim.enterprise_id),
+                uuid.UUID(claim.team_id),
                 uuid.UUID(claim.task_id),
                 uuid.UUID(claim.claim_id),
                 now + _CLAIM_LIFETIME,
@@ -658,20 +657,20 @@ class EnterpriseDelivery:
             else (uuid.UUID(task_id),)
         )
         row = await self._db.pool.fetchrow(
-            "SELECT t.enterprise_id, t.id, t.session_id, t.session_seq, t.instance_id,"
+            "SELECT t.team_id, t.id, t.session_id, t.session_seq, t.instance_id,"
             " t.owner_epoch, t.request_body, t.deadline_at, t.terminal_target,"
             " s.owner_boot_id, s.podium_session_id, s.provider, s.model,"
             " s.endpoint_snapshot, s.encrypted_api_key, s.workspace"
-            " FROM enterprise_agent_tasks t"
-            " JOIN enterprise_agent_sessions s"
-            "   ON s.enterprise_id = t.enterprise_id AND s.id = t.session_id"
+            " FROM team_agent_tasks t"
+            " JOIN team_agent_sessions s"
+            "   ON s.team_id = t.team_id AND s.id = t.session_id"
             " WHERE t.id = $1 AND t.admitted" + where_claim,
             *parameters,
         )
         if row is None or row["instance_id"] is None or row["owner_boot_id"] is None:
             return None
         return DeliveryContext(
-            enterprise_id=str(row["enterprise_id"]),
+            team_id=str(row["team_id"]),
             task_id=str(row["id"]),
             session_id=str(row["session_id"]),
             session_seq=int(row["session_seq"]),
@@ -691,7 +690,7 @@ class EnterpriseDelivery:
 
     async def _observation_targets(self, excluded_task_ids: set[str]) -> list[DeliveryContext]:
         rows = await self._db.pool.fetch(
-            "SELECT id FROM enterprise_agent_tasks"
+            "SELECT id FROM team_agent_tasks"
             " WHERE admitted AND (accepted_boot_id IS NOT NULL OR state = 'cancelling')"
             " ORDER BY observed_at NULLS FIRST, updated_at LIMIT $1",
             _MAX_OBSERVATION_TARGETS,
@@ -707,14 +706,14 @@ class EnterpriseDelivery:
 
     async def _pending_answers(self) -> list[PendingAnswer]:
         rows = await self._db.pool.fetch(
-            "SELECT a.enterprise_id, a.id AS answer_id, a.task_id, a.waiting_revision,"
+            "SELECT a.team_id, a.id AS answer_id, a.task_id, a.waiting_revision,"
             " a.answer, t.instance_id, t.owner_epoch,"
             " COALESCE(s.owner_boot_id, t.accepted_boot_id) AS delivery_boot_id"
-            " FROM enterprise_task_answers a"
-            " JOIN enterprise_agent_tasks t"
-            "   ON t.enterprise_id = a.enterprise_id AND t.id = a.task_id"
-            " JOIN enterprise_agent_sessions s"
-            "   ON s.enterprise_id = t.enterprise_id AND s.id = t.session_id"
+            " FROM team_task_answers a"
+            " JOIN team_agent_tasks t"
+            "   ON t.team_id = a.team_id AND t.id = a.task_id"
+            " JOIN team_agent_sessions s"
+            "   ON s.team_id = t.team_id AND s.id = t.session_id"
             " WHERE a.state = 'pending' AND t.instance_id IS NOT NULL"
             "   AND t.owner_epoch IS NOT NULL"
             "   AND COALESCE(s.owner_boot_id, t.accepted_boot_id) IS NOT NULL"
@@ -722,7 +721,7 @@ class EnterpriseDelivery:
         )
         return [
             PendingAnswer(
-                enterprise_id=str(row["enterprise_id"]),
+                team_id=str(row["team_id"]),
                 answer_id=str(row["answer_id"]),
                 task_id=str(row["task_id"]),
                 instance_id=str(row["instance_id"]),
@@ -741,10 +740,10 @@ class EnterpriseDelivery:
         if not exists:
             return
         rows = await self._db.pool.fetch(
-            "SELECT a.enterprise_id, a.id, managed.result_json"
-            " FROM enterprise_task_answers a"
+            "SELECT a.team_id, a.id, managed.result_json"
+            " FROM team_task_answers a"
             " JOIN podium_runtime.managed_answers managed"
-            "   ON managed.enterprise_id = a.enterprise_id AND managed.answer_id = a.id"
+            "   ON managed.team_id = a.team_id AND managed.answer_id = a.id"
             " WHERE a.state = 'pending'"
         )
         for row in rows:
@@ -754,7 +753,7 @@ class EnterpriseDelivery:
             accepted = result["accepted"] is True
             code = result.get("code")
             await self._set_answer_result(
-                row["enterprise_id"],
+                row["team_id"],
                 row["id"],
                 accepted=accepted,
                 code=code if isinstance(code, str) else None,
@@ -768,8 +767,8 @@ class EnterpriseDelivery:
             return False
         row = await self._db.pool.fetchrow(
             "SELECT result_json FROM podium_runtime.managed_answers"
-            " WHERE enterprise_id = $1 AND answer_id = $2",
-            uuid.UUID(answer.enterprise_id),
+            " WHERE team_id = $1 AND answer_id = $2",
+            uuid.UUID(answer.team_id),
             uuid.UUID(answer.answer_id),
         )
         result = _json_object(row["result_json"]) if row is not None else None
@@ -778,7 +777,7 @@ class EnterpriseDelivery:
         accepted = result["accepted"] is True
         code = result.get("code")
         await self._set_answer_result(
-            uuid.UUID(answer.enterprise_id),
+            uuid.UUID(answer.team_id),
             uuid.UUID(answer.answer_id),
             accepted=accepted,
             code=code if isinstance(code, str) else None,
@@ -787,17 +786,17 @@ class EnterpriseDelivery:
 
     async def _set_answer_result(
         self,
-        enterprise_id: uuid.UUID,
+        team_id: uuid.UUID,
         answer_id: uuid.UUID,
         *,
         accepted: bool,
         code: str | None,
     ) -> None:
         await self._db.pool.execute(
-            "UPDATE enterprise_task_answers"
+            "UPDATE team_task_answers"
             " SET state = $3, result_code = $4, updated_at = $5"
-            " WHERE enterprise_id = $1 AND id = $2 AND state = 'pending'",
-            enterprise_id,
+            " WHERE team_id = $1 AND id = $2 AND state = 'pending'",
+            team_id,
             answer_id,
             "accepted" if accepted else "rejected",
             code,
@@ -808,9 +807,9 @@ class EnterpriseDelivery:
         self, answer: PendingAnswer, state: Literal["accepted", "rejected"], code: str | None
     ) -> None:
         await self._db.pool.execute(
-            "UPDATE enterprise_task_answers SET state = $3, result_code = $4, updated_at = $5"
-            " WHERE enterprise_id = $1 AND id = $2 AND state = 'pending'",
-            uuid.UUID(answer.enterprise_id),
+            "UPDATE team_task_answers SET state = $3, result_code = $4, updated_at = $5"
+            " WHERE team_id = $1 AND id = $2 AND state = 'pending'",
+            uuid.UUID(answer.team_id),
             uuid.UUID(answer.answer_id),
             state,
             code,
@@ -832,11 +831,11 @@ class EnterpriseDelivery:
 
     @staticmethod
     def _task_lock_name(task_id: uuid.UUID) -> str:
-        return f"enterprise-task-http:{task_id}"
+        return f"team-task-http:{task_id}"
 
     def _task_payload(self, context: DeliveryContext) -> dict[str, object]:
         snapshot = EndpointSnapshot(context.endpoint_snapshot, context.encrypted_api_key)
-        api_key = self._store.decrypt_endpoint_snapshot(context.enterprise_id, snapshot)
+        api_key = self._store.decrypt_endpoint_snapshot(context.team_id, snapshot)
         llm = {
             key: context.endpoint_snapshot[key]
             for key in ("endpoint_id", "revision", "auth_mode", "protocol", "base_url")

@@ -27,10 +27,10 @@ clients. Its public behavior is defined in [`docs/api.md`](docs/api.md).
 - Fixed-window rate limits per IP / email / code / account.
 - PostgreSQL storage with an explicit schema version and transactional schema
   initialization.
-- Enterprise accounts with owner-managed IAM credentials, encrypted LLM
-  endpoint settings, persistent task queues, and per-enterprise Podium runtime
+- Team memberships with Owner-managed IAM credentials, encrypted LLM
+  endpoint settings, persistent task queues, and per-team Podium runtime
   clusters on Kubernetes.
-- Official and enterprise runtime images, optional registered RWX persistent
+- Official and team runtime images, optional registered RWX persistent
   volumes, session affinity, task status queries, cancellation, and answers to
   agent questions.
 
@@ -49,8 +49,8 @@ their different purposes:
 | Website browser | A seven-day website session cookie after password, Google, GitHub, or configured OIDC sign-in | The same cookie can open services owned by the signed-in account. Browser WebSockets and modifying requests must also satisfy the same-origin checks. |
 | Podium | A 30-day PAT after browser approval of a five-minute device code | The PAT registers this Podium and receives a reverse token. Only the reverse token can open `/connect/v1`; replacing it keeps the same device and service IDs. |
 | Native client, including C Major | A 30-day PAT after password or external App sign-in | The PAT lists services and requests a one-hour client token for one selected service. Only that client token is accepted by the bearer-authenticated proxy. |
-| Enterprise owner | The owner's existing website session or PAT | The owner can read every enterprise resource, configure runtime resources and LLM endpoints, and create, read, cancel, or answer tasks. Only the owner can manage IAM accounts and credentials. |
-| Enterprise IAM account | An `ei_` bearer credential issued once by the enterprise owner | Permissions are selected from `tasks:create`, `tasks:read`, `tasks:cancel`, `tasks:answer`, `config:read`, and `config:write`. A credential is valid only for its enterprise and until it expires, is revoked, or its IAM account is disabled. |
+| Team member | The member's existing website session or PAT | Every account receives a default Team and Owner membership on first successful authentication. Members can belong to multiple Teams; their role controls Team operations. |
+| Team IAM account | An `ei_` bearer credential issued once by a Team Owner | Permissions are selected from `tasks:create`, `tasks:read`, `tasks:cancel`, `tasks:answer`, `config:read`, and `config:write`. A credential is valid only for its Team and until it expires, is revoked, or its IAM account is disabled. |
 
 Revoking a PAT immediately removes its client tokens and closes the HTTP and
 WebSocket flows that use them. Deleting a Podium device also removes its
@@ -103,8 +103,8 @@ the `public` schema as follows:
 
 | Database state | Startup behavior |
 |---|---|
-| None of the 26 service table names exist | Create all tables and indexes, write `meta('schema_version', '4')`, and commit. |
-| All 26 names are ordinary tables and the version is `4` | Use the existing schema. |
+| None of the 30 service table names exist | Create all tables and indexes, write `meta('schema_version', '6')`, and commit. |
+| All 30 names are ordinary tables and the version is `6` | Use the existing schema. |
 | Any service table is missing, has the wrong object type, or has a missing or unsupported version | Stop before opening the listener. |
 | Connection or schema creation fails | Roll back the transaction and stop. |
 
@@ -114,9 +114,13 @@ The release database migration job applies the ordered SQL files under
 adding the App request fields, the one-time-code table, and its expiry index.
 `20261201_0003_service_tokens.sql` upgrades version 2 to version 3 by adding
 registration-key digests and the service-specific client-token table.
-`20261208_0004_enterprise_foundation.sql` upgrades version 3 to version 4 by
-adding enterprise ownership, IAM, endpoint, image, volume, runtime, session,
+`20261208_0004_team_foundation.sql` upgrades version 3 to version 4 by
+adding Team resources, membership, IAM, endpoint, image, volume, runtime, session,
 task, idempotency, answer, and scale-operation records.
+`20261210_0005_runtime_image_config.sql` adds dynamic runtime images and Site
+administration records. `20261210_0006_team_memberships.sql` removes the former
+business rows, completes Team naming, creates Owner memberships for retained
+Site users, and upgrades schema version 5 to version 6.
 The service verifies an existing schema but does not modify it during startup.
 
 This repository has no SQLite import path. The first PostgreSQL deployment
@@ -137,8 +141,8 @@ uv sync --locked
 ```
 
 Create an empty PostgreSQL database, set its connection URL, and start the
-service. The first service start creates the 26 tables and records schema
-version `4`; no separate schema command is required:
+service. The first service start creates the 30 tables and records schema
+version `6`; no separate schema command is required:
 
 ```bash
 createdb conductor_site
@@ -228,26 +232,25 @@ exchanges that code and its PKCE verifier at
 type used by password sign-in. The code is single-use and is stored only as a
 SHA-256 digest.
 
-### Enterprise runtime configuration
+### Team runtime configuration
 
-Enterprise APIs are always registered. Task records and IAM authentication use
+Team APIs are always registered. Task records and IAM authentication use
 PostgreSQL even when Kubernetes runtime settings are absent. Runtime-cluster,
 image, and volume requests return 503 until the complete runtime configuration
-is present. The provisioner list, queue limit, and two endpoint-encryption
-variables are independent of the runtime group. The encryption variables must
+is present. The queue limit and two endpoint-encryption variables are
+independent of the runtime group. The encryption variables must
 be set together. If any variable from `CONDUCTOR_SERVICE_DEFAULT_RUNTIME_IMAGE_ID`
 through `PODIUM_MEMORY_LIMIT_MIB` is present, every variable in that runtime
 group is required.
 
 | Environment variable | Meaning |
 |---|---|
-| `CONDUCTOR_SERVICE_ENTERPRISE_PROVISIONER_USER_IDS` | Comma-separated Site user UUIDs allowed to create enterprises |
-| `CONDUCTOR_SERVICE_ENTERPRISE_MAX_QUEUED_TASKS` | Maximum queued tasks per enterprise; default `10000` |
+| `CONDUCTOR_SERVICE_TEAM_MAX_QUEUED_TASKS` | Maximum queued tasks per team; default `10000` |
 | `CONDUCTOR_SERVICE_ENDPOINT_ENCRYPTION_KEYS` | Non-empty JSON object mapping key IDs to base64url-encoded 32-byte AES keys |
 | `CONDUCTOR_SERVICE_ENDPOINT_ENCRYPTION_ACTIVE_KEY_ID` | Key ID used for new and updated LLM endpoint secrets; both encryption variables must be set together |
 | `CONDUCTOR_SERVICE_DEFAULT_RUNTIME_IMAGE_ID` | UUID of the default item in the official image list |
 | `CONDUCTOR_SERVICE_OFFICIAL_RUNTIME_IMAGES` | JSON array of immutable official image declarations described below |
-| `CONDUCTOR_SERVICE_ENTERPRISE_NAMESPACE_PREFIX` | Lowercase DNS label prefix, 1–40 characters |
+| `CONDUCTOR_SERVICE_TEAM_NAMESPACE_PREFIX` | Lowercase DNS label prefix, 1–40 characters |
 | `PODIUM_STATE_STORAGE_CLASS` | Kubernetes storage class used for the default RWX state volume |
 | `PODIUM_STATE_STORAGE_SIZE_GIB` | Positive size in GiB for the default state volume |
 | `PODIUM_STATE_ACCESS_MODE` | Protected deployment contract value fixed to `ReadWriteMany`; the public API cannot change it |
@@ -263,7 +266,7 @@ versions contain `codex` and `opencode`; the entry point is
 `/opt/conductor/bin/runtime-start`; and the user is `10001:10001`.
 
 The default runtime driver uses the in-cluster Kubernetes service account. It
-creates one namespace per enterprise, a StatefulSet, a headless Service,
+creates one namespace per team, a StatefulSet, a headless Service,
 runtime credentials, and either the configured default RWX claim or a
 registered claim. Grant that service account only the resource permissions
 needed by these objects. The backing storage must support `ReadWriteMany`,
@@ -271,29 +274,29 @@ filesystem mode, durable writes, and `Retain` behavior.
 
 The Site deployment manifest supplies the worker `serviceAccountName` and the
 Site namespace. Kubernetes projects the worker token, CA certificate, and
-namespace into the Site Pod; enterprise IAM and runtime Pod credentials are
+namespace into the Site Pod; team IAM and runtime Pod credentials are
 not used to call the Kubernetes API. The deployment's protected RBAC manifests
 must create the cluster permission for namespaces under the configured prefix
 and define the namespace-scoped RoleBinding template or admission policy for
-every generated enterprise namespace. That binding must be effective before
+every generated team namespace. That binding must be effective before
 the worker creates runtime resources in the new namespace. The worker needs
 the resource permissions listed in
 [docs/api.md §9.8](docs/api.md#98-integration-sequence-and-operating-requirements),
 but it must not receive unrestricted cluster administrator access.
 
 The runtime driver creates the `podium-runtime` service account in each
-enterprise namespace and sets `automountServiceAccountToken: false` on both the
+team namespace and sets `automountServiceAccountToken: false` on both the
 service account and runtime Pods. It also creates an Opaque Secret named
 `podium-runtime`: `managed-token` is a new random Bearer credential generated
 by Site, and `database-url` comes from the protected Site database setting.
 The StatefulSet reads those two values into `PODIUM_MANAGED_TOKEN` and
 `PODIUM_MANAGED_DATABASE_URL`. This Secret is the source of private
-Site-to-Podium authentication; it is separate from enterprise IAM, LLM tokens,
+Site-to-Podium authentication; it is separate from team IAM, LLM tokens,
 and the repository-scoped registry pull Secret.
 
 Image upload requires a registry adapter that can issue credentials restricted
 to one repository, inspect OCI manifests and layers, and issue matching pull
-credentials. When enterprise runtime configuration is present, the default
+credentials. When team runtime configuration is present, the default
 Kubernetes runtime driver resolves the private Podium address and credential
 for each selected instance and the command-line service runs task delivery.
 The programmatic `serve` entry point also accepts an explicit instance resolver,
@@ -302,11 +305,11 @@ upload must provide a registry adapter whose repository-scoped credential
 service has been verified. Without that adapter, official images remain
 available but image-upload requests return `image_upload_unavailable`.
 
-Use the enterprise API in this order: create an enterprise, create an IAM
+Use the Team API in this order: create a Team, create an IAM
 account and its credential, configure an LLM endpoint, select an official image
-or complete an enterprise image upload, optionally register an existing RWX
+or complete a Team image upload, optionally register an existing RWX
 claim, create the runtime cluster, wait for `state: "ready"`, and then create a
-session with its first task. See [docs/api.md §9](docs/api.md#9-enterprise-api)
+session with its first task. See [docs/api.md §9](docs/api.md#9-team-api)
 for every request, response, permission, state, and idempotency rule.
 
 ## Test
@@ -363,7 +366,7 @@ in brief:
   `POST /services/{service_id}/client-tokens`, `DELETE /devices/{device_id}`;
 - external browser sign-in under `/api/conductor/auth/*`: `GET /providers`,
   `POST /{provider}/start`, `GET /{provider}/callback`;
-- enterprise APIs under `/api/conductor/enterprise/v1`: enterprise and IAM
+- team APIs under `/api/conductor/team/v1`: team and IAM
   administration, LLM endpoint configuration, image upload and selection,
   volume registration, runtime-cluster creation and scaling, and session/task
   creation, listing, cancellation, and answers;

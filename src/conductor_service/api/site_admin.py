@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 from aiohttp import web
 
 from conductor_service.api.common import bearer_token
-from conductor_service.api.enterprise import (
+from conductor_service.api.team import (
     _artifact_error,
     _canonical_uuid,
     _error,
@@ -27,10 +27,10 @@ from conductor_service.api.enterprise import (
     _response,
 )
 from conductor_service.config import official_runtime_image_from_mapping
-from conductor_service.enterprise_artifacts import ArtifactError
 from conductor_service.errors import bad_request, unauthorized
-from conductor_service.keys import KEY_DB, KEY_ENTERPRISE_ARTIFACTS
+from conductor_service.keys import KEY_DB, KEY_TEAM_ARTIFACTS
 from conductor_service.site_admin import authenticate_admin_token
+from conductor_service.team_artifacts import ArtifactError
 
 SITE_ADMIN_API_PREFIX = "/api/conductor/site-admin/v1"
 
@@ -64,7 +64,7 @@ async def handle_register_runtime_image(request: web.Request) -> web.Response:
     reject = await _admin(request)
     if reject is not None:
         return reject
-    artifacts = request.app.get(KEY_ENTERPRISE_ARTIFACTS)
+    artifacts = request.app.get(KEY_TEAM_ARTIFACTS)
     if artifacts is None:
         return _error(503, "image_upload_unavailable", "runtime images are not configured")
     body = await _request_mapping(request)
@@ -85,7 +85,7 @@ async def handle_list_runtime_images(request: web.Request) -> web.Response:
     reject = await _admin(request)
     if reject is not None:
         return reject
-    artifacts = request.app.get(KEY_ENTERPRISE_ARTIFACTS)
+    artifacts = request.app.get(KEY_TEAM_ARTIFACTS)
     if artifacts is None:
         return _error(503, "image_upload_unavailable", "runtime images are not configured")
     pagination = _pagination(request)
@@ -99,7 +99,7 @@ async def handle_set_default_image(request: web.Request) -> web.Response:
     reject = await _admin(request)
     if reject is not None:
         return reject
-    artifacts = request.app.get(KEY_ENTERPRISE_ARTIFACTS)
+    artifacts = request.app.get(KEY_TEAM_ARTIFACTS)
     if artifacts is None:
         return _error(503, "image_upload_unavailable", "runtime images are not configured")
     body = await _json_object(request, {"image_id"}, {"image_id"})

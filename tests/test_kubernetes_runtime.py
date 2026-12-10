@@ -7,21 +7,21 @@ from pathlib import Path
 
 import pytest
 
-from conductor_service.config import EnterpriseRuntimeConfig
-from conductor_service.enterprise_artifacts import RegistryCredentials
-from conductor_service.enterprise_resources import (
+from conductor_service.config import TeamRuntimeConfig
+from conductor_service.kubernetes_runtime import KubernetesRuntimeResourceDriver
+from conductor_service.team_artifacts import RegistryCredentials
+from conductor_service.team_resources import (
     ResourceReconcileError,
     RuntimeClusterDeclaration,
     RuntimeInstanceTarget,
 )
-from conductor_service.kubernetes_runtime import KubernetesRuntimeResourceDriver
 
 
 def _declaration() -> RuntimeClusterDeclaration:
     return RuntimeClusterDeclaration(
-        enterprise_id="ce92a299-9fb2-4ad0-a3ec-011ae85459ae",
+        team_id="ce92a299-9fb2-4ad0-a3ec-011ae85459ae",
         cluster_id="bb28b9bb-9732-4e0b-a4b3-a55ca2f5d709",
-        namespace="conductor-enterprise-bb28b9bb97324e0ba4b3",
+        namespace="conductor-team-bb28b9bb97324e0ba4b3",
         image_reference="registry.example.test/runtime@sha256:" + "a" * 64,
         private_image=False,
         claim_name="conductor-state-bb28b9bb97324e0ba4b3a55ca2f5d709",
@@ -54,10 +54,10 @@ def _driver() -> KubernetesRuntimeResourceDriver:
     )
 
 
-def _runtime_config() -> EnterpriseRuntimeConfig:
-    return EnterpriseRuntimeConfig(
+def _runtime_config() -> TeamRuntimeConfig:
+    return TeamRuntimeConfig(
         default_image_id="fc6edba7-409a-4c8d-bd7a-62143ba07ce4",
-        namespace_prefix="conductor-enterprise",
+        namespace_prefix="conductor-team",
         storage_class="rwx-storage",
         storage_size_gib=20,
         cpu_request_millicores=500,
@@ -99,7 +99,7 @@ async def test_managed_instance_resolves_to_stable_pod_address(monkeypatch) -> N
 
     assert connection is not None
     assert connection.base_url == (
-        "http://podium-0.podium.conductor-enterprise-ce92a2999fb24ad0a3ec.svc:4099"
+        "http://podium-0.podium.conductor-team-ce92a2999fb24ad0a3ec.svc:4099"
     )
     assert connection.token == "managed-token"
 
@@ -144,7 +144,7 @@ async def test_registered_volume_inspection_reads_claim_state(monkeypatch) -> No
         }
 
     monkeypatch.setattr(driver, "_get", get_claim)
-    observation = await driver.inspect_volume("enterprise", "shared-data")
+    observation = await driver.inspect_volume("team", "shared-data")
 
     assert observation is not None
     assert observation.bound is True
@@ -322,12 +322,12 @@ async def test_terminated_deleting_pod_confirms_stop_before_finalizer_removal(mo
 
     assert patches == [
         (
-            "/api/v1/namespaces/conductor-enterprise-bb28b9bb97324e0ba4b3/"
+            "/api/v1/namespaces/conductor-team-bb28b9bb97324e0ba4b3/"
             "configmaps/podium-stop-confirmations",
             {"data": {"1": target.boot_id}},
         ),
         (
-            "/api/v1/namespaces/conductor-enterprise-bb28b9bb97324e0ba4b3/pods/podium-1",
+            "/api/v1/namespaces/conductor-team-bb28b9bb97324e0ba4b3/pods/podium-1",
             {"metadata": {"finalizers": []}},
         ),
     ]

@@ -1,4 +1,4 @@
-"""PostgreSQL operations for enterprise ownership, IAM, endpoints, and request keys."""
+"""PostgreSQL operations for Team membership, IAM, endpoints, and request keys."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 import asyncpg
 
 from conductor_service.db import Database
-from conductor_service.enterprise_security import EndpointCipher
+from conductor_service.team_security import EndpointCipher
 
 
 @dataclass(frozen=True)
@@ -58,7 +58,7 @@ class _ConcurrentRequestKey(Exception):
     pass
 
 
-class EnterpriseStore:
+class TeamStore:
     def __init__(self, database: Database, endpoint_cipher: EndpointCipher | None) -> None:
         self._db = database
         self._endpoint_cipher = endpoint_cipher
@@ -74,98 +74,114 @@ class EnterpriseStore:
             )
         )
 
-    async def create_enterprise(
-        self, enterprise_id: str, name: str, owner_user_id: str, created_at: datetime
+    async def create_team(
+        self, team_id: str, name: str, user_id: str, created_at: datetime
     ) -> asyncpg.Record:
+        async with (
+            self._db.pool.acquire() as connection,
+            connection.transaction(isolation="read_committed"),
+        ):
+            row = await connection.fetchrow(
+                "INSERT INTO teams(id, name, created_at) VALUES ($1, $2, $3)"
+                " RETURNING id, name, created_at",
+                uuid.UUID(team_id),
+                name,
+                created_at,
+            )
+            await connection.execute(
+                "INSERT INTO team_memberships(team_id, user_id, role, created_at)"
+                " VALUES ($1, $2, 'owner', $3)",
+                uuid.UUID(team_id),
+                user_id,
+                created_at,
+            )
+            return row
+
+    async def get_team(self, team_id: str) -> asyncpg.Record | None:
         return await self._db.pool.fetchrow(
-            "INSERT INTO enterprises(id, name, owner_user_id, created_at)"
-            " VALUES ($1, $2, $3, $4)"
-            " RETURNING id, name, owner_user_id, created_at",
-            uuid.UUID(enterprise_id),
-            name,
-            owner_user_id,
-            created_at,
+            "SELECT id, name, created_at FROM teams WHERE id = $1",
+            uuid.UUID(team_id),
         )
 
-    async def get_enterprise(self, enterprise_id: str) -> asyncpg.Record | None:
-        return await self._db.pool.fetchrow(
-            "SELECT id, name, owner_user_id, created_at FROM enterprises WHERE id = $1",
-            uuid.UUID(enterprise_id),
-        )
-
-    async def list_enterprises_for_owner(
-        self, owner_user_id: str, limit: int, offset: int
+    async def list_teams_for_user(
+        self, user_id: str, limit: int, offset: int
     ) -> tuple[list[asyncpg.Record], int]:
         rows = await self._db.pool.fetch(
-            "SELECT id, name, owner_user_id, created_at FROM enterprises"
-            " WHERE owner_user_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3",
-            owner_user_id,
+            "SELECT t.id, t.name, t.created_at, m.role FROM team_memberships m"
+            " JOIN teams t ON t.id = m.team_id WHERE m.user_id = $1"
+            " ORDER BY m.created_at DESC, t.id DESC LIMIT $2 OFFSET $3",
+            user_id,
             limit,
             offset,
         )
         total = await self._db.pool.fetchval(
-            "SELECT COUNT(*) FROM enterprises WHERE owner_user_id = $1", owner_user_id
+            "SELECT COUNT(*) FROM team_memberships WHERE user_id = $1", user_id
         )
         return list(rows), int(total)
 
-    async def is_enterprise_owner(self, enterprise_id: str, user_id: str) -> bool:
-        return bool(
-            await self._db.pool.fetchval(
-                "SELECT EXISTS(SELECT 1 FROM enterprises WHERE id = $1 AND owner_user_id = $2)",
-                uuid.UUID(enterprise_id),
-                user_id,
-            )
+    async def membership_role(self, team_id: str, user_id: str) -> str | None:
+        return await self._db.pool.fetchval(
+            "SELECT role FROM team_memberships WHERE team_id = $1 AND user_id = $2",
+            uuid.UUID(team_id),
+            user_id,
+        )
+
+    async def rename_team(self, team_id: str, name: str) -> asyncpg.Record | None:
+        return await self._db.pool.fetchrow(
+            "UPDATE teams SET name = $2 WHERE id = $1 RETURNING id, name, created_at",
+            uuid.UUID(team_id),
+            name,
         )
 
     async def create_iam_account(
         self,
-        enterprise_id: str,
+        team_id: str,
         account_id: str,
         name: str,
         permissions: list[str],
         now: datetime,
     ) -> asyncpg.Record:
         return await self._db.pool.fetchrow(
-            "INSERT INTO enterprise_iam_accounts("
-            " enterprise_id, id, name, permissions, enabled, created_at, updated_at)"
+            "INSERT INTO team_iam_accounts("
+            " team_id, id, name, permissions, enabled, created_at, updated_at)"
             " VALUES ($1, $2, $3, $4, true, $5, $5)"
-            " RETURNING enterprise_id, id, name, permissions, enabled, created_at, updated_at",
-            uuid.UUID(enterprise_id),
+            " RETURNING team_id, id, name, permissions, enabled, created_at, updated_at",
+            uuid.UUID(team_id),
             uuid.UUID(account_id),
             name,
             permissions,
             now,
         )
 
-    async def get_iam_account(self, enterprise_id: str, account_id: str) -> asyncpg.Record | None:
+    async def get_iam_account(self, team_id: str, account_id: str) -> asyncpg.Record | None:
         return await self._db.pool.fetchrow(
-            "SELECT enterprise_id, id, name, permissions, enabled, created_at, updated_at"
-            " FROM enterprise_iam_accounts WHERE enterprise_id = $1 AND id = $2",
-            uuid.UUID(enterprise_id),
+            "SELECT team_id, id, name, permissions, enabled, created_at, updated_at"
+            " FROM team_iam_accounts WHERE team_id = $1 AND id = $2",
+            uuid.UUID(team_id),
             uuid.UUID(account_id),
         )
 
     async def list_iam_accounts(
-        self, enterprise_id: str, limit: int, offset: int
+        self, team_id: str, limit: int, offset: int
     ) -> tuple[list[asyncpg.Record], int]:
-        enterprise_uuid = uuid.UUID(enterprise_id)
+        team_uuid = uuid.UUID(team_id)
         rows = await self._db.pool.fetch(
-            "SELECT enterprise_id, id, name, permissions, enabled, created_at, updated_at"
-            " FROM enterprise_iam_accounts WHERE enterprise_id = $1"
+            "SELECT team_id, id, name, permissions, enabled, created_at, updated_at"
+            " FROM team_iam_accounts WHERE team_id = $1"
             " ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3",
-            enterprise_uuid,
+            team_uuid,
             limit,
             offset,
         )
         total = await self._db.pool.fetchval(
-            "SELECT COUNT(*) FROM enterprise_iam_accounts WHERE enterprise_id = $1",
-            enterprise_uuid,
+            "SELECT COUNT(*) FROM team_iam_accounts WHERE team_id = $1",
+            team_uuid,
         )
         return list(rows), int(total)
 
     async def update_iam_account(
         self,
-        enterprise_id: str,
+        team_id: str,
         account_id: str,
         *,
         name: str | None,
@@ -174,12 +190,12 @@ class EnterpriseStore:
         now: datetime,
     ) -> asyncpg.Record | None:
         return await self._db.pool.fetchrow(
-            "UPDATE enterprise_iam_accounts SET"
+            "UPDATE team_iam_accounts SET"
             " name = COALESCE($3, name), permissions = COALESCE($4, permissions),"
             " enabled = COALESCE($5, enabled), updated_at = $6"
-            " WHERE enterprise_id = $1 AND id = $2"
-            " RETURNING enterprise_id, id, name, permissions, enabled, created_at, updated_at",
-            uuid.UUID(enterprise_id),
+            " WHERE team_id = $1 AND id = $2"
+            " RETURNING team_id, id, name, permissions, enabled, created_at, updated_at",
+            uuid.UUID(team_id),
             uuid.UUID(account_id),
             name,
             permissions,
@@ -189,7 +205,7 @@ class EnterpriseStore:
 
     async def create_iam_credential(
         self,
-        enterprise_id: str,
+        team_id: str,
         credential_id: str,
         account_id: str,
         token_hash: bytes,
@@ -197,12 +213,12 @@ class EnterpriseStore:
         expires_at: datetime,
     ) -> asyncpg.Record | None:
         return await self._db.pool.fetchrow(
-            "INSERT INTO enterprise_iam_credentials("
-            " enterprise_id, id, iam_account_id, token_hash, created_at, expires_at, revoked_at)"
-            " SELECT $1, $2, id, $4, $5, $6, NULL FROM enterprise_iam_accounts"
-            " WHERE enterprise_id = $1 AND id = $3"
+            "INSERT INTO team_iam_credentials("
+            " team_id, id, iam_account_id, token_hash, created_at, expires_at, revoked_at)"
+            " SELECT $1, $2, id, $4, $5, $6, NULL FROM team_iam_accounts"
+            " WHERE team_id = $1 AND id = $3"
             " RETURNING id, iam_account_id, created_at, expires_at, revoked_at",
-            uuid.UUID(enterprise_id),
+            uuid.UUID(team_id),
             uuid.UUID(credential_id),
             uuid.UUID(account_id),
             token_hash,
@@ -211,41 +227,40 @@ class EnterpriseStore:
         )
 
     async def list_iam_credentials(
-        self, enterprise_id: str, account_id: str, limit: int, offset: int
+        self, team_id: str, account_id: str, limit: int, offset: int
     ) -> tuple[list[asyncpg.Record], int] | None:
-        enterprise_uuid = uuid.UUID(enterprise_id)
+        team_uuid = uuid.UUID(team_id)
         account_uuid = uuid.UUID(account_id)
-        if await self.get_iam_account(enterprise_id, account_id) is None:
+        if await self.get_iam_account(team_id, account_id) is None:
             return None
         rows = await self._db.pool.fetch(
             "SELECT id, iam_account_id, created_at, expires_at, revoked_at"
-            " FROM enterprise_iam_credentials"
-            " WHERE enterprise_id = $1 AND iam_account_id = $2"
+            " FROM team_iam_credentials"
+            " WHERE team_id = $1 AND iam_account_id = $2"
             " ORDER BY created_at DESC, id DESC LIMIT $3 OFFSET $4",
-            enterprise_uuid,
+            team_uuid,
             account_uuid,
             limit,
             offset,
         )
         total = await self._db.pool.fetchval(
-            "SELECT COUNT(*) FROM enterprise_iam_credentials"
-            " WHERE enterprise_id = $1 AND iam_account_id = $2",
-            enterprise_uuid,
+            "SELECT COUNT(*) FROM team_iam_credentials WHERE team_id = $1 AND iam_account_id = $2",
+            team_uuid,
             account_uuid,
         )
         return list(rows), int(total)
 
     async def revoke_iam_credential(
         self,
-        enterprise_id: str,
+        team_id: str,
         account_id: str,
         credential_id: str,
         revoked_at: datetime,
     ) -> bool:
         credential = await self._db.pool.fetchval(
-            "UPDATE enterprise_iam_credentials SET revoked_at = COALESCE(revoked_at, $4)"
-            " WHERE enterprise_id = $1 AND iam_account_id = $2 AND id = $3 RETURNING id",
-            uuid.UUID(enterprise_id),
+            "UPDATE team_iam_credentials SET revoked_at = COALESCE(revoked_at, $4)"
+            " WHERE team_id = $1 AND iam_account_id = $2 AND id = $3 RETURNING id",
+            uuid.UUID(team_id),
             uuid.UUID(account_id),
             uuid.UUID(credential_id),
             revoked_at,
@@ -254,11 +269,11 @@ class EnterpriseStore:
 
     async def authenticate_iam(self, token_hash: bytes, now: datetime) -> asyncpg.Record | None:
         return await self._db.pool.fetchrow(
-            "SELECT c.id AS credential_id, a.id AS iam_account_id, a.enterprise_id,"
+            "SELECT c.id AS credential_id, a.id AS iam_account_id, a.team_id,"
             " a.permissions, c.expires_at"
-            " FROM enterprise_iam_credentials c"
-            " JOIN enterprise_iam_accounts a"
-            "   ON a.enterprise_id = c.enterprise_id AND a.id = c.iam_account_id"
+            " FROM team_iam_credentials c"
+            " JOIN team_iam_accounts a"
+            "   ON a.team_id = c.team_id AND a.id = c.iam_account_id"
             " WHERE c.token_hash = $1 AND c.expires_at > $2"
             "   AND c.revoked_at IS NULL AND a.enabled",
             token_hash,
@@ -267,7 +282,7 @@ class EnterpriseStore:
 
     async def create_endpoint(
         self,
-        enterprise_id: str,
+        team_id: str,
         endpoint_id: str,
         *,
         name: str,
@@ -280,15 +295,15 @@ class EnterpriseStore:
         now: datetime,
     ) -> asyncpg.Record:
         cipher = self._require_cipher()
-        encrypted = cipher.encrypt(api_key, enterprise_id, endpoint_id, 1)
+        encrypted = cipher.encrypt(api_key, team_id, endpoint_id, 1)
         return await self._db.pool.fetchrow(
-            "INSERT INTO enterprise_llm_endpoints("
-            " enterprise_id, id, name, provider, auth_mode, protocol, base_url, models,"
+            "INSERT INTO team_llm_endpoints("
+            " team_id, id, name, provider, auth_mode, protocol, base_url, models,"
             " encrypted_api_key, revision, enabled, created_at, updated_at)"
             " VALUES ($1, $2, $3, $4, 'token', $5, $6, $7, $8, 1, $9, $10, $10)"
-            " RETURNING enterprise_id, id, name, provider, auth_mode, protocol, base_url,"
+            " RETURNING team_id, id, name, provider, auth_mode, protocol, base_url,"
             " models, revision, enabled, created_at, updated_at",
-            uuid.UUID(enterprise_id),
+            uuid.UUID(team_id),
             uuid.UUID(endpoint_id),
             name,
             provider,
@@ -300,51 +315,51 @@ class EnterpriseStore:
             now,
         )
 
-    async def get_endpoint(self, enterprise_id: str, endpoint_id: str) -> asyncpg.Record | None:
+    async def get_endpoint(self, team_id: str, endpoint_id: str) -> asyncpg.Record | None:
         return await self._db.pool.fetchrow(
-            "SELECT enterprise_id, id, name, provider, auth_mode, protocol, base_url,"
+            "SELECT team_id, id, name, provider, auth_mode, protocol, base_url,"
             " models, revision, enabled, created_at, updated_at"
-            " FROM enterprise_llm_endpoints WHERE enterprise_id = $1 AND id = $2",
-            uuid.UUID(enterprise_id),
+            " FROM team_llm_endpoints WHERE team_id = $1 AND id = $2",
+            uuid.UUID(team_id),
             uuid.UUID(endpoint_id),
         )
 
     async def list_endpoints(
-        self, enterprise_id: str, limit: int, offset: int
+        self, team_id: str, limit: int, offset: int
     ) -> tuple[list[asyncpg.Record], int]:
-        enterprise_uuid = uuid.UUID(enterprise_id)
+        team_uuid = uuid.UUID(team_id)
         rows = await self._db.pool.fetch(
-            "SELECT enterprise_id, id, name, provider, auth_mode, protocol, base_url,"
+            "SELECT team_id, id, name, provider, auth_mode, protocol, base_url,"
             " models, revision, enabled, created_at, updated_at"
-            " FROM enterprise_llm_endpoints WHERE enterprise_id = $1"
+            " FROM team_llm_endpoints WHERE team_id = $1"
             " ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3",
-            enterprise_uuid,
+            team_uuid,
             limit,
             offset,
         )
         total = await self._db.pool.fetchval(
-            "SELECT COUNT(*) FROM enterprise_llm_endpoints WHERE enterprise_id = $1",
-            enterprise_uuid,
+            "SELECT COUNT(*) FROM team_llm_endpoints WHERE team_id = $1",
+            team_uuid,
         )
         return list(rows), int(total)
 
     async def update_endpoint(
         self,
-        enterprise_id: str,
+        team_id: str,
         endpoint_id: str,
         expected_revision: int,
         changes: dict[str, object],
         now: datetime,
     ) -> tuple[str, asyncpg.Record | None]:
         cipher = self._require_cipher()
-        enterprise_uuid = uuid.UUID(enterprise_id)
+        team_uuid = uuid.UUID(team_id)
         endpoint_uuid = uuid.UUID(endpoint_id)
         async with self._db.pool.acquire() as connection, connection.transaction():
             current = await connection.fetchrow(
                 "SELECT name, provider, protocol, base_url, models, encrypted_api_key,"
-                " revision, enabled FROM enterprise_llm_endpoints"
-                " WHERE enterprise_id = $1 AND id = $2 FOR UPDATE",
-                enterprise_uuid,
+                " revision, enabled FROM team_llm_endpoints"
+                " WHERE team_id = $1 AND id = $2 FOR UPDATE",
+                team_uuid,
                 endpoint_uuid,
             )
             if current is None:
@@ -355,21 +370,21 @@ class EnterpriseStore:
             if api_key_value is None:
                 api_key = cipher.decrypt(
                     bytes(current["encrypted_api_key"]),
-                    enterprise_id,
+                    team_id,
                     endpoint_id,
                     current["revision"],
                 )
             else:
                 api_key = str(api_key_value)
             revision = current["revision"] + 1
-            encrypted = cipher.encrypt(api_key, enterprise_id, endpoint_id, revision)
+            encrypted = cipher.encrypt(api_key, team_id, endpoint_id, revision)
             row = await connection.fetchrow(
-                "UPDATE enterprise_llm_endpoints SET name = $3, base_url = $4, models = $5,"
+                "UPDATE team_llm_endpoints SET name = $3, base_url = $4, models = $5,"
                 " encrypted_api_key = $6, revision = $7, enabled = $8, updated_at = $9"
-                " WHERE enterprise_id = $1 AND id = $2"
-                " RETURNING enterprise_id, id, name, provider, auth_mode, protocol, base_url,"
+                " WHERE team_id = $1 AND id = $2"
+                " RETURNING team_id, id, name, provider, auth_mode, protocol, base_url,"
                 " models, revision, enabled, created_at, updated_at",
-                enterprise_uuid,
+                team_uuid,
                 endpoint_uuid,
                 changes.get("name", current["name"]),
                 changes.get("base_url", current["base_url"]),
@@ -382,13 +397,13 @@ class EnterpriseStore:
             return "updated", row
 
     async def endpoint_snapshot(
-        self, enterprise_id: str, endpoint_id: str, model: str
+        self, team_id: str, endpoint_id: str, model: str
     ) -> EndpointSnapshot | None:
         row = await self._db.pool.fetchrow(
             "SELECT id, revision, provider, auth_mode, protocol, base_url, models,"
-            " encrypted_api_key FROM enterprise_llm_endpoints"
-            " WHERE enterprise_id = $1 AND id = $2 AND enabled",
-            uuid.UUID(enterprise_id),
+            " encrypted_api_key FROM team_llm_endpoints"
+            " WHERE team_id = $1 AND id = $2 AND enabled",
+            uuid.UUID(team_id),
             uuid.UUID(endpoint_id),
         )
         if row is None or model not in row["models"]:
@@ -404,11 +419,11 @@ class EnterpriseStore:
         }
         return EndpointSnapshot(snapshot, bytes(row["encrypted_api_key"]))
 
-    def decrypt_endpoint_snapshot(self, enterprise_id: str, snapshot: EndpointSnapshot) -> str:
+    def decrypt_endpoint_snapshot(self, team_id: str, snapshot: EndpointSnapshot) -> str:
         cipher = self._require_cipher()
         return cipher.decrypt(
             snapshot.encrypted_api_key,
-            enterprise_id,
+            team_id,
             str(snapshot.value["endpoint_id"]),
             int(snapshot.value["revision"]),
         )
@@ -416,7 +431,7 @@ class EnterpriseStore:
     async def execute_idempotent_request(
         self,
         *,
-        enterprise_id: str,
+        team_id: str,
         operation: str,
         parent_id: str,
         key: str,
@@ -428,15 +443,13 @@ class EnterpriseStore:
         The callback must use the supplied connection. A concurrent request-key
         winner rolls back this callback's writes before returning the stored result.
         """
-        enterprise_uuid = uuid.UUID(enterprise_id)
+        team_uuid = uuid.UUID(team_id)
         async with self._db.pool.acquire() as connection, connection.transaction():
             await connection.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))",
-                str(enterprise_uuid),
+                str(team_uuid),
             )
-            row = await self._request_key_row(
-                connection, enterprise_uuid, operation, parent_id, key
-            )
+            row = await self._request_key_row(connection, team_uuid, operation, parent_id, key)
             if row is not None:
                 return self._request_key_result(row, request_hash)
 
@@ -445,13 +458,13 @@ class EnterpriseStore:
                     resources = await create_resource(connection)
                     request_id = uuid.uuid4()
                     row = await connection.fetchrow(
-                        "INSERT INTO enterprise_request_keys("
-                        " enterprise_id, id, operation, parent_id, key, request_hash,"
+                        "INSERT INTO team_request_keys("
+                        " team_id, id, operation, parent_id, key, request_hash,"
                         " session_id, task_id, answer_id, created_at)"
                         " VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)"
-                        " ON CONFLICT(enterprise_id, operation, parent_id, key) DO NOTHING"
+                        " ON CONFLICT(team_id, operation, parent_id, key) DO NOTHING"
                         " RETURNING id, request_hash, session_id, task_id, answer_id",
-                        enterprise_uuid,
+                        team_uuid,
                         request_id,
                         operation,
                         parent_id,
@@ -465,9 +478,7 @@ class EnterpriseStore:
                     if row is None:
                         raise _ConcurrentRequestKey
             except _ConcurrentRequestKey:
-                row = await self._request_key_row(
-                    connection, enterprise_uuid, operation, parent_id, key
-                )
+                row = await self._request_key_row(connection, team_uuid, operation, parent_id, key)
                 assert row is not None
                 return self._request_key_result(row, request_hash)
 
@@ -477,7 +488,7 @@ class EnterpriseStore:
     async def get_idempotent_request(
         self,
         *,
-        enterprise_id: str,
+        team_id: str,
         operation: str,
         parent_id: str,
         key: str,
@@ -487,7 +498,7 @@ class EnterpriseStore:
         async with self._db.pool.acquire() as connection:
             row = await self._request_key_row(
                 connection,
-                uuid.UUID(enterprise_id),
+                uuid.UUID(team_id),
                 operation,
                 parent_id,
                 key,
@@ -497,16 +508,16 @@ class EnterpriseStore:
     @staticmethod
     async def _request_key_row(
         connection: asyncpg.Connection,
-        enterprise_id: uuid.UUID,
+        team_id: uuid.UUID,
         operation: str,
         parent_id: str,
         key: str,
     ) -> asyncpg.Record | None:
         return await connection.fetchrow(
             "SELECT id, request_hash, session_id, task_id, answer_id"
-            " FROM enterprise_request_keys"
-            " WHERE enterprise_id = $1 AND operation = $2 AND parent_id = $3 AND key = $4",
-            enterprise_id,
+            " FROM team_request_keys"
+            " WHERE team_id = $1 AND operation = $2 AND parent_id = $3 AND key = $4",
+            team_id,
             operation,
             parent_id,
             key,

@@ -9,20 +9,20 @@ import pytest
 import pytest_asyncio
 from aiohttp.test_utils import TestClient, TestServer
 
-from conductor_service.config import Config, EnterpriseRuntimeConfig
-from conductor_service.enterprise_resources import (
+from conductor_service.config import Config, TeamRuntimeConfig
+from conductor_service.keys import KEY_DB, KEY_TEAM_DELIVERY, KEY_TEAM_RESOURCES
+from conductor_service.kubernetes_runtime import KubernetesRuntimeResourceDriver
+from conductor_service.server import create_app
+from conductor_service.team_resources import (
     RuntimeClusterDeclaration,
     RuntimeInstanceObservation,
     RuntimeInstanceTarget,
     RuntimeResourceObservation,
     StorageObservation,
 )
-from conductor_service.keys import KEY_DB, KEY_ENTERPRISE_DELIVERY, KEY_ENTERPRISE_RESOURCES
-from conductor_service.kubernetes_runtime import KubernetesRuntimeResourceDriver
-from conductor_service.server import create_app
 from helpers import cookie_origin_headers, register_user
 
-PREFIX = "/api/conductor/enterprise/v1"
+PREFIX = "/api/conductor/team/v1"
 
 
 class MemoryRuntimeDriver:
@@ -106,9 +106,9 @@ class MemoryRuntimeDriver:
 @pytest_asyncio.fixture
 async def runtime_client(service_config: Config):
     image_id = uuid.uuid4()
-    runtime_config = EnterpriseRuntimeConfig(
+    runtime_config = TeamRuntimeConfig(
         default_image_id=str(image_id),
-        namespace_prefix="conductor-enterprise",
+        namespace_prefix="conductor-team",
         storage_class="rwx-test",
         storage_size_gib=20,
         cpu_request_millicores=500,
@@ -117,20 +117,20 @@ async def runtime_client(service_config: Config):
         memory_limit_mib=1024,
     )
     driver = MemoryRuntimeDriver()
-    config = dataclasses.replace(service_config, enterprise_runtime=runtime_config)
+    config = dataclasses.replace(service_config, team_runtime=runtime_config)
     async with TestClient(
         TestServer(
             create_app(
                 config,
-                start_enterprise_scheduler=False,
+                start_team_scheduler=False,
                 runtime_resource_driver=driver,
             )
         )
     ) as client:
         now = datetime.now(UTC)
         await client.app[KEY_DB].pool.execute(
-            "INSERT INTO enterprise_images("
-            " id, enterprise_id, base_image_id, name, reference, architecture,"
+            "INSERT INTO team_images("
+            " id, team_id, base_image_id, name, reference, architecture,"
             " runtime_contract_version, podium_version, baton_version, provider_versions,"
             " enabled, created_at)"
             " VALUES ($1, NULL, NULL, 'Official', $2, 'amd64', 1, '1.0', '1.0', $3, true, $4)",
@@ -148,26 +148,23 @@ async def runtime_client(service_config: Config):
         yield client, driver
 
 
-async def _enterprise(client: TestClient) -> tuple[str, str]:
+async def _team(client: TestClient) -> tuple[str, str]:
     status, user, cookie = await register_user(client)
     assert status == 201 and cookie is not None
     user_id = user["user"]["id"]
-    enterprise_id = uuid.uuid4()
-    await client.app[KEY_DB].pool.execute(
-        "INSERT INTO enterprises(id, name, owner_user_id, created_at) VALUES ($1, $2, $3, $4)",
-        enterprise_id,
-        "Runtime Company",
+    team_id = await client.app[KEY_DB].pool.fetchval(
+        "SELECT team_id FROM team_memberships WHERE user_id = $1 AND role = 'owner'",
         user_id,
-        datetime.now(UTC),
     )
-    return str(enterprise_id), cookie
+    await client.app[KEY_DB].pool.execute(
+        "UPDATE teams SET name = 'Runtime Company' WHERE id = $1", team_id
+    )
+    return str(team_id), cookie
 
 
-async def _create_cluster(
-    client: TestClient, enterprise_id: str, cookie: str, replicas: int = 5
-) -> dict:
+async def _create_cluster(client: TestClient, team_id: str, cookie: str, replicas: int = 5) -> dict:
     response = await client.post(
-        f"{PREFIX}/enterprises/{enterprise_id}/runtime-cluster",
+        f"{PREFIX}/teams/{team_id}/runtime-cluster",
         json={"replicas": replicas},
         headers=cookie_origin_headers(cookie),
     )
@@ -177,9 +174,9 @@ async def _create_cluster(
 
 @pytest.mark.asyncio
 async def test_runtime_configuration_installs_in_cluster_driver(service_config: Config) -> None:
-    runtime_config = EnterpriseRuntimeConfig(
+    runtime_config = TeamRuntimeConfig(
         default_image_id=str(uuid.uuid4()),
-        namespace_prefix="conductor-enterprise",
+        namespace_prefix="conductor-team",
         storage_class="rwx-test",
         storage_size_gib=20,
         cpu_request_millicores=500,
@@ -187,23 +184,21 @@ async def test_runtime_configuration_installs_in_cluster_driver(service_config: 
         memory_request_mib=512,
         memory_limit_mib=1024,
     )
-    config = dataclasses.replace(service_config, enterprise_runtime=runtime_config)
-    async with TestClient(
-        TestServer(create_app(config, start_enterprise_scheduler=False))
-    ) as client:
-        resources = client.app[KEY_ENTERPRISE_RESOURCES]
+    config = dataclasses.replace(service_config, team_runtime=runtime_config)
+    async with TestClient(TestServer(create_app(config, start_team_scheduler=False))) as client:
+        resources = client.app[KEY_TEAM_RESOURCES]
         assert isinstance(resources.driver, KubernetesRuntimeResourceDriver)
-        delivery = client.app[KEY_ENTERPRISE_DELIVERY]
+        delivery = client.app[KEY_TEAM_DELIVERY]
         assert delivery._resolve_instance == resources.driver.resolve_managed_instance
 
 
 @pytest.mark.asyncio
 async def test_default_rwx_storage_is_verified_before_runtime_creation(runtime_client) -> None:
     client, driver = runtime_client
-    enterprise_id, cookie = await _enterprise(client)
-    cluster = await _create_cluster(client, enterprise_id, cookie)
+    team_id, cookie = await _team(client)
+    cluster = await _create_cluster(client, team_id, cookie)
     assert cluster["state_storage"] == {
-        "mode": "enterprise_shared",
+        "mode": "team_shared",
         "persistent": True,
         "claim_name": f"conductor-state-{cluster['id'].replace('-', '')}",
         "claim_uid": None,
@@ -213,14 +208,14 @@ async def test_default_rwx_storage_is_verified_before_runtime_creation(runtime_c
         "retention": "Retain",
     }
     pending_scale = await client.post(
-        f"{PREFIX}/enterprises/{enterprise_id}/runtime-cluster/scale",
+        f"{PREFIX}/teams/{team_id}/runtime-cluster/scale",
         json={"replicas": 5},
         headers={**cookie_origin_headers(cookie), "Idempotency-Key": "initial-five"},
     )
     assert pending_scale.status == 202
     pending_operation = await pending_scale.json()
 
-    resources = client.app[KEY_ENTERPRISE_RESOURCES]
+    resources = client.app[KEY_TEAM_RESOURCES]
     driver.storage_verified = False
     await resources.run_once(datetime.now(UTC))
     assert driver.runtime_targets == []
@@ -228,10 +223,10 @@ async def test_default_rwx_storage_is_verified_before_runtime_creation(runtime_c
     driver.storage_verified = True
     await resources.run_once(datetime.now(UTC))
     assert driver.runtime_targets == [5]
-    operation = await resources.get_scale_operation(enterprise_id, pending_operation["id"])
+    operation = await resources.get_scale_operation(team_id, pending_operation["id"])
     assert operation["state"] == "completed"
     response = await client.get(
-        f"{PREFIX}/enterprises/{enterprise_id}/runtime-cluster",
+        f"{PREFIX}/teams/{team_id}/runtime-cluster",
         headers={"Cookie": f"conductor_session={cookie}"},
     )
     body = await response.json()
@@ -242,51 +237,50 @@ async def test_default_rwx_storage_is_verified_before_runtime_creation(runtime_c
 @pytest.mark.asyncio
 async def test_scale_5_to_8_to_3_releases_idle_owner_and_increments_epoch(runtime_client) -> None:
     client, driver = runtime_client
-    enterprise_id, cookie = await _enterprise(client)
-    cluster = await _create_cluster(client, enterprise_id, cookie)
-    resources = client.app[KEY_ENTERPRISE_RESOURCES]
+    team_id, cookie = await _team(client)
+    cluster = await _create_cluster(client, team_id, cookie)
+    resources = client.app[KEY_TEAM_RESOURCES]
     await resources.run_once(datetime.now(UTC))
 
     response = await client.post(
-        f"{PREFIX}/enterprises/{enterprise_id}/runtime-cluster/scale",
+        f"{PREFIX}/teams/{team_id}/runtime-cluster/scale",
         json={"replicas": 8},
         headers={**cookie_origin_headers(cookie), "Idempotency-Key": "up-to-eight"},
     )
     assert response.status == 202
     await resources.run_once(datetime.now(UTC))
     operation = await response.json()
-    stored = await resources.get_scale_operation(enterprise_id, operation["id"])
+    stored = await resources.get_scale_operation(team_id, operation["id"])
     assert stored["state"] == "completed"
 
     instance = await client.app[KEY_DB].pool.fetchrow(
-        "SELECT id, boot_id FROM enterprise_runtime_instances"
-        " WHERE enterprise_id = $1 AND ordinal = 7",
-        uuid.UUID(enterprise_id),
+        "SELECT id, boot_id FROM team_runtime_instances WHERE team_id = $1 AND ordinal = 7",
+        uuid.UUID(team_id),
     )
     endpoint_id = uuid.uuid4()
     session_id = uuid.uuid4()
     generation = uuid.uuid4()
     now = datetime.now(UTC)
     await client.app[KEY_DB].pool.execute(
-        "INSERT INTO enterprise_llm_endpoints("
-        " enterprise_id, id, name, provider, auth_mode, protocol, base_url, models,"
+        "INSERT INTO team_llm_endpoints("
+        " team_id, id, name, provider, auth_mode, protocol, base_url, models,"
         " encrypted_api_key, revision, enabled, created_at, updated_at)"
         " VALUES ($1, $2, 'Endpoint', 'codex', 'token', 'openai_responses',"
         " 'https://llm.example.test/v1', ARRAY['model-a'], $3, 1, true, $4, $4)",
-        uuid.UUID(enterprise_id),
+        uuid.UUID(team_id),
         endpoint_id,
         b"encrypted",
         now,
     )
     await client.app[KEY_DB].pool.execute(
-        "INSERT INTO enterprise_agent_sessions("
-        " enterprise_id, id, cluster_id, home_instance_id, owner_instance_id, owner_boot_id,"
+        "INSERT INTO team_agent_sessions("
+        " team_id, id, cluster_id, home_instance_id, owner_instance_id, owner_boot_id,"
         " owner_epoch, checkpoint_generation, checkpoint_manifest_sha256, provider, model,"
         " endpoint_id, endpoint_revision, endpoint_snapshot, encrypted_api_key, workspace,"
         " created_at, updated_at)"
         " VALUES ($1, $2, $3, $4, $4, $5, 4, $6, $7, 'codex', 'model-a', $8, 1, $9, $10,"
         " $11, $12, $12)",
-        uuid.UUID(enterprise_id),
+        uuid.UUID(team_id),
         session_id,
         uuid.UUID(cluster["id"]),
         instance["id"],
@@ -300,12 +294,12 @@ async def test_scale_5_to_8_to_3_releases_idle_owner_and_increments_epoch(runtim
         now,
     )
     await client.app[KEY_DB].pool.execute(
-        "INSERT INTO enterprise_agent_tasks("
-        " enterprise_id, id, session_id, session_seq, created_by_kind, created_by_id,"
+        "INSERT INTO team_agent_tasks("
+        " team_id, id, session_id, session_seq, created_by_kind, created_by_id,"
         " request_body, request_hash, state, ever_spawned, processes_reaped, deadline_at,"
         " created_at, updated_at)"
         " VALUES ($1, $2, $3, 1, 'user', 'test', $4, $5, 'completed', true, true, $6, $7, $7)",
-        uuid.UUID(enterprise_id),
+        uuid.UUID(team_id),
         uuid.uuid4(),
         session_id,
         json.dumps({"text": "done"}),
@@ -315,18 +309,18 @@ async def test_scale_5_to_8_to_3_releases_idle_owner_and_increments_epoch(runtim
     )
 
     response = await client.post(
-        f"{PREFIX}/enterprises/{enterprise_id}/runtime-cluster/scale",
+        f"{PREFIX}/teams/{team_id}/runtime-cluster/scale",
         json={"replicas": 3},
         headers={**cookie_origin_headers(cookie), "Idempotency-Key": "down-to-three"},
     )
     assert response.status == 202
     down = await response.json()
     await resources.run_once(datetime.now(UTC))
-    stored = await resources.get_scale_operation(enterprise_id, down["id"])
+    stored = await resources.get_scale_operation(team_id, down["id"])
     assert stored["state"] == "completed"
     session = await client.app[KEY_DB].pool.fetchrow(
         "SELECT owner_instance_id, owner_boot_id, home_instance_id, owner_epoch"
-        " FROM enterprise_agent_sessions WHERE id = $1",
+        " FROM team_agent_sessions WHERE id = $1",
         session_id,
     )
     assert session["owner_instance_id"] is None
@@ -339,38 +333,37 @@ async def test_scale_5_to_8_to_3_releases_idle_owner_and_increments_epoch(runtim
 @pytest.mark.asyncio
 async def test_active_task_blocks_drain_and_scale_requests_are_idempotent(runtime_client) -> None:
     client, driver = runtime_client
-    enterprise_id, cookie = await _enterprise(client)
-    cluster = await _create_cluster(client, enterprise_id, cookie)
-    resources = client.app[KEY_ENTERPRISE_RESOURCES]
+    team_id, cookie = await _team(client)
+    cluster = await _create_cluster(client, team_id, cookie)
+    resources = client.app[KEY_TEAM_RESOURCES]
     await resources.run_once(datetime.now(UTC))
     instance = await client.app[KEY_DB].pool.fetchrow(
-        "SELECT id, boot_id FROM enterprise_runtime_instances"
-        " WHERE enterprise_id = $1 AND ordinal = 4",
-        uuid.UUID(enterprise_id),
+        "SELECT id, boot_id FROM team_runtime_instances WHERE team_id = $1 AND ordinal = 4",
+        uuid.UUID(team_id),
     )
     endpoint_id = uuid.uuid4()
     session_id = uuid.uuid4()
     task_id = uuid.uuid4()
     now = datetime.now(UTC)
     await client.app[KEY_DB].pool.execute(
-        "INSERT INTO enterprise_llm_endpoints("
-        " enterprise_id, id, name, provider, auth_mode, protocol, base_url, models,"
+        "INSERT INTO team_llm_endpoints("
+        " team_id, id, name, provider, auth_mode, protocol, base_url, models,"
         " encrypted_api_key, revision, enabled, created_at, updated_at)"
         " VALUES ($1, $2, 'Endpoint', 'codex', 'token', 'openai_responses',"
         " 'https://llm.example.test/v1', ARRAY['model-a'], $3, 1, true, $4, $4)",
-        uuid.UUID(enterprise_id),
+        uuid.UUID(team_id),
         endpoint_id,
         b"encrypted",
         now,
     )
     await client.app[KEY_DB].pool.execute(
-        "INSERT INTO enterprise_agent_sessions("
-        " enterprise_id, id, cluster_id, home_instance_id, owner_instance_id, owner_boot_id,"
+        "INSERT INTO team_agent_sessions("
+        " team_id, id, cluster_id, home_instance_id, owner_instance_id, owner_boot_id,"
         " owner_epoch, provider, model, endpoint_id, endpoint_revision, endpoint_snapshot,"
         " encrypted_api_key, workspace, created_at, updated_at)"
         " VALUES ($1, $2, $3, $4, $4, $5, 1, 'codex', 'model-a', $6, 1, $7, $8, $9,"
         " $10, $10)",
-        uuid.UUID(enterprise_id),
+        uuid.UUID(team_id),
         session_id,
         uuid.UUID(cluster["id"]),
         instance["id"],
@@ -382,13 +375,13 @@ async def test_active_task_blocks_drain_and_scale_requests_are_idempotent(runtim
         now,
     )
     await client.app[KEY_DB].pool.execute(
-        "INSERT INTO enterprise_agent_tasks("
-        " enterprise_id, id, session_id, session_seq, created_by_kind, created_by_id,"
+        "INSERT INTO team_agent_tasks("
+        " team_id, id, session_id, session_seq, created_by_kind, created_by_id,"
         " request_body, request_hash, state, instance_id, owner_epoch, admitted,"
         " accepted_boot_id, ever_spawned, processes_reaped, deadline_at, created_at, updated_at)"
         " VALUES ($1, $2, $3, 1, 'user', 'test', $4, $5, 'waiting_input', $6, 1, true, $7,"
         " true, false, $8, $9, $9)",
-        uuid.UUID(enterprise_id),
+        uuid.UUID(team_id),
         task_id,
         session_id,
         json.dumps({"text": "wait"}),
@@ -399,30 +392,29 @@ async def test_active_task_blocks_drain_and_scale_requests_are_idempotent(runtim
         now,
     )
     await client.app[KEY_DB].pool.execute(
-        "UPDATE enterprise_agent_sessions SET active_task_id = $3"
-        " WHERE enterprise_id = $1 AND id = $2",
-        uuid.UUID(enterprise_id),
+        "UPDATE team_agent_sessions SET active_task_id = $3 WHERE team_id = $1 AND id = $2",
+        uuid.UUID(team_id),
         session_id,
         task_id,
     )
 
     headers = {**cookie_origin_headers(cookie), "Idempotency-Key": "blocked-downscale"}
     response = await client.post(
-        f"{PREFIX}/enterprises/{enterprise_id}/runtime-cluster/scale",
+        f"{PREFIX}/teams/{team_id}/runtime-cluster/scale",
         json={"replicas": 3},
         headers=headers,
     )
     assert response.status == 202
     operation = await response.json()
     replay = await client.post(
-        f"{PREFIX}/enterprises/{enterprise_id}/runtime-cluster/scale",
+        f"{PREFIX}/teams/{team_id}/runtime-cluster/scale",
         json={"replicas": 3},
         headers=headers,
     )
     assert replay.status == 202
     assert (await replay.json())["id"] == operation["id"]
     conflict = await client.post(
-        f"{PREFIX}/enterprises/{enterprise_id}/runtime-cluster/scale",
+        f"{PREFIX}/teams/{team_id}/runtime-cluster/scale",
         json={"replicas": 2},
         headers=headers,
     )
@@ -430,7 +422,7 @@ async def test_active_task_blocks_drain_and_scale_requests_are_idempotent(runtim
     assert (await conflict.json())["error"]["code"] == "idempotency_conflict"
 
     await resources.run_once(datetime.now(UTC))
-    stored = await resources.get_scale_operation(enterprise_id, operation["id"])
+    stored = await resources.get_scale_operation(team_id, operation["id"])
     assert stored["state"] == "draining"
     assert stored["blocked_sessions"] == 1
     assert stored["active_tasks"] == 1
@@ -440,21 +432,21 @@ async def test_active_task_blocks_drain_and_scale_requests_are_idempotent(runtim
 @pytest.mark.asyncio
 async def test_drain_observes_restarted_containers_before_admission(runtime_client) -> None:
     client, driver = runtime_client
-    enterprise_id, cookie = await _enterprise(client)
-    cluster = await _create_cluster(client, enterprise_id, cookie, replicas=5)
-    resources = client.app[KEY_ENTERPRISE_RESOURCES]
+    team_id, cookie = await _team(client)
+    cluster = await _create_cluster(client, team_id, cookie, replicas=5)
+    resources = client.app[KEY_TEAM_RESOURCES]
     await resources.run_once(datetime.now(UTC))
     instances = await client.app[KEY_DB].pool.fetch(
-        "SELECT ordinal, boot_id FROM enterprise_runtime_instances"
-        " WHERE enterprise_id = $1 AND cluster_id = $2 ORDER BY ordinal",
-        uuid.UUID(enterprise_id),
+        "SELECT ordinal, boot_id FROM team_runtime_instances"
+        " WHERE team_id = $1 AND cluster_id = $2 ORDER BY ordinal",
+        uuid.UUID(team_id),
         uuid.UUID(cluster["id"]),
     )
     driver.confirmed_stopped = {row["ordinal"]: str(row["boot_id"]) for row in instances}
     driver.boot_generation = 1
 
     response = await client.post(
-        f"{PREFIX}/enterprises/{enterprise_id}/runtime-cluster/scale",
+        f"{PREFIX}/teams/{team_id}/runtime-cluster/scale",
         json={"replicas": 3},
         headers={**cookie_origin_headers(cookie), "Idempotency-Key": "restart-downscale"},
     )
@@ -469,42 +461,42 @@ async def test_drain_observes_restarted_containers_before_admission(runtime_clie
     assert driver.runtime_targets[-2:] == [5, 3]
     assert driver.admission_calls == [((3, 4), "draining", operation["id"])]
     assert driver.admission_boots == [expected_boots]
-    stored = await resources.get_scale_operation(enterprise_id, operation["id"])
+    stored = await resources.get_scale_operation(team_id, operation["id"])
     assert stored["state"] == "completed"
 
 
 @pytest.mark.asyncio
 async def test_persisted_boot_stop_releases_idle_owner_after_restart(runtime_client) -> None:
     client, driver = runtime_client
-    enterprise_id, cookie = await _enterprise(client)
-    cluster = await _create_cluster(client, enterprise_id, cookie, replicas=1)
-    resources = client.app[KEY_ENTERPRISE_RESOURCES]
+    team_id, cookie = await _team(client)
+    cluster = await _create_cluster(client, team_id, cookie, replicas=1)
+    resources = client.app[KEY_TEAM_RESOURCES]
     await resources.run_once(datetime.now(UTC))
     instance = await client.app[KEY_DB].pool.fetchrow(
-        "SELECT id, boot_id FROM enterprise_runtime_instances WHERE enterprise_id = $1",
-        uuid.UUID(enterprise_id),
+        "SELECT id, boot_id FROM team_runtime_instances WHERE team_id = $1",
+        uuid.UUID(team_id),
     )
     endpoint_id = uuid.uuid4()
     session_id = uuid.uuid4()
     now = datetime.now(UTC)
     await client.app[KEY_DB].pool.execute(
-        "INSERT INTO enterprise_llm_endpoints("
-        " enterprise_id, id, name, provider, auth_mode, protocol, base_url, models,"
+        "INSERT INTO team_llm_endpoints("
+        " team_id, id, name, provider, auth_mode, protocol, base_url, models,"
         " encrypted_api_key, revision, enabled, created_at, updated_at)"
         " VALUES ($1, $2, 'Endpoint', 'codex', 'token', 'openai_responses',"
         " 'https://llm.example.test/v1', ARRAY['model-a'], $3, 1, true, $4, $4)",
-        uuid.UUID(enterprise_id),
+        uuid.UUID(team_id),
         endpoint_id,
         b"encrypted",
         now,
     )
     await client.app[KEY_DB].pool.execute(
-        "INSERT INTO enterprise_agent_sessions("
-        " enterprise_id, id, cluster_id, home_instance_id, owner_instance_id, owner_boot_id,"
+        "INSERT INTO team_agent_sessions("
+        " team_id, id, cluster_id, home_instance_id, owner_instance_id, owner_boot_id,"
         " owner_epoch, provider, model, endpoint_id, endpoint_revision, endpoint_snapshot,"
         " encrypted_api_key, workspace, created_at, updated_at)"
         " VALUES ($1, $2, $3, $4, $4, $5, 2, 'codex', 'model-a', $6, 1, $7, $8, $9, $10, $10)",
-        uuid.UUID(enterprise_id),
+        uuid.UUID(team_id),
         session_id,
         uuid.UUID(cluster["id"]),
         instance["id"],
@@ -518,10 +510,10 @@ async def test_persisted_boot_stop_releases_idle_owner_after_restart(runtime_cli
 
     new_boot_id = uuid.uuid5(uuid.NAMESPACE_URL, f"{cluster['id']}:0:1")
     await client.app[KEY_DB].pool.execute(
-        "UPDATE enterprise_runtime_instances"
+        "UPDATE team_runtime_instances"
         " SET boot_id = $3, confirmed_stopped_boot_id = $4, confirmed_stopped_at = $5"
-        " WHERE enterprise_id = $1 AND id = $2",
-        uuid.UUID(enterprise_id),
+        " WHERE team_id = $1 AND id = $2",
+        uuid.UUID(team_id),
         instance["id"],
         new_boot_id,
         instance["boot_id"],
@@ -532,7 +524,7 @@ async def test_persisted_boot_stop_releases_idle_owner_after_restart(runtime_cli
 
     session = await client.app[KEY_DB].pool.fetchrow(
         "SELECT owner_instance_id, owner_boot_id, owner_epoch"
-        " FROM enterprise_agent_sessions WHERE id = $1",
+        " FROM team_agent_sessions WHERE id = $1",
         session_id,
     )
     assert session["owner_instance_id"] is None
