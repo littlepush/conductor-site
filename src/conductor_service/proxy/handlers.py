@@ -78,8 +78,16 @@ REQUEST_CHUNK_BYTES = 1024 * 1024
 # mirroring what the podium connector dials the tunnel with.
 WS_MESSAGE_HEADROOM_BYTES = 64 * 1024
 CANCEL_FRAME_TIMEOUT_SECONDS = 1.0
+TEAM_ACCESS_RECHECK_SECONDS = 1.0
 
 SERVICE_PREFIX = "/p/"
+
+_TEAM_OWNER_PERMISSIONS = frozenset(
+    {"tasks:create", "tasks:read", "tasks:cancel", "tasks:answer", "config:read", "config:write"}
+)
+_TEAM_MEMBER_PERMISSIONS = frozenset(
+    {"tasks:create", "tasks:read", "tasks:cancel", "tasks:answer", "config:read"}
+)
 
 
 class LocationRewriteError(Exception):
@@ -105,6 +113,7 @@ class TeamProxyGrant:
     user_id: str | None = None
     token_hash: bytes | None = None
     credential_id: str | None = None
+    permissions: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -124,6 +133,15 @@ class TeamTargetResolution:
     matched: bool
     target: TeamProxyTarget | None = None
     error: web.Response | None = None
+
+
+@dataclass(frozen=True)
+class TeamProxyOperation:
+    """Authorization rule for one managed Podium HTTP operation."""
+
+    action: str
+    required_permission: str | None = None
+    personal_member_only: bool = False
 
 
 class TeamRuntimeProxy:
@@ -252,24 +270,30 @@ async def _resolve_team_target(request: web.Request) -> TeamTargetResolution:
                 team_id=team_id,
                 token_hash=token_hash,
                 credential_id=str(credential["credential_id"]),
+                permissions=frozenset(credential["permissions"]),
             )
         else:
             user = await current_bearer_user(request)
             if user is None:
                 return TeamTargetResolution(matched=True, error=_team_proxy_unauthorized())
-            if await team_store.membership_role(team_id, user["id"]) is None:
+            role = await team_store.membership_role(team_id, user["id"])
+            if role is None:
                 return TeamTargetResolution(matched=True, error=not_found("proxy target not found"))
             grant = TeamProxyGrant(
                 kind="app",
                 team_id=team_id,
                 user_id=user["id"],
                 token_hash=token_hash,
+                permissions=_TEAM_OWNER_PERMISSIONS
+                if role == "owner"
+                else _TEAM_MEMBER_PERMISSIONS,
             )
     else:
         user = await current_web_user(request)
         if user is None:
             return TeamTargetResolution(matched=True, error=unauthorized())
-        if await team_store.membership_role(team_id, user["id"]) is None:
+        role = await team_store.membership_role(team_id, user["id"])
+        if role is None:
             return TeamTargetResolution(matched=True, error=not_found("proxy target not found"))
         raw_token = session_token(request)
         assert raw_token is not None
@@ -278,6 +302,7 @@ async def _resolve_team_target(request: web.Request) -> TeamTargetResolution:
             team_id=team_id,
             user_id=user["id"],
             token_hash=sha256_digest(raw_token),
+            permissions=_TEAM_OWNER_PERMISSIONS if role == "owner" else _TEAM_MEMBER_PERMISSIONS,
         )
 
     connection = None
@@ -298,7 +323,9 @@ async def _resolve_team_target(request: web.Request) -> TeamTargetResolution:
     )
 
 
-async def _team_grant_is_valid(request: web.Request, grant: TeamProxyGrant) -> bool:
+async def _team_grant_is_valid(
+    request: web.Request, grant: TeamProxyGrant, required_permission: str | None = None
+) -> bool:
     """Recheck an open Team WebSocket against current membership or IAM state."""
     if grant.token_hash is None:
         return False
@@ -311,17 +338,31 @@ async def _team_grant_is_valid(request: web.Request, grant: TeamProxyGrant) -> b
             and str(credential["credential_id"]) == grant.credential_id
             and str(credential["team_id"]) == grant.team_id
             and "tasks:read" in credential["permissions"]
+            and (required_permission is None or required_permission in credential["permissions"])
         )
     store = request.app[KEY_STORE]
     if grant.kind == "web":
         user = await store.get_user_by_web_session(grant.token_hash, now_ts())
     else:
         user = await store.get_user_by_app_token(grant.token_hash, now_ts())
-    return bool(
-        user is not None
-        and user["id"] == grant.user_id
-        and await request.app[KEY_TEAM_STORE].membership_role(grant.team_id, user["id"]) is not None
-    )
+    if user is None or user["id"] != grant.user_id:
+        return False
+    role = await request.app[KEY_TEAM_STORE].membership_role(grant.team_id, user["id"])
+    if role is None:
+        return False
+    current_permissions = _TEAM_OWNER_PERMISSIONS if role == "owner" else _TEAM_MEMBER_PERMISSIONS
+    return required_permission is None or required_permission in current_permissions
+
+
+async def _wait_for_invalid_team_grant(
+    request: web.Request,
+    grant: TeamProxyGrant,
+    required_permission: str | None = None,
+) -> None:
+    while True:
+        await asyncio.sleep(TEAM_ACCESS_RECHECK_SECONDS)
+        if not await _team_grant_is_valid(request, grant, required_permission):
+            return
 
 
 def _proxy_unauthorized() -> web.Response:
@@ -850,11 +891,46 @@ async def _consume_response(
 # ---- managed Team instance forwarding ---------------------------------------
 
 
-def _team_task_write(frame_path: str, method: str) -> bool:
-    """Return whether the request must use the durable Team task gateway."""
-    return method not in {"GET", "HEAD"} and (
-        frame_path == "/api/sessions" or frame_path.startswith("/api/sessions/")
+def _path_at_or_below(path: str, prefix: str) -> bool:
+    return path == prefix or path.startswith(f"{prefix}/")
+
+
+def _team_proxy_operation(frame_path: str, method: str) -> TeamProxyOperation:
+    """Classify every Team Podium request; unknown writes are denied."""
+    if method in {"GET", "HEAD"}:
+        return TeamProxyOperation("allow", "tasks:read")
+
+    segments = frame_path.split("/")
+    if (
+        method == "POST"
+        and len(segments) == 6
+        and segments[1:3] == ["api", "sessions"]
+        and segments[4:] == ["fs", "download"]
+    ):
+        return TeamProxyOperation("allow", personal_member_only=True)
+
+    if _path_at_or_below(frame_path, "/api/sessions"):
+        return TeamProxyOperation("gateway")
+
+    if _path_at_or_below(frame_path, "/api/opened-sessions") or frame_path == "/api/fs/download":
+        return TeamProxyOperation("allow", personal_member_only=True)
+
+    if frame_path == "/api/uploads":
+        return TeamProxyOperation("allow", "tasks:create")
+
+    configurable_prefixes = (
+        "/api/agents-md",
+        "/api/skills",
+        "/api/settings/webroot",
+        "/api/sync",
+        "/api/templates",
+        "/api/custom-skins",
+        "/api/mcp-servers",
     )
+    if any(_path_at_or_below(frame_path, prefix) for prefix in configurable_prefixes):
+        return TeamProxyOperation("allow", "config:write")
+
+    return TeamProxyOperation("deny")
 
 
 def _direct_request_headers(request: web.Request) -> list[tuple[str, str]]:
@@ -868,12 +944,30 @@ async def _proxy_team_http(
     request: web.Request, frame_path: str, target: TeamProxyTarget
 ) -> web.StreamResponse:
     """Forward an authorized Team HTTP request directly to its managed instance."""
-    if _team_task_write(frame_path, request.method):
+    operation = _team_proxy_operation(frame_path, request.method)
+    if operation.action == "gateway":
         return error_response(
             403,
             "team_gateway_required",
             "Team session and task writes must use the Team API gateway",
         )
+    if operation.action == "deny":
+        return error_response(
+            403,
+            "team_proxy_write_not_allowed",
+            "this write is not available through the Team Podium proxy",
+        )
+    if operation.personal_member_only and target.grant.kind == "iam":
+        return error_response(
+            403,
+            "team_proxy_read_only",
+            "Team IAM observation credentials cannot send proxy writes",
+        )
+    if (
+        operation.required_permission is not None
+        and operation.required_permission not in target.grant.permissions
+    ):
+        return forbidden(f"{operation.required_permission} is required for this Team operation")
     if target.connection is None:
         return error_response(503, "service_offline", "the Team Podium instance is offline")
 
@@ -886,22 +980,46 @@ async def _proxy_team_http(
         async for chunk in request.content.iter_chunked(REQUEST_CHUNK_BYTES):
             yield chunk
 
-    try:
-        upstream = (
-            await request.app[KEY_TEAM_RUNTIME_PROXY]
-            .session()
-            .request(
-                request.method,
-                url,
-                headers=_direct_request_headers(request),
-                data=request_body() if request.can_read_body else None,
-                allow_redirects=False,
-            )
+    invalid_task = asyncio.create_task(
+        _wait_for_invalid_team_grant(
+            request,
+            target.grant,
+            operation.required_permission,
         )
+    )
+    upstream_task = asyncio.create_task(
+        request.app[KEY_TEAM_RUNTIME_PROXY]
+        .session()
+        .request(
+            request.method,
+            url,
+            headers=_direct_request_headers(request),
+            data=request_body() if request.can_read_body else None,
+            allow_redirects=False,
+        )
+    )
+    try:
+        completed, _pending = await asyncio.wait(
+            {upstream_task, invalid_task}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if invalid_task in completed:
+            upstream_task.cancel()
+            await asyncio.gather(upstream_task, return_exceptions=True)
+            return _team_proxy_unauthorized()
+        upstream = upstream_task.result()
     except TimeoutError:
+        invalid_task.cancel()
+        await asyncio.gather(invalid_task, return_exceptions=True)
         return error_response(504, "upstream_timeout", "the Team Podium request timed out")
     except aiohttp.ClientError:
+        invalid_task.cancel()
+        await asyncio.gather(invalid_task, return_exceptions=True)
         return error_response(503, "service_offline", "the Team Podium instance connection failed")
+    except asyncio.CancelledError:
+        upstream_task.cancel()
+        invalid_task.cancel()
+        await asyncio.gather(upstream_task, invalid_task, return_exceptions=True)
+        raise
 
     response: web.StreamResponse | None = None
     try:
@@ -930,7 +1048,20 @@ async def _proxy_team_http(
                 response.headers.add(name, item)
         await response.prepare(request)
         if request.method != "HEAD":
-            async for chunk in upstream.content.iter_chunked(REQUEST_CHUNK_BYTES):
+            while True:
+                read_task = asyncio.create_task(upstream.content.read(REQUEST_CHUNK_BYTES))
+                completed, _pending = await asyncio.wait(
+                    {read_task, invalid_task}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if invalid_task in completed:
+                    read_task.cancel()
+                    await asyncio.gather(read_task, return_exceptions=True)
+                    upstream.close()
+                    _abort_client_response(request)
+                    return response
+                chunk = read_task.result()
+                if not chunk:
+                    break
                 await response.write(chunk)
         await response.write_eof()
         return response
@@ -940,6 +1071,8 @@ async def _proxy_team_http(
         _abort_client_response(request)
         return response
     finally:
+        invalid_task.cancel()
+        await asyncio.gather(invalid_task, return_exceptions=True)
         upstream.close()
 
 
@@ -1023,12 +1156,9 @@ async def _proxy_team_ws(
                 return
 
     async def authorization_monitor() -> None:
-        while True:
-            await asyncio.sleep(1)
-            if not await _team_grant_is_valid(request, target.grant):
-                await client_ws.close(code=1008, message=b"Team proxy access expired or revoked")
-                await upstream.close(code=1008, message=b"Team proxy access expired or revoked")
-                return
+        await _wait_for_invalid_team_grant(request, target.grant, "tasks:read")
+        await client_ws.close(code=1008, message=b"Team proxy access expired or revoked")
+        await upstream.close(code=1008, message=b"Team proxy access expired or revoked")
 
     tasks = {
         asyncio.create_task(client_to_upstream()),

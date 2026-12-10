@@ -8,7 +8,7 @@ import uuid
 from datetime import UTC, datetime
 
 import pytest
-from aiohttp import WSServerHandshakeError, web
+from aiohttp import ClientError, WSServerHandshakeError, web
 from aiohttp.test_utils import TestClient, TestServer
 from tests.helpers import bearer_headers, cookie_headers, cookie_origin_headers, register_user
 
@@ -72,16 +72,32 @@ async def _runtime(
     return cluster_id, instance_ids
 
 
-async def _upstream(marker: str) -> tuple[TestServer, list[tuple[str, str]]]:
+async def _upstream(
+    marker: str,
+) -> tuple[TestServer, list[tuple[str, str]], asyncio.Event, asyncio.Event]:
     requests: list[tuple[str, str]] = []
+    slow_started = asyncio.Event()
+    slow_release = asyncio.Event()
     app = web.Application()
 
     async def static(request: web.Request) -> web.Response:
         requests.append((request.method, request.path))
         return web.Response(text=f"web-{marker}")
 
-    async def api(request: web.Request) -> web.Response:
+    async def api(request: web.Request) -> web.StreamResponse:
         requests.append((request.method, request.path))
+        if request.path == "/api/slow":
+            response = web.StreamResponse(headers={"Content-Type": "application/octet-stream"})
+            await response.prepare(request)
+            await response.write(b"first")
+            slow_started.set()
+            await slow_release.wait()
+            try:
+                await response.write(b"second")
+                await response.write_eof()
+            except (ConnectionError, RuntimeError):
+                pass
+            return response
         return web.json_response(
             {
                 "marker": marker,
@@ -106,7 +122,7 @@ async def _upstream(marker: str) -> tuple[TestServer, list[tuple[str, str]]]:
     app.router.add_get("/ws/client", websocket)
     server = TestServer(app)
     await server.start_server()
-    return server, requests
+    return server, requests, slow_started, slow_release
 
 
 async def _iam_credential(
@@ -133,8 +149,12 @@ async def _iam_credential(
 async def test_team_podium_descriptors_http_websocket_and_gateway(
     service_config: Config,
 ) -> None:
-    first_upstream, first_requests = await _upstream("first")
-    second_upstream, second_requests = await _upstream("second")
+    first_upstream, first_requests, _first_slow_started, first_slow_release = await _upstream(
+        "first"
+    )
+    second_upstream, second_requests, _second_slow_started, second_slow_release = await _upstream(
+        "second"
+    )
     addresses: dict[str, str] = {}
 
     async def resolver(team_id: str, instance_id: str) -> ManagedInstanceConnection | None:
@@ -201,6 +221,23 @@ async def test_team_podium_descriptors_http_websocket_and_gateway(
             assert (await blocked.json())["error"]["code"] == "team_gateway_required"
             assert ("POST", "/api/sessions") not in first_requests
 
+            queue_run = await client.post(
+                f"/p/{instance_ids[0]}/api/sessions/session-1/queue/item-1/run",
+                headers=cookie_origin_headers(cookie),
+            )
+            assert queue_run.status == 403
+            assert (await queue_run.json())["error"]["code"] == "team_gateway_required"
+            assert ("POST", "/api/sessions/session-1/queue/item-1/run") not in first_requests
+
+            unknown_write = await client.post(
+                f"/p/{instance_ids[0]}/api/run-task",
+                headers=cookie_origin_headers(cookie),
+            )
+            assert unknown_write.status == 403
+            unknown_error = await unknown_write.json()
+            assert unknown_error["error"]["code"] == "team_proxy_write_not_allowed"
+            assert ("POST", "/api/run-task") not in first_requests
+
             allowed_write = await client.post(
                 f"/p/{instance_ids[0]}/api/opened-sessions",
                 json={"session_id": "example"},
@@ -260,13 +297,15 @@ async def test_team_podium_descriptors_http_websocket_and_gateway(
             )
             assert accepted.status == 202, await accepted.text()
     finally:
+        first_slow_release.set()
+        second_slow_release.set()
         await first_upstream.close()
         await second_upstream.close()
 
 
 @pytest.mark.asyncio
 async def test_team_proxy_authorization_and_iam_revocation(service_config: Config) -> None:
-    upstream, _requests = await _upstream("auth")
+    upstream, requests, slow_started, slow_release = await _upstream("auth")
     addresses: dict[str, str] = {}
 
     async def resolver(_team_id: str, instance_id: str) -> ManagedInstanceConnection | None:
@@ -319,6 +358,36 @@ async def test_team_proxy_authorization_and_iam_revocation(service_config: Confi
             )
             assert forbidden_read.status == 403
 
+            iam_write = await client.post(
+                f"/p/{instance_id}/api/opened-sessions",
+                json={"session_id": "reader-cannot-write"},
+                headers=bearer_headers(read_token),
+            )
+            assert iam_write.status == 403
+            assert (await iam_write.json())["error"]["code"] == "team_proxy_read_only"
+            assert ("POST", "/api/opened-sessions") not in requests
+
+            http_account_id, http_credential_id, http_token = await _iam_credential(
+                client, team_id, owner_cookie, ["tasks:read"]
+            )
+            slow_response = await client.get(
+                f"/p/{instance_id}/api/slow", headers=bearer_headers(http_token)
+            )
+            await asyncio.wait_for(slow_started.wait(), timeout=1)
+            assert await slow_response.content.readexactly(5) == b"first"
+            revoked_http = await client.delete(
+                f"{PREFIX}/teams/{team_id}/iam-accounts/{http_account_id}"
+                f"/credentials/{http_credential_id}",
+                headers=cookie_origin_headers(owner_cookie),
+            )
+            assert revoked_http.status == 204
+            try:
+                remainder = await asyncio.wait_for(slow_response.content.read(), timeout=3)
+            except (ClientError, asyncio.IncompleteReadError):
+                remainder = b""
+            assert remainder == b""
+            slow_release.set()
+
             account_id, credential_id, stream_token = await _iam_credential(
                 client, team_id, owner_cookie, ["tasks:read"]
             )
@@ -335,4 +404,5 @@ async def test_team_proxy_authorization_and_iam_revocation(service_config: Confi
             assert message.type in {web.WSMsgType.CLOSE, web.WSMsgType.CLOSED}
             assert socket.close_code == 1008
     finally:
+        slow_release.set()
         await upstream.close()

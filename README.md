@@ -50,7 +50,7 @@ their different purposes:
 | Podium | A 30-day PAT after browser approval of a five-minute device code | The PAT registers this Podium and receives a reverse token. Only the reverse token can open `/connect/v1`; replacing it keeps the same device and service IDs. |
 | Native client, including C Major | A 30-day PAT after password or external App sign-in | The PAT lists services and requests a one-hour client token for one selected personal service. Only that client token is accepted by the personal-service proxy. |
 | Team member | The member's existing website session or PAT | Every account receives a default Team and Owner membership on first successful authentication. Members can belong to multiple Teams and can open their Team Podium targets. |
-| Team IAM account | An `ei_` bearer credential issued once by a Team Owner | Permissions are selected from `tasks:create`, `tasks:read`, `tasks:cancel`, `tasks:answer`, `config:read`, and `config:write`. `tasks:read` permits Team Podium observation. A credential is valid only for its Team and until it expires, is revoked, or its IAM account is disabled. |
+| Team IAM account | An `ei_` bearer credential issued once by a Team Owner | Permissions are selected from `tasks:create`, `tasks:read`, `tasks:cancel`, `tasks:answer`, `config:read`, and `config:write`. `tasks:read` permits only Team Podium reads and event observation; proxy writes require their corresponding permission. A credential is valid only for its Team and until it expires, is revoked, or its IAM account is disabled. |
 
 Revoking a PAT immediately removes its client tokens and closes the HTTP and
 WebSocket flows that use them. Deleting a Podium device also removes its
