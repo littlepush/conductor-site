@@ -228,6 +228,40 @@ body {
   border-top: 1px solid var(--border-subtle);
 }
 
+.enterprise-runtime {
+  padding-top: var(--space-lg);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.enterprise-runtime-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: var(--space-sm) var(--space-md);
+  margin: var(--space-md) 0 0;
+}
+
+.enterprise-runtime-facts dt {
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.enterprise-runtime-facts dd {
+  margin: var(--space-6) 0 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+#enterprise-runtime-upgrade-panel,
+#enterprise-runtime-progress {
+  margin-top: var(--space-md);
+}
+
+#enterprise-runtime-upgrade-hint,
+#enterprise-runtime-progress {
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
 .enterprise-section-heading,
 .enterprise-iam-account-heading,
 .enterprise-inline-actions,
