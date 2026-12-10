@@ -64,13 +64,11 @@ TABLE_NAMES = frozenset(
 def _load_change_schema(resource: str, change_name: str, marker: str) -> str:
     """Load one release change script and keep only its schema statements."""
     try:
-        migration = resources.files("conductor_service").joinpath(resource).read_text(
-            encoding="utf-8"
+        migration = (
+            resources.files("conductor_service").joinpath(resource).read_text(encoding="utf-8")
         )
     except FileNotFoundError:
-        migration_path = (
-            Path(__file__).resolve().parents[2] / "database" / "changes" / change_name
-        )
+        migration_path = Path(__file__).resolve().parents[2] / "database" / "changes" / change_name
         migration = migration_path.read_text(encoding="utf-8")
     schema, found, _remainder = migration.partition(marker)
     if not found:

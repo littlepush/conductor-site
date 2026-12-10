@@ -460,9 +460,7 @@ def _official_runtime_images_from_env() -> tuple[OfficialRuntimeImage, ...]:
     if not isinstance(values, list) or not values:
         raise ValueError(f"{ENV_RUNTIME_OFFICIAL_IMAGES} must contain a non-empty array")
     images = [
-        official_runtime_image_from_mapping(
-            value, f"{ENV_RUNTIME_OFFICIAL_IMAGES} item {index}"
-        )
+        official_runtime_image_from_mapping(value, f"{ENV_RUNTIME_OFFICIAL_IMAGES} item {index}")
         for index, value in enumerate(values)
     ]
     if len({image.id for image in images}) != len(images):

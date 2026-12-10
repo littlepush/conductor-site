@@ -516,8 +516,7 @@ class EnterpriseResources:
         self, enterprise_id: str, operation_id: str
     ) -> asyncpg.Record | None:
         return await self._db.pool.fetchrow(
-            "SELECT * FROM enterprise_upgrade_operations"
-            " WHERE enterprise_id = $1 AND id = $2",
+            "SELECT * FROM enterprise_upgrade_operations WHERE enterprise_id = $1 AND id = $2",
             uuid.UUID(enterprise_id),
             uuid.UUID(operation_id),
         )
@@ -830,9 +829,7 @@ class EnterpriseResources:
         declaration = self._declaration(cluster, instance_rows)
         target = next(item for item in declaration.instances if item.ordinal == ordinal)
         try:
-            await self._driver.set_admission(
-                declaration, (target,), "draining", str(upgrade["id"])
-            )
+            await self._driver.set_admission(declaration, (target,), "draining", str(upgrade["id"]))
         except ResourceReconcileError as exc:
             await self._record_resource_error(cluster, exc, now)
             return False
@@ -910,9 +907,7 @@ class EnterpriseResources:
         declaration = self._declaration(cluster, instance_rows)
         target = next(item for item in declaration.instances if item.ordinal == ordinal)
         try:
-            await self._driver.set_admission(
-                declaration, (target,), "active", str(current["id"])
-            )
+            await self._driver.set_admission(declaration, (target,), "active", str(current["id"]))
         except ResourceReconcileError as exc:
             await self._record_resource_error(cluster, exc, now)
 

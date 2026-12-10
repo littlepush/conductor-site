@@ -36,8 +36,7 @@ async def create_admin_token(
     if not is_urlsafe_token_32(plaintext):
         raise ValueError("the token must be a 32-byte base64url string")
     await database.pool.execute(
-        "INSERT INTO site_admin_tokens(id, label, token_hash, created_at)"
-        " VALUES ($1, $2, $3, $4)",
+        "INSERT INTO site_admin_tokens(id, label, token_hash, created_at) VALUES ($1, $2, $3, $4)",
         uuid.UUID(token_id),
         label.strip(),
         sha256_digest(plaintext),

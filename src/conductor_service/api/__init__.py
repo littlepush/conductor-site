@@ -26,7 +26,6 @@ from conductor_service.api.device_auth import (
     handle_poll_device_code,
 )
 from conductor_service.api.enterprise import register_enterprise_routes
-from conductor_service.api.site_admin import register_site_admin_routes
 from conductor_service.api.external_auth import (
     EXTERNAL_AUTH_PREFIX,
     enabled_provider_public_info,
@@ -37,6 +36,7 @@ from conductor_service.api.service_tokens import (
     handle_create_reverse_token,
 )
 from conductor_service.api.services import handle_delete_device, handle_list_services
+from conductor_service.api.site_admin import register_site_admin_routes
 from conductor_service.api.tokens import (
     handle_create_app_token,
     handle_delete_current_app_token,
