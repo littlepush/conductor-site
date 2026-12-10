@@ -7,20 +7,22 @@ import json
 import logging
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
 import asyncpg
 
 from conductor_service.config import EnterpriseRuntimeConfig
 from conductor_service.db import Database
-from conductor_service.enterprise_artifacts import enterprise_namespace
+from conductor_service.enterprise_artifacts import EnterpriseArtifacts, enterprise_namespace
 from conductor_service.enterprise_scheduler import EnterpriseScheduler
 from conductor_service.enterprise_store import canonical_request_hash
 
 logger = logging.getLogger(__name__)
 
 _ACTIVE_SCALE_STATES = frozenset({"scaling_up", "draining", "applying"})
+_ACTIVE_UPGRADE_STATES = frozenset({"draining", "replacing"})
+_UPGRADE_REPLACE_TIMEOUT = timedelta(seconds=600)
 _PERMANENT_RESOURCE_ERRORS = frozenset(
     {
         "invalid_resource_spec",
@@ -125,6 +127,11 @@ class RuntimeResourceDriver(Protocol):
     ) -> None:
         """Notify selected instances that their persisted admission state changed."""
 
+    async def delete_instance(
+        self, declaration: RuntimeClusterDeclaration, target: RuntimeInstanceTarget
+    ) -> None:
+        """Delete one Pod so the StatefulSet recreates it from the current template."""
+
     async def close(self) -> None:
         """Release network resources owned by the driver."""
 
@@ -173,7 +180,17 @@ class EnterpriseResources:
     ) -> asyncpg.Record:
         enterprise_uuid = uuid.UUID(enterprise_id)
         cluster_id = uuid.uuid4()
-        selected_image_id = uuid.UUID(image_id or self._config.default_image_id)
+        async with self._db.pool.acquire() as connection, connection.transaction():
+            if image_id is None:
+                default_id = await EnterpriseArtifacts.read_default_image_id(connection)
+                if default_id is None:
+                    raise RuntimeResourceError(
+                        "default_image_unavailable",
+                        "the default runtime image is not configured",
+                    )
+                selected_image_id = uuid.UUID(default_id)
+            else:
+                selected_image_id = uuid.UUID(image_id)
         volume_uuid = uuid.UUID(shared_volume_id) if shared_volume_id else None
         async with self._db.pool.acquire() as connection, connection.transaction():
             await EnterpriseScheduler._lock_enterprise(connection, enterprise_uuid)
@@ -245,6 +262,10 @@ class EnterpriseResources:
             "SELECT * FROM enterprise_runtime_clusters WHERE enterprise_id = $1",
             uuid.UUID(enterprise_id),
         )
+
+    async def default_image_id(self) -> str | None:
+        async with self._db.pool.acquire() as connection:
+            return await EnterpriseArtifacts.read_default_image_id(connection)
 
     async def list_instances(
         self, enterprise_id: str, limit: int, offset: int
@@ -390,6 +411,124 @@ class EnterpriseResources:
             uuid.UUID(operation_id),
         )
 
+    async def request_upgrade(
+        self,
+        *,
+        enterprise_id: str,
+        image_id: str,
+        request_key: str,
+        now: datetime,
+    ) -> tuple[asyncpg.Record, bool]:
+        """Record one rolling image upgrade; returns the operation and its completion."""
+        enterprise_uuid = uuid.UUID(enterprise_id)
+        target_uuid = uuid.UUID(image_id)
+        request_hash = canonical_request_hash({"image_id": image_id})
+        async with self._db.pool.acquire() as connection, connection.transaction():
+            await EnterpriseScheduler._lock_enterprise(connection, enterprise_uuid)
+            previous = await connection.fetchrow(
+                "SELECT * FROM enterprise_upgrade_operations"
+                " WHERE enterprise_id = $1 AND request_key = $2 FOR UPDATE",
+                enterprise_uuid,
+                request_key,
+            )
+            if previous is not None:
+                if bytes(previous["request_hash"]) != request_hash:
+                    raise RuntimeResourceError(
+                        "idempotency_conflict",
+                        "the idempotency key was already used with another request",
+                    )
+                return previous, previous["state"] == "completed"
+            cluster = await connection.fetchrow(
+                "SELECT * FROM enterprise_runtime_clusters WHERE enterprise_id = $1 FOR UPDATE",
+                enterprise_uuid,
+            )
+            if cluster is None:
+                raise RuntimeResourceError("runtime_cluster_not_found", "runtime cluster not found")
+            active_scale = await connection.fetchval(
+                "SELECT id FROM enterprise_scale_operations"
+                " WHERE cluster_id = $1 AND state = ANY($2::TEXT[]) FOR UPDATE",
+                cluster["id"],
+                list(_ACTIVE_SCALE_STATES),
+            )
+            if active_scale is not None:
+                raise RuntimeResourceError(
+                    "scale_in_progress", "a replica change is still in progress"
+                )
+            active_upgrade = await connection.fetchval(
+                "SELECT id FROM enterprise_upgrade_operations"
+                " WHERE cluster_id = $1 AND state = ANY($2::TEXT[]) FOR UPDATE",
+                cluster["id"],
+                list(_ACTIVE_UPGRADE_STATES),
+            )
+            if active_upgrade is not None:
+                raise RuntimeResourceError(
+                    "upgrade_in_progress", "another image upgrade is still in progress"
+                )
+            target = await connection.fetchrow(
+                "SELECT id, enterprise_id, architecture, enabled"
+                " FROM enterprise_images WHERE id = $1",
+                target_uuid,
+            )
+            if (
+                target is None
+                or not target["enabled"]
+                or target["enterprise_id"] not in (None, enterprise_uuid)
+            ):
+                raise RuntimeResourceError("image_not_found", "runtime image not found")
+            current = await connection.fetchrow(
+                "SELECT architecture FROM enterprise_images WHERE id = $1",
+                cluster["image_id"],
+            )
+            if current is None or current["architecture"] != target["architecture"]:
+                raise RuntimeResourceError(
+                    "image_architecture_mismatch",
+                    "the target image architecture does not match the cluster",
+                )
+            operation_id = uuid.uuid4()
+            completed = target_uuid == cluster["image_id"]
+            row = await connection.fetchrow(
+                "INSERT INTO enterprise_upgrade_operations("
+                " enterprise_id, id, cluster_id, from_image_id, target_image_id, state,"
+                " current_ordinal, request_key, request_hash, created_at, updated_at)"
+                " VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10) RETURNING *",
+                enterprise_uuid,
+                operation_id,
+                cluster["id"],
+                cluster["image_id"],
+                target_uuid,
+                "completed" if completed else "draining",
+                cluster["replicas"] if completed else 0,
+                request_key,
+                request_hash,
+                now,
+            )
+            if not completed:
+                await connection.execute(
+                    "UPDATE enterprise_runtime_clusters SET image_id = $2, updated_at = $3"
+                    " WHERE enterprise_id = $1",
+                    enterprise_uuid,
+                    target_uuid,
+                    now,
+                )
+            return row, completed
+
+    async def get_upgrade_operation(
+        self, enterprise_id: str, operation_id: str
+    ) -> asyncpg.Record | None:
+        return await self._db.pool.fetchrow(
+            "SELECT * FROM enterprise_upgrade_operations"
+            " WHERE enterprise_id = $1 AND id = $2",
+            uuid.UUID(enterprise_id),
+            uuid.UUID(operation_id),
+        )
+
+    async def get_latest_upgrade_operation(self, enterprise_id: str) -> asyncpg.Record | None:
+        return await self._db.pool.fetchrow(
+            "SELECT * FROM enterprise_upgrade_operations"
+            " WHERE enterprise_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1",
+            uuid.UUID(enterprise_id),
+        )
+
     async def run_once(self, now: datetime) -> None:
         cluster_ids = await self._db.pool.fetch("SELECT id FROM enterprise_runtime_clusters")
         for row in cluster_ids:
@@ -459,6 +598,16 @@ class EnterpriseResources:
             cluster_id,
             list(_ACTIVE_SCALE_STATES),
         )
+        upgrade = await self._db.pool.fetchrow(
+            "SELECT * FROM enterprise_upgrade_operations"
+            " WHERE cluster_id = $1 AND state = ANY($2::TEXT[]) ORDER BY created_at LIMIT 1",
+            cluster_id,
+            list(_ACTIVE_UPGRADE_STATES),
+        )
+        if upgrade is not None and upgrade["state"] == "draining":
+            advanced = await self._drive_upgrade_drain(row, upgrade, now)
+            if not advanced:
+                return
         if operation is not None and operation["state"] == "draining":
             try:
                 observation = await self._driver.ensure_runtime(declaration, row["replicas"])
@@ -510,6 +659,8 @@ class EnterpriseResources:
             await self._record_resource_error(row, exc, now)
             return
         await self._record_observation(row, operation, observation, now)
+        if upgrade is not None:
+            await self._advance_upgrade(row, upgrade, now)
 
     async def _drain(self, operation: asyncpg.Record, now: datetime) -> bool:
         enterprise_id = operation["enterprise_id"]
@@ -522,71 +673,10 @@ class EnterpriseResources:
             )
             if current is None or current["state"] != "draining":
                 return False
-            sessions = await connection.fetch(
-                "SELECT s.id, s.owner_instance_id, s.home_instance_id, s.active_task_id,"
-                " s.checkpoint_generation, s.checkpoint_manifest_sha256,"
-                " EXISTS(SELECT 1 FROM enterprise_agent_tasks history"
-                "   WHERE history.enterprise_id = s.enterprise_id AND history.session_id = s.id"
-                "     AND history.ever_spawned) AS has_execution_history,"
-                " EXISTS(SELECT 1 FROM enterprise_agent_tasks active"
-                "   WHERE active.enterprise_id = s.enterprise_id AND active.session_id = s.id"
-                "     AND active.admitted) AS has_admitted_task"
-                " FROM enterprise_agent_sessions s WHERE s.enterprise_id = $1"
-                "   AND (s.owner_instance_id = ANY($2::UUID[])"
-                "     OR s.home_instance_id = ANY($2::UUID[])) FOR UPDATE",
-                enterprise_id,
-                retiring_ids,
+            drained = await self._release_retiring_sessions(
+                connection, enterprise_id, retiring_ids, now
             )
-            for session in sessions:
-                if session["owner_instance_id"] in retiring_ids:
-                    checkpoint_ok = bool(
-                        not session["has_execution_history"]
-                        or (
-                            session["checkpoint_generation"] is not None
-                            and EnterpriseScheduler._valid_checkpoint_manifest(
-                                session["checkpoint_manifest_sha256"]
-                            )
-                        )
-                    )
-                    if (
-                        session["active_task_id"] is not None
-                        or session["has_admitted_task"]
-                        or not checkpoint_ok
-                    ):
-                        continue
-                    await connection.execute(
-                        "UPDATE enterprise_agent_sessions"
-                        " SET owner_instance_id = NULL, owner_boot_id = NULL,"
-                        " owner_epoch = owner_epoch + 1,"
-                        " home_instance_id = CASE"
-                        "   WHEN home_instance_id = ANY($3::UUID[]) THEN NULL ELSE home_instance_id END,"
-                        " updated_at = $4 WHERE enterprise_id = $1 AND id = $2",
-                        enterprise_id,
-                        session["id"],
-                        retiring_ids,
-                        now,
-                    )
-                elif session["home_instance_id"] in retiring_ids:
-                    await connection.execute(
-                        "UPDATE enterprise_agent_sessions SET home_instance_id = NULL, updated_at = $3"
-                        " WHERE enterprise_id = $1 AND id = $2",
-                        enterprise_id,
-                        session["id"],
-                        now,
-                    )
-            blocked = await connection.fetchval(
-                "SELECT COUNT(*) FROM enterprise_agent_sessions"
-                " WHERE enterprise_id = $1 AND owner_instance_id = ANY($2::UUID[])",
-                enterprise_id,
-                retiring_ids,
-            )
-            admitted = await connection.fetchval(
-                "SELECT COUNT(*) FROM enterprise_agent_tasks"
-                " WHERE enterprise_id = $1 AND admitted AND instance_id = ANY($2::UUID[])",
-                enterprise_id,
-                retiring_ids,
-            )
-            if blocked or admitted:
+            if not drained:
                 return False
             await connection.execute(
                 "UPDATE enterprise_scale_operations SET state = 'applying', updated_at = $2"
@@ -595,6 +685,250 @@ class EnterpriseResources:
                 now,
             )
             return True
+
+    async def _drain_upgrade(
+        self, operation: asyncpg.Record, instance_id: uuid.UUID, now: datetime
+    ) -> bool:
+        """Drain the one instance an upgrade currently replaces; move to 'replacing'."""
+        enterprise_id = operation["enterprise_id"]
+        async with self._db.pool.acquire() as connection, connection.transaction():
+            await EnterpriseScheduler._lock_enterprise(connection, enterprise_id)
+            current = await connection.fetchrow(
+                "SELECT state FROM enterprise_upgrade_operations WHERE id = $1 FOR UPDATE",
+                operation["id"],
+            )
+            if current is None or current["state"] != "draining":
+                return False
+            drained = await self._release_retiring_sessions(
+                connection, enterprise_id, [instance_id], now
+            )
+            if not drained:
+                return False
+            await connection.execute(
+                "UPDATE enterprise_upgrade_operations SET state = 'replacing', updated_at = $2"
+                " WHERE id = $1",
+                operation["id"],
+                now,
+            )
+            return True
+
+    @staticmethod
+    async def _release_retiring_sessions(
+        connection: asyncpg.Connection,
+        enterprise_id: uuid.UUID,
+        retiring_ids: list[uuid.UUID],
+        now: datetime,
+    ) -> bool:
+        """Release idle session owners and report whether anything still blocks."""
+        sessions = await connection.fetch(
+            "SELECT s.id, s.owner_instance_id, s.home_instance_id, s.active_task_id,"
+            " s.checkpoint_generation, s.checkpoint_manifest_sha256,"
+            " EXISTS(SELECT 1 FROM enterprise_agent_tasks history"
+            "   WHERE history.enterprise_id = s.enterprise_id AND history.session_id = s.id"
+            "     AND history.ever_spawned) AS has_execution_history,"
+            " EXISTS(SELECT 1 FROM enterprise_agent_tasks active"
+            "   WHERE active.enterprise_id = s.enterprise_id AND active.session_id = s.id"
+            "     AND active.admitted) AS has_admitted_task"
+            " FROM enterprise_agent_sessions s WHERE s.enterprise_id = $1"
+            "   AND (s.owner_instance_id = ANY($2::UUID[])"
+            "     OR s.home_instance_id = ANY($2::UUID[])) FOR UPDATE",
+            enterprise_id,
+            retiring_ids,
+        )
+        for session in sessions:
+            if session["owner_instance_id"] in retiring_ids:
+                checkpoint_ok = bool(
+                    not session["has_execution_history"]
+                    or (
+                        session["checkpoint_generation"] is not None
+                        and EnterpriseScheduler._valid_checkpoint_manifest(
+                            session["checkpoint_manifest_sha256"]
+                        )
+                    )
+                )
+                if (
+                    session["active_task_id"] is not None
+                    or session["has_admitted_task"]
+                    or not checkpoint_ok
+                ):
+                    continue
+                await connection.execute(
+                    "UPDATE enterprise_agent_sessions"
+                    " SET owner_instance_id = NULL, owner_boot_id = NULL,"
+                    " owner_epoch = owner_epoch + 1,"
+                    " home_instance_id = CASE"
+                    "   WHEN home_instance_id = ANY($3::UUID[]) THEN NULL ELSE home_instance_id END,"
+                    " updated_at = $4 WHERE enterprise_id = $1 AND id = $2",
+                    enterprise_id,
+                    session["id"],
+                    retiring_ids,
+                    now,
+                )
+            elif session["home_instance_id"] in retiring_ids:
+                await connection.execute(
+                    "UPDATE enterprise_agent_sessions SET home_instance_id = NULL, updated_at = $3"
+                    " WHERE enterprise_id = $1 AND id = $2",
+                    enterprise_id,
+                    session["id"],
+                    now,
+                )
+        blocked = await connection.fetchval(
+            "SELECT COUNT(*) FROM enterprise_agent_sessions"
+            " WHERE enterprise_id = $1 AND owner_instance_id = ANY($2::UUID[])",
+            enterprise_id,
+            retiring_ids,
+        )
+        admitted = await connection.fetchval(
+            "SELECT COUNT(*) FROM enterprise_agent_tasks"
+            " WHERE enterprise_id = $1 AND admitted AND instance_id = ANY($2::UUID[])",
+            enterprise_id,
+            retiring_ids,
+        )
+        return not (blocked or admitted)
+
+    async def _drive_upgrade_drain(
+        self, cluster: asyncpg.Record, upgrade: asyncpg.Record, now: datetime
+    ) -> bool:
+        """Drain the current ordinal and delete its Pod; returns False to retry later."""
+        enterprise_id = cluster["enterprise_id"]
+        ordinal = upgrade["current_ordinal"]
+        async with self._db.pool.acquire() as connection, connection.transaction():
+            instance = await connection.fetchrow(
+                "SELECT * FROM enterprise_runtime_instances"
+                " WHERE enterprise_id = $1 AND cluster_id = $2 AND ordinal = $3 FOR UPDATE",
+                enterprise_id,
+                cluster["id"],
+                ordinal,
+            )
+            if instance is None:
+                await connection.execute(
+                    "UPDATE enterprise_upgrade_operations"
+                    " SET state = 'failed', error_code = 'instance_missing',"
+                    " error_message = 'the instance row for the current ordinal is missing',"
+                    " updated_at = $2 WHERE id = $1",
+                    upgrade["id"],
+                    now,
+                )
+                return False
+            if instance["admission_state"] != "draining":
+                await connection.execute(
+                    "UPDATE enterprise_runtime_instances"
+                    " SET admission_state = 'draining', updated_at = $4"
+                    " WHERE enterprise_id = $1 AND cluster_id = $2 AND ordinal = $3",
+                    enterprise_id,
+                    cluster["id"],
+                    ordinal,
+                    now,
+                )
+        instance_rows = await self._db.pool.fetch(
+            "SELECT id, ordinal, boot_id, pod_uid, confirmed_stopped_boot_id"
+            " FROM enterprise_runtime_instances"
+            " WHERE enterprise_id = $1 AND cluster_id = $2 ORDER BY ordinal",
+            enterprise_id,
+            cluster["id"],
+        )
+        declaration = self._declaration(cluster, instance_rows)
+        target = next(item for item in declaration.instances if item.ordinal == ordinal)
+        try:
+            await self._driver.set_admission(
+                declaration, (target,), "draining", str(upgrade["id"])
+            )
+        except ResourceReconcileError as exc:
+            await self._record_resource_error(cluster, exc, now)
+            return False
+        drained = await self._drain_upgrade(upgrade, uuid.UUID(str(instance["id"])), now)
+        if not drained:
+            return False
+        try:
+            await self._driver.delete_instance(declaration, target)
+        except ResourceReconcileError as exc:
+            await self._record_resource_error(cluster, exc, now)
+            return False
+        return True
+
+    async def _advance_upgrade(
+        self, cluster: asyncpg.Record, upgrade: asyncpg.Record, now: datetime
+    ) -> None:
+        """Advance a replacing upgrade once the new Pod is ready, or fail on timeout."""
+        current = await self._db.pool.fetchrow(
+            "SELECT * FROM enterprise_upgrade_operations WHERE id = $1",
+            upgrade["id"],
+        )
+        if current is None or current["state"] != "replacing":
+            return
+        enterprise_id = cluster["enterprise_id"]
+        ordinal = current["current_ordinal"]
+        instance = await self._db.pool.fetchrow(
+            "SELECT * FROM enterprise_runtime_instances"
+            " WHERE enterprise_id = $1 AND cluster_id = $2 AND ordinal = $3",
+            enterprise_id,
+            cluster["id"],
+            ordinal,
+        )
+        if instance is None:
+            return
+        replaced = (
+            instance["state"] == "ready"
+            and instance["boot_id"] is not None
+            and instance["confirmed_stopped_boot_id"] is not None
+            and instance["boot_id"] != instance["confirmed_stopped_boot_id"]
+        )
+        if not replaced:
+            if now - current["updated_at"] > _UPGRADE_REPLACE_TIMEOUT:
+                await self._fail_upgrade(
+                    current,
+                    "upgrade_replacement_timeout",
+                    "the replacement Pod did not become ready in time",
+                    now,
+                )
+            return
+        finished = ordinal + 1 >= cluster["replicas"]
+        async with self._db.pool.acquire() as connection, connection.transaction():
+            await connection.execute(
+                "UPDATE enterprise_runtime_instances"
+                " SET admission_state = 'active', updated_at = $3"
+                " WHERE enterprise_id = $1 AND id = $2",
+                enterprise_id,
+                instance["id"],
+                now,
+            )
+            await connection.execute(
+                "UPDATE enterprise_upgrade_operations"
+                " SET state = $2, current_ordinal = $3, updated_at = $4 WHERE id = $1",
+                current["id"],
+                "completed" if finished else "draining",
+                ordinal + 1,
+                now,
+            )
+        instance_rows = await self._db.pool.fetch(
+            "SELECT id, ordinal, boot_id, pod_uid, confirmed_stopped_boot_id"
+            " FROM enterprise_runtime_instances"
+            " WHERE enterprise_id = $1 AND cluster_id = $2 ORDER BY ordinal",
+            enterprise_id,
+            cluster["id"],
+        )
+        declaration = self._declaration(cluster, instance_rows)
+        target = next(item for item in declaration.instances if item.ordinal == ordinal)
+        try:
+            await self._driver.set_admission(
+                declaration, (target,), "active", str(current["id"])
+            )
+        except ResourceReconcileError as exc:
+            await self._record_resource_error(cluster, exc, now)
+
+    async def _fail_upgrade(
+        self, operation: asyncpg.Record, code: str, message: str, now: datetime
+    ) -> None:
+        await self._db.pool.execute(
+            "UPDATE enterprise_upgrade_operations"
+            " SET state = 'failed', error_code = $2, error_message = $3, updated_at = $4"
+            " WHERE id = $1 AND state = ANY($5::TEXT[])",
+            operation["id"],
+            code,
+            message,
+            now,
+            list(_ACTIVE_UPGRADE_STATES),
+        )
 
     async def _record_observation(
         self,
@@ -827,6 +1161,16 @@ class EnterpriseResources:
                 str(error),
                 now,
                 list(_ACTIVE_SCALE_STATES),
+            )
+            await self._db.pool.execute(
+                "UPDATE enterprise_upgrade_operations"
+                " SET state = 'failed', error_code = 'resource_reconcile_failed',"
+                " error_message = $2, updated_at = $3"
+                " WHERE cluster_id = $1 AND state = ANY($4::TEXT[])",
+                cluster["id"],
+                str(error),
+                now,
+                list(_ACTIVE_UPGRADE_STATES),
             )
 
     async def _set_cluster_health(

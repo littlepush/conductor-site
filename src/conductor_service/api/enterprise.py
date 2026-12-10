@@ -240,6 +240,24 @@ def _scale_operation_json(row) -> dict[str, object]:
     }
 
 
+def _upgrade_operation_json(row) -> dict[str, object]:
+    error = None
+    if row["error_code"] is not None:
+        error = {"code": row["error_code"], "message": row["error_message"] or ""}
+    return {
+        "id": str(row["id"]),
+        "enterprise_id": str(row["enterprise_id"]),
+        "cluster_id": str(row["cluster_id"]),
+        "from_image_id": str(row["from_image_id"]),
+        "target_image_id": str(row["target_image_id"]),
+        "state": row["state"],
+        "current_ordinal": row["current_ordinal"],
+        "error": error,
+        "created_at": _timestamp(row["created_at"]),
+        "updated_at": _timestamp(row["updated_at"]),
+    }
+
+
 def _session_json(row) -> dict[str, object]:
     workspace = row["workspace"]
     if isinstance(workspace, str):
@@ -1229,7 +1247,9 @@ async def handle_create_runtime_cluster(request: web.Request) -> web.Response:
         )
     except RuntimeResourceError as exc:
         return _resource_error(exc)
-    return _response(_runtime_cluster_json(row), 201)
+    payload = _runtime_cluster_json(row)
+    payload["default_image_id"] = await resources.default_image_id()
+    return _response(payload, 201)
 
 
 async def handle_get_runtime_cluster(request: web.Request) -> web.Response:
@@ -1243,11 +1263,11 @@ async def handle_get_runtime_cluster(request: web.Request) -> web.Response:
     if resources is None:
         return _error(503, "resource_reconcile_unavailable", "runtime resources are not configured")
     row = await resources.get_cluster(enterprise_id)
-    return (
-        not_found("runtime cluster not found")
-        if row is None
-        else _response(_runtime_cluster_json(row))
-    )
+    if row is None:
+        return not_found("runtime cluster not found")
+    payload = _runtime_cluster_json(row)
+    payload["default_image_id"] = await resources.default_image_id()
+    return _response(payload)
 
 
 async def handle_list_runtime_instances(request: web.Request) -> web.Response:
@@ -1318,6 +1338,78 @@ async def handle_get_scale_operation(request: web.Request) -> web.Response:
         not_found("scale operation not found")
         if row is None
         else _response(_scale_operation_json(row))
+    )
+
+
+async def handle_upgrade_runtime_cluster(request: web.Request) -> web.Response:
+    enterprise_id = _enterprise_id(request)
+    if enterprise_id is None:
+        return not_found("runtime cluster not found")
+    _principal, reject = await _actor(request, enterprise_id, "config:write")
+    if reject is not None:
+        return reject
+    resources = _runtime_resources(request)
+    if resources is None:
+        return _error(503, "resource_reconcile_unavailable", "runtime resources are not configured")
+    request_key = request.headers.get("Idempotency-Key", "")
+    if not 1 <= len(request_key) <= 255:
+        return bad_request("Idempotency-Key is required and must contain 1 to 255 characters")
+    body = await _json_object(request, {"image_id"}, {"image_id"})
+    image_id = (
+        _canonical_uuid(body["image_id"])
+        if body is not None and isinstance(body["image_id"], str)
+        else None
+    )
+    if image_id is None:
+        return bad_request("image_id must be a UUID")
+    try:
+        row, completed = await resources.request_upgrade(
+            enterprise_id=enterprise_id,
+            image_id=image_id,
+            request_key=request_key,
+            now=datetime.now(UTC),
+        )
+    except RuntimeResourceError as exc:
+        return _resource_error(exc)
+    stored = await resources.get_upgrade_operation(enterprise_id, str(row["id"]))
+    assert stored is not None
+    return _response(_upgrade_operation_json(stored), 200 if completed else 202)
+
+
+async def handle_get_upgrade_operation(request: web.Request) -> web.Response:
+    enterprise_id = _enterprise_id(request)
+    operation_id = _canonical_uuid(request.match_info["operation_id"])
+    if enterprise_id is None or operation_id is None:
+        return not_found("upgrade operation not found")
+    _principal, reject = await _actor(request, enterprise_id, "config:read")
+    if reject is not None:
+        return reject
+    resources = _runtime_resources(request)
+    if resources is None:
+        return _error(503, "resource_reconcile_unavailable", "runtime resources are not configured")
+    row = await resources.get_upgrade_operation(enterprise_id, operation_id)
+    return (
+        not_found("upgrade operation not found")
+        if row is None
+        else _response(_upgrade_operation_json(row))
+    )
+
+
+async def handle_get_current_upgrade(request: web.Request) -> web.Response:
+    enterprise_id = _enterprise_id(request)
+    if enterprise_id is None:
+        return not_found("runtime cluster not found")
+    _principal, reject = await _actor(request, enterprise_id, "config:read")
+    if reject is not None:
+        return reject
+    resources = _runtime_resources(request)
+    if resources is None:
+        return _error(503, "resource_reconcile_unavailable", "runtime resources are not configured")
+    row = await resources.get_latest_upgrade_operation(enterprise_id)
+    return (
+        not_found("no upgrade operation was ever requested")
+        if row is None
+        else _response(_upgrade_operation_json(row))
     )
 
 
@@ -1644,6 +1736,11 @@ def register_enterprise_routes(app: web.Application) -> None:
     router.add_get(f"{cluster_path}/instances", handle_list_runtime_instances)
     router.add_post(f"{cluster_path}/scale", handle_scale_runtime_cluster)
     router.add_get(f"{cluster_path}/scale-operations/{{operation_id}}", handle_get_scale_operation)
+    router.add_post(f"{cluster_path}/upgrade", handle_upgrade_runtime_cluster)
+    router.add_get(f"{cluster_path}/upgrade", handle_get_current_upgrade)
+    router.add_get(
+        f"{cluster_path}/upgrade-operations/{{operation_id}}", handle_get_upgrade_operation
+    )
     session_path = f"{prefix}/enterprises/{{enterprise_id}}/sessions"
     router.add_post(session_path, handle_create_session)
     router.add_get(session_path, handle_list_sessions)
