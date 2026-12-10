@@ -26,6 +26,7 @@ from conductor_service.api.device_auth import (
     handle_poll_device_code,
 )
 from conductor_service.api.enterprise import register_enterprise_routes
+from conductor_service.api.site_admin import register_site_admin_routes
 from conductor_service.api.external_auth import (
     EXTERNAL_AUTH_PREFIX,
     enabled_provider_public_info,
@@ -93,4 +94,5 @@ def register_api_routes(app: web.Application) -> None:
     router.add_get(f"{API_PREFIX}/device-codes/{{user_code}}", handle_device_code_info)
     router.add_delete(f"{API_PREFIX}/devices/{{device_id}}", handle_delete_device)
     register_enterprise_routes(app)
+    register_site_admin_routes(app)
     register_external_auth_routes(app)

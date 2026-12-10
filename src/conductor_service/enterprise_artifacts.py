@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import uuid
 from dataclasses import dataclass, field
@@ -140,6 +141,24 @@ def enterprise_namespace(config: EnterpriseRuntimeConfig, enterprise_id: str) ->
     return f"{config.namespace_prefix}-{suffix}"
 
 
+DEFAULT_IMAGE_CONFIG_KEY = "default_runtime_image_id"
+
+logger = logging.getLogger(__name__)
+
+
+def _default_image_id_from_value(value: object) -> str:
+    """Extract the image id from one site_config JSONB value."""
+    if isinstance(value, str):
+        value = json.loads(value)
+    image_id = value.get("image_id") if isinstance(value, dict) else None
+    if not isinstance(image_id, str):
+        raise RuntimeError("the default runtime image config is malformed")
+    try:
+        return str(uuid.UUID(image_id))
+    except ValueError as exc:
+        raise RuntimeError("the default runtime image config is malformed") from exc
+
+
 class EnterpriseArtifacts:
     """Persist official and enterprise images plus verified shared volumes."""
 
@@ -157,40 +176,163 @@ class EnterpriseArtifacts:
         self._official_images = {image.id: image for image in config.official_images}
 
     async def initialize(self) -> None:
-        """Insert protected official images and reject conflicting database records."""
+        """Seed official images and the default image config from the environment.
 
-        if not self._official_images:
-            return
+        The database is the only source of truth after the first boot. When
+        any official image already exists, the environment declaration is
+        ignored so that site administration API updates never require a
+        service restart.
+        """
         async with self._db.pool.acquire() as connection, connection.transaction():
-            for image in self._official_images.values():
-                await connection.execute(
-                    "INSERT INTO enterprise_images("
-                    " id, enterprise_id, base_image_id, name, reference, architecture,"
-                    " runtime_contract_version, podium_version, baton_version, provider_versions,"
-                    " enabled, created_at)"
-                    " VALUES ($1, NULL, NULL, $2, $3, $4, $5, $6, $7, $8, true, $9)"
-                    " ON CONFLICT(id) DO NOTHING",
-                    uuid.UUID(image.id),
-                    image.name,
-                    image.reference,
-                    image.architecture,
-                    image.runtime_contract_version,
-                    image.podium_version,
-                    image.baton_version,
-                    json.dumps(image.provider_versions),
-                    datetime.now(UTC),
+            official_count = await connection.fetchval(
+                "SELECT count(*) FROM enterprise_images WHERE enterprise_id IS NULL"
+            )
+            if official_count > 0:
+                if self._official_images:
+                    logger.warning(
+                        "official runtime images are already registered; the %s"
+                        " declaration is ignored",
+                        "CONDUCTOR_SERVICE_OFFICIAL_RUNTIME_IMAGES",
+                    )
+            else:
+                now = datetime.now(UTC)
+                for image in self._official_images.values():
+                    await self._insert_official_image(connection, image, now)
+                    stored = await connection.fetchrow(
+                        "SELECT * FROM enterprise_images WHERE id = $1", uuid.UUID(image.id)
+                    )
+                    if stored is None or not self._matches_official_image(stored, image):
+                        raise RuntimeError("an official runtime image conflicts with the database")
+            default = await connection.fetchval(
+                "SELECT value FROM site_config WHERE key = $1", DEFAULT_IMAGE_CONFIG_KEY
+            )
+            if default is None and self._official_images:
+                await self._write_default_image(connection, self._config.default_image_id)
+            configured = await connection.fetchval(
+                "SELECT value FROM site_config WHERE key = $1", DEFAULT_IMAGE_CONFIG_KEY
+            )
+            if configured is None:
+                logger.warning(
+                    "the default runtime image is not configured;"
+                    " new runtime clusters cannot be created until it is set"
                 )
-                stored = await connection.fetchrow(
-                    "SELECT * FROM enterprise_images WHERE id = $1", uuid.UUID(image.id)
-                )
-                if stored is None or not self._matches_official_image(stored, image):
-                    raise RuntimeError("an official runtime image conflicts with the database")
+                return
+            try:
+                default_id = _default_image_id_from_value(configured)
+            except RuntimeError:
+                logger.warning("the default runtime image config is malformed")
+                return
             default = await connection.fetchrow(
                 "SELECT enterprise_id, enabled FROM enterprise_images WHERE id = $1",
-                uuid.UUID(self._config.default_image_id),
+                uuid.UUID(default_id),
             )
             if default is None or default["enterprise_id"] is not None or not default["enabled"]:
-                raise RuntimeError("the configured default runtime image is unavailable")
+                logger.warning("the configured default runtime image is unavailable")
+
+    async def register_official_image(
+        self, image: OfficialRuntimeImage, now: datetime
+    ) -> tuple[asyncpg.Record, str]:
+        """Insert one official image; replay returns 'replay', insert returns 'created'."""
+        async with self._db.pool.acquire() as connection, connection.transaction():
+            existing = await connection.fetchrow(
+                "SELECT * FROM enterprise_images WHERE id = $1", uuid.UUID(image.id)
+            )
+            if existing is not None:
+                if not self._matches_official_image(existing, image):
+                    raise ArtifactError(
+                        409,
+                        "image_conflict",
+                        "an official runtime image with the same id holds different fields",
+                    )
+                return existing, "replay"
+            try:
+                await self._insert_official_image(connection, image, now)
+            except asyncpg.UniqueViolationError as exc:
+                raise ArtifactError(
+                    409,
+                    "image_conflict",
+                    "an official runtime image with the same reference already exists",
+                ) from exc
+            stored = await connection.fetchrow(
+                "SELECT * FROM enterprise_images WHERE id = $1", uuid.UUID(image.id)
+            )
+            assert stored is not None
+            return stored, "created"
+
+    async def list_official_images(
+        self, limit: int, offset: int
+    ) -> tuple[list[asyncpg.Record], int]:
+        rows = await self._db.pool.fetch(
+            "SELECT * FROM enterprise_images WHERE enterprise_id IS NULL"
+            " ORDER BY created_at, id LIMIT $1 OFFSET $2",
+            limit,
+            offset,
+        )
+        total = await self._db.pool.fetchval(
+            "SELECT COUNT(*) FROM enterprise_images WHERE enterprise_id IS NULL"
+        )
+        return list(rows), int(total)
+
+    async def set_default_image(self, image_id: str, now: datetime) -> None:
+        """Point the default runtime image config at one enabled official image."""
+        async with self._db.pool.acquire() as connection, connection.transaction():
+            row = await connection.fetchrow(
+                "SELECT enterprise_id, enabled FROM enterprise_images WHERE id = $1",
+                uuid.UUID(image_id),
+            )
+            if row is None or row["enterprise_id"] is not None:
+                raise ArtifactError(404, "image_not_found", "official runtime image not found")
+            if not row["enabled"]:
+                raise ArtifactError(
+                    409, "image_unavailable", "the official runtime image is disabled"
+                )
+            await self._write_default_image(connection, image_id, now)
+
+    @staticmethod
+    async def read_default_image_id(connection: asyncpg.Connection) -> str | None:
+        """Read the configured default image id, or None when not yet configured."""
+        value = await connection.fetchval(
+            "SELECT value FROM site_config WHERE key = $1", DEFAULT_IMAGE_CONFIG_KEY
+        )
+        if value is None:
+            return None
+        return _default_image_id_from_value(value)
+
+    @staticmethod
+    async def _insert_official_image(
+        connection: asyncpg.Connection, image: OfficialRuntimeImage, now: datetime
+    ) -> None:
+        await connection.execute(
+            "INSERT INTO enterprise_images("
+            " id, enterprise_id, base_image_id, name, reference, architecture,"
+            " runtime_contract_version, podium_version, baton_version, provider_versions,"
+            " enabled, created_at)"
+            " VALUES ($1, NULL, NULL, $2, $3, $4, $5, $6, $7, $8, true, $9)",
+            uuid.UUID(image.id),
+            image.name,
+            image.reference,
+            image.architecture,
+            image.runtime_contract_version,
+            image.podium_version,
+            image.baton_version,
+            json.dumps(image.provider_versions),
+            now,
+        )
+
+    @staticmethod
+    async def _write_default_image(
+        connection: asyncpg.Connection, image_id: str, now: datetime | None = None
+    ) -> None:
+        stamp = now or datetime.now(UTC)
+        await connection.execute(
+            "INSERT INTO site_config(key, value, updated_at)"
+            " VALUES ($1, $2::jsonb, $3)"
+            " ON CONFLICT(key) DO UPDATE"
+            " SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
+            DEFAULT_IMAGE_CONFIG_KEY,
+            json.dumps({"image_id": image_id}),
+            stamp,
+        )
 
     async def close(self) -> None:
         if self._registry is not None:
