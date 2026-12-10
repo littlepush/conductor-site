@@ -133,6 +133,35 @@ class TeamStore:
             name,
         )
 
+    async def get_runtime_instance_for_proxy(self, instance_id: str) -> asyncpg.Record | None:
+        """Return the Team identity and availability of one public proxy target."""
+        try:
+            instance_uuid = uuid.UUID(instance_id)
+        except (TypeError, ValueError):
+            return None
+        return await self._db.pool.fetchrow(
+            "SELECT team_id, id, boot_id, admission_state, state"
+            " FROM team_runtime_instances WHERE id = $1",
+            instance_uuid,
+        )
+
+    async def list_runtime_instances_for_proxy(
+        self, team_id: str, limit: int, offset: int
+    ) -> tuple[list[asyncpg.Record], int]:
+        team_uuid = uuid.UUID(team_id)
+        rows = await self._db.pool.fetch(
+            "SELECT team_id, id, cluster_id, ordinal, boot_id, admission_state, state"
+            " FROM team_runtime_instances WHERE team_id = $1"
+            " ORDER BY ordinal, id LIMIT $2 OFFSET $3",
+            team_uuid,
+            limit,
+            offset,
+        )
+        total = await self._db.pool.fetchval(
+            "SELECT COUNT(*) FROM team_runtime_instances WHERE team_id = $1", team_uuid
+        )
+        return list(rows), int(total)
+
     async def create_iam_account(
         self,
         team_id: str,

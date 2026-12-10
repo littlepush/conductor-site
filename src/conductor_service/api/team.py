@@ -17,6 +17,7 @@ from conductor_service.api.common import (
 )
 from conductor_service.errors import bad_request, forbidden, not_found, unauthorized
 from conductor_service.keys import (
+    KEY_CONFIG,
     KEY_TEAM_ARTIFACTS,
     KEY_TEAM_RESOURCES,
     KEY_TEAM_STORE,
@@ -221,6 +222,26 @@ def _runtime_instance_json(row) -> dict[str, object]:
         "waiting_jobs": row["observed_waiting_jobs"],
         "bound_sessions": row["bound_sessions"],
         "observed_at": _timestamp(row["observed_at"]) if row["observed_at"] else None,
+    }
+
+
+def _podium_descriptor_json(request: web.Request, row) -> dict[str, object]:
+    team_id = str(row["team_id"])
+    instance_id = str(row["id"])
+    proxy_base = f"{request.app[KEY_CONFIG].public_url.rstrip('/')}/p/{instance_id}"
+    gateway_base = (
+        f"{request.app[KEY_CONFIG].public_url.rstrip('/')}{TEAM_API_PREFIX}/teams/{team_id}"
+    )
+    return {
+        "team_id": team_id,
+        "instance_id": instance_id,
+        "proxy_target_id": instance_id,
+        "web_url": f"{proxy_base}/web/",
+        "app_base_url": proxy_base,
+        "task_gateway_base": gateway_base,
+        "state": row["state"],
+        "admission_state": row["admission_state"],
+        "boot_id": str(row["boot_id"]) if row["boot_id"] else None,
     }
 
 
@@ -1303,6 +1324,24 @@ async def handle_list_runtime_instances(request: web.Request) -> web.Response:
     return _response({"items": [_runtime_instance_json(row) for row in rows], "total": total})
 
 
+async def handle_list_podiums(request: web.Request) -> web.Response:
+    team_id = _team_id(request)
+    if team_id is None:
+        return not_found("team not found")
+    _principal, reject = await _actor(request, team_id, "tasks:read")
+    if reject is not None:
+        return reject
+    pagination = _pagination(request)
+    if isinstance(pagination, web.Response):
+        return pagination
+    rows, total = await request.app[KEY_TEAM_STORE].list_runtime_instances_for_proxy(
+        team_id, *pagination
+    )
+    return _response(
+        {"items": [_podium_descriptor_json(request, row) for row in rows], "total": total}
+    )
+
+
 async def handle_scale_runtime_cluster(request: web.Request) -> web.Response:
     team_id = _team_id(request)
     if team_id is None:
@@ -1715,6 +1754,7 @@ def register_team_routes(app: web.Application) -> None:
     router.add_get(f"{prefix}/teams", handle_list_teams)
     router.add_get(f"{prefix}/teams/{{team_id}}", handle_get_team)
     router.add_patch(f"{prefix}/teams/{{team_id}}", handle_update_team)
+    router.add_get(f"{prefix}/teams/{{team_id}}/podiums", handle_list_podiums)
     router.add_post(f"{prefix}/teams/{{team_id}}/iam-accounts", handle_create_iam_account)
     router.add_get(f"{prefix}/teams/{{team_id}}/iam-accounts", handle_list_iam_accounts)
     router.add_patch(

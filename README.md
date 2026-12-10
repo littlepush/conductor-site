@@ -19,9 +19,9 @@ clients. Its public behavior is defined in [`docs/api.md`](docs/api.md).
 - Service listing per account (online status from live connections) and
   device removal with immediate connection teardown.
 - The outbound podium connection endpoint (`/connect/v1`, reverse-token
-  authenticated) and the HTTP / WebSocket service proxy under
-  `/p/{service_id}/...`, serving the same musical build as podium's local
-  `/web/`.
+  authenticated) and the HTTP / WebSocket proxy under `/p/{proxy_target_id}/...`.
+  A target is either a personal service tunnel or an authorized managed Team
+  Podium instance, and both serve the same musical build as Podium's local `/web/`.
 - Its own website (home, login, register, services list, device
   authorization confirmation) served straight from the package.
 - Fixed-window rate limits per IP / email / code / account.
@@ -48,9 +48,9 @@ their different purposes:
 |---|---|---|
 | Website browser | A seven-day website session cookie after password, Google, GitHub, or configured OIDC sign-in | The same cookie can open services owned by the signed-in account. Browser WebSockets and modifying requests must also satisfy the same-origin checks. |
 | Podium | A 30-day PAT after browser approval of a five-minute device code | The PAT registers this Podium and receives a reverse token. Only the reverse token can open `/connect/v1`; replacing it keeps the same device and service IDs. |
-| Native client, including C Major | A 30-day PAT after password or external App sign-in | The PAT lists services and requests a one-hour client token for one selected service. Only that client token is accepted by the bearer-authenticated proxy. |
-| Team member | The member's existing website session or PAT | Every account receives a default Team and Owner membership on first successful authentication. Members can belong to multiple Teams; their role controls Team operations. |
-| Team IAM account | An `ei_` bearer credential issued once by a Team Owner | Permissions are selected from `tasks:create`, `tasks:read`, `tasks:cancel`, `tasks:answer`, `config:read`, and `config:write`. A credential is valid only for its Team and until it expires, is revoked, or its IAM account is disabled. |
+| Native client, including C Major | A 30-day PAT after password or external App sign-in | The PAT lists services and requests a one-hour client token for one selected personal service. Only that client token is accepted by the personal-service proxy. |
+| Team member | The member's existing website session or PAT | Every account receives a default Team and Owner membership on first successful authentication. Members can belong to multiple Teams and can open their Team Podium targets. |
+| Team IAM account | An `ei_` bearer credential issued once by a Team Owner | Permissions are selected from `tasks:create`, `tasks:read`, `tasks:cancel`, `tasks:answer`, `config:read`, and `config:write`. `tasks:read` permits Team Podium observation. A credential is valid only for its Team and until it expires, is revoked, or its IAM account is disabled. |
 
 Revoking a PAT immediately removes its client tokens and closes the HTTP and
 WebSocket flows that use them. Deleting a Podium device also removes its
@@ -370,6 +370,7 @@ in brief:
   administration, LLM endpoint configuration, image upload and selection,
   volume registration, runtime-cluster creation and scaling, and session/task
   creation, listing, cancellation, and answers;
-- the proxied service paths `/p/{service_id}/web/`, `/p/{service_id}/api/...`,
-  `/p/{service_id}/ws/client`, `/p/{service_id}/ws/terminal`;
+- the proxy paths `/p/{proxy_target_id}/web/`, `/p/{proxy_target_id}/api/...`,
+  and `/p/{proxy_target_id}/ws/client`; personal services also expose
+  `/p/{proxy_target_id}/ws/terminal`, while Team task writes use the Team API;
 - the podium outbound tunnel `WS /connect/v1`.

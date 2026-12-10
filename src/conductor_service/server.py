@@ -43,7 +43,7 @@ from conductor_service.keys import (
 )
 from conductor_service.kubernetes_runtime import KubernetesRuntimeResourceDriver
 from conductor_service.presence import ServicePresence
-from conductor_service.proxy import register_proxy_routes
+from conductor_service.proxy import KEY_TEAM_RUNTIME_PROXY, TeamRuntimeProxy, register_proxy_routes
 from conductor_service.proxy.protocol import raw_path_problem
 from conductor_service.proxy.tunnel import KEY_TUNNELS
 from conductor_service.ratelimit import RateLimiter
@@ -174,6 +174,8 @@ async def _persistence(app: web.Application) -> AsyncIterator[None]:
         return None
 
     resolver = configured_resolver or unavailable_resolver
+    team_runtime_proxy = TeamRuntimeProxy(resolver)
+    app[KEY_TEAM_RUNTIME_PROXY] = team_runtime_proxy
     team_delivery = TeamDelivery(
         database,
         app[KEY_TEAM_STORE],
@@ -234,6 +236,7 @@ async def _persistence(app: web.Application) -> AsyncIterator[None]:
             await team_resources.close()
         if team_artifacts is not None:
             await team_artifacts.close()
+        await team_runtime_proxy.close()
         await managed_client.close()
         await app[KEY_CLIENT_FLOWS].close()
         await database.close()
