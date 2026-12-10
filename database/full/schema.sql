@@ -147,3 +147,6 @@ INSERT INTO schema_migrations(name) VALUES ('20261201_0003_service_tokens.sql');
 
 -- Keep the enterprise foundation identical to the release change script.
 \ir ../changes/20261208_0004_enterprise_foundation.sql
+
+-- Keep the runtime image configuration identical to the release change script.
+\ir ../changes/20261210_0005_runtime_image_config.sql

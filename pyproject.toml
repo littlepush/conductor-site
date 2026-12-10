@@ -36,6 +36,7 @@ packages = ["src/conductor_service"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "database/changes/20261208_0004_enterprise_foundation.sql" = "conductor_service/enterprise_foundation.sql"
+"database/changes/20261210_0005_runtime_image_config.sql" = "conductor_service/runtime_image_config.sql"
 
 # Read __version__ from the source package for dynamic version metadata.
 [tool.hatch.version]
