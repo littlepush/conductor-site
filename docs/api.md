@@ -282,7 +282,7 @@ either both be null or both contain canonical 43-character base64url values.
 
 | Table | Fields (Full Definition) | Purpose |
 |---|---|---|
-| `meta` | `key TEXT COLLATE "C" PRIMARY KEY`; `value TEXT COLLATE "C"` | Metadata; contains `('schema_version', '4')` |
+| `meta` | `key TEXT COLLATE "C" PRIMARY KEY`; `value TEXT COLLATE "C"` | Metadata; contains `('schema_version', '5')` |
 | `users` | `id TEXT COLLATE "C" PRIMARY KEY`; `email TEXT COLLATE "C" UNIQUE`; `password_salt BYTEA`; `password_hash BYTEA`; `created_at TEXT COLLATE "C"` | Accounts |
 | `web_sessions` | `id_hash BYTEA PRIMARY KEY`; `user_id TEXT COLLATE "C" REFERENCES users(id) ON DELETE CASCADE`; `created_at TEXT COLLATE "C"`; `expires_at TEXT COLLATE "C"` | Website sessions, valid for 7 days after issuance |
 | `app_tokens` | `token_hash BYTEA PRIMARY KEY`; `user_id TEXT COLLATE "C" REFERENCES users(id) ON DELETE CASCADE`; `created_at TEXT COLLATE "C"`; `expires_at TEXT COLLATE "C"` | PATs, valid for 30 days after issuance |
@@ -308,17 +308,17 @@ and `idx_app_login_codes_expires ON app_login_codes(expires_at)`.
 
 ### 6.1 Schema initialization
 
-The current `schema_version` is `4`. Before the HTTP listener opens, the
+The current `schema_version` is `5`. Before the HTTP listener opens, the
 service begins a `READ COMMITTED` transaction, sets the local search path to
 `public`, and runs `SELECT pg_advisory_xact_lock(842001::bigint)`. It queries
-`pg_catalog.pg_class` and `pg_catalog.pg_namespace` for the 26 required table
-names: the twelve account and proxy tables above plus the fourteen enterprise
+`pg_catalog.pg_class` and `pg_catalog.pg_namespace` for the 29 required table
+names: the twelve account and proxy tables above plus the seventeen enterprise
 tables listed in §9.2.
 
 - If none of the names exist, the service creates every table and index and
-  inserts `meta('schema_version', '4')` in the same transaction.
-- If any name exists, all 26 names must exist as ordinary tables and `meta`
-  must contain schema version `4`.
+  inserts `meta('schema_version', '5')` in the same transaction.
+- If any name exists, all 29 names must exist as ordinary tables and `meta`
+  must contain schema version `5`.
 - A missing table, a name used by another PostgreSQL object type, a missing
   version row, or an unsupported version stops startup before the listener
   opens.
@@ -339,6 +339,10 @@ adding the required registration-key digest to `devices`, creating
 `20261208_0004_enterprise_foundation.sql` upgrades version 3 to version 4 by
 adding enterprise ownership, IAM, LLM endpoint, image, volume, runtime,
 session, task, request-key, answer, and scale-operation records.
+`20261210_0005_runtime_image_config.sql` upgrades version 4 to version 5 by
+adding `site_config` for dynamic site settings, `site_admin_tokens` for site
+administration credentials, and `enterprise_upgrade_operations` for rolling
+runtime image upgrades.
 
 The database itself must exist before the process starts. The service does not
 read, import, or delete the former SQLite database and has no SQLite migration
@@ -517,15 +521,17 @@ Podium API.
 - Cookie-authenticated modifying requests remain subject to §1.4. IAM bearer
   requests do not use a browser cookie. Production clients must use HTTPS.
 
-The fourteen enterprise tables are `enterprises`, `enterprise_iam_accounts`,
+The seventeen enterprise tables are `enterprises`, `enterprise_iam_accounts`,
 `enterprise_iam_credentials`, `enterprise_llm_endpoints`,
 `enterprise_image_uploads`, `enterprise_images`, `enterprise_volumes`,
 `enterprise_runtime_clusters`, `enterprise_runtime_instances`,
 `enterprise_agent_sessions`, `enterprise_agent_tasks`,
-`enterprise_request_keys`, `enterprise_task_answers`, and
-`enterprise_scale_operations`. Foreign keys include the enterprise ID so a
+`enterprise_request_keys`, `enterprise_task_answers`,
+`enterprise_scale_operations`, `site_config`, `site_admin_tokens`, and
+`enterprise_upgrade_operations`. Foreign keys include the enterprise ID so a
 request cannot associate records from different enterprises. IAM credential
-tokens are stored as SHA-256 digests, registry passwords are not persisted,
+tokens and site administration tokens are stored as SHA-256 digests, registry
+passwords are not persisted,
 and LLM API tokens are encrypted with AES-256-GCM and are never returned by
 read APIs.
 
@@ -595,11 +601,18 @@ token for their job only; it is not written to an image or provider checkpoint.
 
 ### 9.4 Runtime images and volumes
 
-Official images come from protected service configuration and have
-`enterprise_id: null` and `base_image_id: null`. Enterprise images must extend
-one enabled official image and retain its Linux architecture, base layers,
-entry point, runtime user, protected `/opt/conductor` files, provider versions,
-and reserved environment settings.
+Official images have `enterprise_id: null` and `base_image_id: null`. They are
+registered in the database: on the first start with an empty image table, the
+service seeds them from the protected
+`CONDUCTOR_SERVICE_OFFICIAL_RUNTIME_IMAGES` declaration; after that, the
+database is the only source of truth and the site administration API (§9.9)
+registers new official images without a service restart. The default official
+image for new clusters is the dynamic `site_config` value
+`default_runtime_image_id`; the environment declaration only seeds it on the
+first start. Enterprise images must extend one enabled official image and
+retain its Linux architecture, base layers, entry point, runtime user,
+protected `/opt/conductor` files, provider versions, and reserved environment
+settings.
 
 | Method and path | Permission | Request | Success |
 |---|---|---|---|
@@ -659,8 +672,13 @@ image and optional registered shared volume.
 | `GET /enterprises/{enterprise_id}/runtime-cluster/instances` | `config:read` | Pagination | 200 list |
 | `POST /enterprises/{enterprise_id}/runtime-cluster/scale` | `config:write` | `replicas` and `Idempotency-Key` | 202 ScaleOperation, or 200 when already complete |
 | `GET /enterprises/{enterprise_id}/runtime-cluster/scale-operations/{operation_id}` | `config:read` | None | 200 ScaleOperation |
+| `POST /enterprises/{enterprise_id}/runtime-cluster/upgrade` | `config:write` | `image_id` and `Idempotency-Key` | 202 UpgradeOperation, or 200 when already complete |
+| `GET /enterprises/{enterprise_id}/runtime-cluster/upgrade` | `config:read` | None | 200 most recent UpgradeOperation |
+| `GET /enterprises/{enterprise_id}/runtime-cluster/upgrade-operations/{operation_id}` | `config:read` | None | 200 UpgradeOperation |
 
-`image_id` defaults to the configured official image. `replicas` defaults to 5
+`image_id` defaults to the dynamic default official image recorded in
+`site_config` (§9.4); a missing or unavailable default returns 409
+`default_image_unavailable`. `replicas` defaults to 5
 and must be 1–100. `max_baton_processes` defaults to 10 and must be 1–100. When
 `shared_volume_id` is omitted, Site creates the configured enterprise RWX state
 claim. When it is present, it must select an enabled registered volume from the
@@ -668,9 +686,12 @@ same enterprise. A second cluster returns 409 `runtime_cluster_exists`.
 
 RuntimeCluster fields are `id`, `enterprise_id`, `image_id`, `replicas`,
 `desired_replicas`, `max_baton_processes`, `shared_volume_id`, `state_storage`,
-`state`, `failure_code`, `created_at`, and `updated_at`. Cluster states are
+`state`, `failure_code`, `created_at`, `updated_at`, and
+`default_image_id`. Cluster states are
 `provisioning`, `ready`, `degraded`, and `failed`. `replicas` is the applied
 count; `desired_replicas` is the requested count during scaling.
+`default_image_id` is the current dynamic default official image from
+`site_config`, or null when none is configured.
 
 `state_storage` is returned with this complete structure:
 
@@ -712,7 +733,31 @@ States are `scaling_up`, `draining`, `applying`, `completed`, and `failed`.
 Only one unfinished scale operation is allowed. Scale-down first stops new
 admission on retiring instances, waits for active tasks and checkpoints, and
 changes session ownership only after the old runtime is confirmed stopped.
-There is no forced scale-down field and no image-update operation.
+There is no forced scale-down field.
+
+UpgradeOperation fields are `id`, `enterprise_id`, `cluster_id`,
+`from_image_id`, `target_image_id`, `state`, `current_ordinal`, `error`,
+`created_at`, and `updated_at`. States are `draining`, `replacing`,
+`completed`, and `failed`. The upgrade target must be an enabled image visible
+to the enterprise with the same architecture as the current image; otherwise
+the request returns 404 `image_not_found` or 409
+`image_architecture_mismatch`. Only one unfinished upgrade is allowed per
+cluster, and an upgrade cannot start while a scale operation is unfinished
+(409 `scale_in_progress`); a scale request during an upgrade fails the same
+way (409 `upgrade_in_progress`). Upgrading to the current image completes
+immediately.
+
+An upgrade switches the cluster image declaration first, then replaces
+instances one at a time from the lowest ordinal: the instance stops admitting
+new tasks, its active tasks and checkpoints finish, the Pod is deleted, and
+the StatefulSet — whose update strategy is `OnDelete`, so template changes
+never replace Pods on their own — recreates it from the new image before the
+next ordinal starts. Instances that are not draining keep serving tasks during
+the whole upgrade. If the replacement Pod does not become ready within ten
+minutes, the operation is marked `failed` with
+`upgrade_replacement_timeout`; replaced instances keep the new image,
+unreplaced ones keep the old image, and a new upgrade request (including one
+back to the previous image) resumes from that state.
 
 ### 9.6 Sessions and tasks
 
@@ -905,3 +950,32 @@ tools and dependencies but cannot replace protected runtime files, provider
 versions, authentication behavior, entry point, runtime user, reserved
 environment values, or `/data` storage. Runtime startup uses the image contents
 directly and does not download Podium into a task Pod.
+
+### 9.9 Site administration API
+
+The site administration routes under `/api/conductor/site-admin/v1` register
+official runtime images and change the dynamic default image configuration.
+They authenticate with a site administration token in the
+`Authorization: Bearer` header, independent of user accounts and enterprise
+IAM. Tokens are created with
+`python -m conductor_service admin-token create --label <name>` inside the
+Site deployment; the plaintext token is printed exactly once and only its
+SHA-256 digest is stored in `site_admin_tokens`. An unknown, malformed, or
+revoked token returns 401; every successful use records `last_used_at`.
+
+| Method and path | Request | Success |
+|---|---|---|
+| `POST /runtime-images` | One official image declaration with the same fields as `CONDUCTOR_SERVICE_OFFICIAL_RUNTIME_IMAGES` | 201 Image; 200 when the same id holds identical fields |
+| `GET /runtime-images` | Pagination | 200 official image list |
+| `PUT /runtime-config/default-image` | `image_id` | 200 `{"default_image_id": string}` |
+
+The image `id` is supplied by the caller; release automation derives it with
+`uuid5` over the image reference so a repeated release replays idempotently.
+Registering a different declaration under an existing id returns 409
+`image_conflict`; identity fields are immutable, matching the database
+trigger on `enterprise_images`. Setting the default image requires a
+registered and enabled official image, otherwise 404 `image_not_found` or 409
+`image_unavailable`. New runtime clusters read the default from `site_config`
+at creation time, so a default change takes effect immediately without a
+service restart; existing clusters keep their current image until their owner
+requests an upgrade (§9.5).
