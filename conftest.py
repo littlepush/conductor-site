@@ -17,8 +17,8 @@ import pytest_asyncio
 from aiohttp.test_utils import TestClient, TestServer
 
 from conductor_service.config import Config
-from conductor_service.team_security import EndpointEncryptionConfig
 from conductor_service.server import create_app
+from conductor_service.team_security import EndpointEncryptionConfig
 
 PUBLIC_URL = "https://conductor.example"
 TEST_DATABASE_URL_ENV = "CONDUCTOR_SERVICE_TEST_DATABASE_URL"
