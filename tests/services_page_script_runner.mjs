@@ -189,6 +189,8 @@ function makePage(document) {
     "enterprise-tasks-next": "button",
     "enterprise-first-task": "textarea",
     "enterprise-followup-task": "textarea",
+    "enterprise-runtime-refresh": "button",
+    "enterprise-runtime-upgrade": "button",
   };
   const ids = [
     "enterprise-select",
@@ -232,6 +234,19 @@ function makePage(document) {
     "enterprise-followup-form",
     "enterprise-first-task",
     "enterprise-followup-task",
+    "enterprise-runtime-loading",
+    "enterprise-runtime-empty",
+    "enterprise-runtime-summary",
+    "enterprise-runtime-image",
+    "enterprise-runtime-version",
+    "enterprise-runtime-state",
+    "enterprise-runtime-instances",
+    "enterprise-runtime-upgrade-panel",
+    "enterprise-runtime-upgrade-hint",
+    "enterprise-runtime-upgrade",
+    "enterprise-runtime-progress",
+    "enterprise-runtime-error",
+    "enterprise-runtime-refresh",
   ];
   for (const id of ids) document.register(id, tags[id] || "div");
   for (const permission of [

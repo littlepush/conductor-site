@@ -197,6 +197,14 @@ class KubernetesRuntimeResourceDriver:
         )
         return RuntimeResourceObservation(actual_replicas, tuple(observations))
 
+    async def delete_instance(
+        self, declaration: RuntimeClusterDeclaration, target: RuntimeInstanceTarget
+    ) -> None:
+        """Delete one Pod so the StatefulSet recreates it from the current template."""
+        await self._request(
+            "DELETE", self._pod_path(declaration, target.ordinal), allow_not_found=True
+        )
+
     async def inspect_volume(self, namespace: str, claim_name: str) -> VolumeObservation | None:
         pvc = await self._get(f"/api/v1/namespaces/{namespace}/persistentvolumeclaims/{claim_name}")
         if pvc is None:
@@ -996,6 +1004,7 @@ http.server.ThreadingHTTPServer(("0.0.0.0", {_BOOT_INFO_PORT}), Handler).serve_f
                 "serviceName": "podium",
                 "replicas": replicas,
                 "podManagementPolicy": "Parallel",
+                "updateStrategy": {"type": "OnDelete"},
                 "selector": {"matchLabels": pod_labels},
                 "template": {
                     "metadata": {

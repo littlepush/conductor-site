@@ -32,9 +32,11 @@ class MemoryRuntimeDriver:
         self.storage_calls: list[RuntimeClusterDeclaration] = []
         self.runtime_targets: list[int] = []
         self.boot_generation = 0
+        self.boot_overrides: dict[int, int] = {}
         self.confirmed_stopped: dict[int, str] = {}
         self.admission_calls: list[tuple[tuple[int, ...], str, str]] = []
         self.admission_boots: list[tuple[str | None, ...]] = []
+        self.deleted_ordinals: list[int] = []
 
     async def close(self) -> None:
         return None
@@ -58,7 +60,8 @@ class MemoryRuntimeDriver:
                     boot_id=str(
                         uuid.uuid5(
                             uuid.NAMESPACE_URL,
-                            f"{declaration.cluster_id}:{ordinal}:{self.boot_generation}",
+                            f"{declaration.cluster_id}:{ordinal}:"
+                            f"{self.boot_generation + self.boot_overrides.get(ordinal, 0)}",
                         )
                     ),
                     pod_uid=f"pod-{ordinal}",
@@ -84,6 +87,20 @@ class MemoryRuntimeDriver:
             (tuple(instance.ordinal for instance in instances), state, scale_operation_id)
         )
         self.admission_boots.append(tuple(instance.boot_id for instance in instances))
+
+    async def delete_instance(
+        self, declaration: RuntimeClusterDeclaration, target: RuntimeInstanceTarget
+    ) -> None:
+        old_boot = str(
+            uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f"{declaration.cluster_id}:{target.ordinal}:"
+                f"{self.boot_generation + self.boot_overrides.get(target.ordinal, 0)}",
+            )
+        )
+        self.confirmed_stopped[target.ordinal] = old_boot
+        self.boot_overrides[target.ordinal] = self.boot_overrides.get(target.ordinal, 0) + 1
+        self.deleted_ordinals.append(target.ordinal)
 
 
 @pytest_asyncio.fixture
@@ -120,6 +137,12 @@ async def runtime_client(service_config: Config):
             image_id,
             f"registry.example.test/runtime@sha256:{image_id.hex}",
             json.dumps({"codex": "1.0", "opencode": "1.0"}),
+            now,
+        )
+        await client.app[KEY_DB].pool.execute(
+            "INSERT INTO site_config(key, value, updated_at)"
+            " VALUES ('default_runtime_image_id', $1::jsonb, $2)",
+            json.dumps({"image_id": str(image_id)}),
             now,
         )
         yield client, driver

@@ -762,6 +762,19 @@ async function initEnterpriseTasks() {
   const taskList = document.getElementById("enterprise-task-list");
   const taskLoading = document.getElementById("enterprise-tasks-loading");
   const taskError = document.getElementById("enterprise-tasks-error");
+  const runtimeRefresh = document.getElementById("enterprise-runtime-refresh");
+  const runtimeLoading = document.getElementById("enterprise-runtime-loading");
+  const runtimeEmpty = document.getElementById("enterprise-runtime-empty");
+  const runtimeSummary = document.getElementById("enterprise-runtime-summary");
+  const runtimeImage = document.getElementById("enterprise-runtime-image");
+  const runtimeVersion = document.getElementById("enterprise-runtime-version");
+  const runtimeState = document.getElementById("enterprise-runtime-state");
+  const runtimeInstances = document.getElementById("enterprise-runtime-instances");
+  const runtimeUpgradePanel = document.getElementById("enterprise-runtime-upgrade-panel");
+  const runtimeUpgradeHint = document.getElementById("enterprise-runtime-upgrade-hint");
+  const runtimeUpgradeButton = document.getElementById("enterprise-runtime-upgrade");
+  const runtimeProgress = document.getElementById("enterprise-runtime-progress");
+  const runtimeError = document.getElementById("enterprise-runtime-error");
   const pagination = document.getElementById("enterprise-task-pagination");
   const previousPage = document.getElementById("enterprise-tasks-previous");
   const nextPage = document.getElementById("enterprise-tasks-next");
@@ -778,12 +791,15 @@ async function initEnterpriseTasks() {
   ];
   const sessionRequest = { fingerprint: null, key: null };
   const followupRequest = { fingerprint: null, key: null };
+  const upgradeRequest = { fingerprint: null, key: null };
   let taskOffset = 0;
   let iamAccountOffset = 0;
   let endpoints = [];
   let selectionVersion = 0;
   let iamLoadVersion = 0;
   let credentialRequestPending = false;
+  let runtimePollTimer = null;
+  let runtimeDefaultImageId = null;
   const credentialOffsets = new Map();
 
   const enterprisePathFor = (enterpriseId, suffix) =>
@@ -1398,6 +1414,94 @@ async function initEnterpriseTasks() {
     renderTaskPagination(taskResult.body.total, taskResult.body.items.length);
   }
 
+  function clearRuntimeData() {
+    if (runtimePollTimer) {
+      clearTimeout(runtimePollTimer);
+      runtimePollTimer = null;
+    }
+    runtimeDefaultImageId = null;
+    runtimeLoading.hidden = true;
+    runtimeEmpty.hidden = true;
+    runtimeSummary.hidden = true;
+    runtimeUpgradePanel.hidden = true;
+    runtimeProgress.hidden = true;
+    runtimeError.hidden = true;
+    runtimeError.textContent = "";
+  }
+
+  async function loadRuntimeCluster(context = selectedContext()) {
+    if (runtimePollTimer) {
+      clearTimeout(runtimePollTimer);
+      runtimePollTimer = null;
+    }
+    runtimeLoading.hidden = false;
+    runtimeError.hidden = true;
+    runtimeEmpty.hidden = true;
+    const [clusterResult, imagesResult, upgradeResult] = await Promise.all([
+      api(enterprisePathFor(context.enterpriseId, "/runtime-cluster")),
+      api(enterprisePathFor(context.enterpriseId, "/images?limit=100")),
+      api(enterprisePathFor(context.enterpriseId, "/upgrade")),
+    ]);
+    if (!contextIsCurrent(context)) return;
+    runtimeLoading.hidden = true;
+    if (responseNeedsLogin(clusterResult)) return;
+    if (clusterResult.status === 404) {
+      runtimeSummary.hidden = true;
+      runtimeEmpty.hidden = false;
+      return;
+    }
+    if (clusterResult.status !== 200) {
+      runtimeSummary.hidden = true;
+      runtimeError.textContent = errorText(
+        clusterResult.body,
+        "The runtime cluster could not be loaded.",
+      );
+      runtimeError.hidden = false;
+      return;
+    }
+    const cluster = clusterResult.body;
+    const images = imagesResult.status === 200 ? imagesResult.body.items : [];
+    const imageById = new Map(images.map((item) => [item.id, item]));
+    const currentImage = imageById.get(cluster.image_id);
+    runtimeImage.textContent = currentImage ? currentImage.name : cluster.image_id;
+    runtimeVersion.textContent = currentImage ? currentImage.podium_version : "unknown";
+    runtimeState.textContent = cluster.state;
+    runtimeInstances.textContent = `${cluster.replicas} (target ${cluster.desired_replicas})`;
+    runtimeEmpty.hidden = true;
+    runtimeSummary.hidden = false;
+
+    const upgrade = upgradeResult.status === 200 ? upgradeResult.body : null;
+    const active = upgrade && (upgrade.state === "draining" || upgrade.state === "replacing");
+    const failed = upgrade && upgrade.state === "failed" && upgrade.error;
+    runtimeDefaultImageId = cluster.default_image_id || null;
+    const defaultImage = runtimeDefaultImageId
+      ? imageById.get(runtimeDefaultImageId)
+      : null;
+    if (active) {
+      runtimeUpgradePanel.hidden = true;
+      runtimeProgress.textContent =
+        `Upgrade in progress: ${upgrade.state} instance ` +
+        `${Math.min(upgrade.current_ordinal + 1, cluster.replicas)} of ${cluster.replicas}.`;
+      runtimeProgress.hidden = false;
+      runtimePollTimer = setTimeout(() => loadRuntimeCluster(context), 5000);
+      return;
+    }
+    runtimeProgress.hidden = true;
+    if (failed) {
+      runtimeError.textContent = `upgrade · ${upgrade.error.message || upgrade.error.code}`;
+      runtimeError.hidden = false;
+    }
+    if (defaultImage && runtimeDefaultImageId !== cluster.image_id) {
+      runtimeUpgradeHint.textContent =
+        `A new default image (${defaultImage.name}, podium ` +
+        `${defaultImage.podium_version}) is available. The cluster keeps running ` +
+        "while each instance is replaced one at a time.";
+      runtimeUpgradePanel.hidden = false;
+    } else {
+      runtimeUpgradePanel.hidden = true;
+    }
+  }
+
   function clearEnterpriseData({ clearToken = true } = {}) {
     iamLoadVersion += 1;
     if (clearToken) clearIssuedToken();
@@ -1412,6 +1516,7 @@ async function initEnterpriseTasks() {
     fillSelect(endpointSelect, [], (item) => item.id);
     fillSelect(modelSelect, [], (item) => item.id);
     fillSelect(sessionSelect, [], (item) => item.id);
+    clearRuntimeData();
   }
 
   async function loadSelectedEnterprise({ clearToken = true, resetPagination = true } = {}) {
@@ -1423,7 +1528,11 @@ async function initEnterpriseTasks() {
     }
     clearEnterpriseData({ clearToken });
     const context = selectedContext();
-    await Promise.allSettled([loadIamAccounts(context), loadEnterpriseResources(context)]);
+    await Promise.allSettled([
+      loadIamAccounts(context),
+      loadEnterpriseResources(context),
+      loadRuntimeCluster(context),
+    ]);
   }
 
   async function loadEnterprises() {
@@ -1485,6 +1594,42 @@ async function initEnterpriseTasks() {
     await loadIamAccounts();
   });
   document.getElementById("enterprise-tasks-refresh").addEventListener("click", loadEnterpriseResources);
+  runtimeRefresh.addEventListener("click", () => loadRuntimeCluster());
+  runtimeUpgradeButton.addEventListener("click", async () => {
+    const context = selectedContext();
+    const imageId = runtimeDefaultImageId;
+    if (!imageId) return;
+    runtimeUpgradeButton.disabled = true;
+    runtimeError.hidden = true;
+    const requestKey = requestKeyFor(upgradeRequest, {
+      enterprise_id: context.enterpriseId,
+      image_id: imageId,
+    });
+    try {
+      const result = await api(enterprisePathFor(context.enterpriseId, "/upgrade"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Idempotency-Key": requestKey },
+        body: JSON.stringify({ image_id: imageId }),
+      });
+      if (!contextIsCurrent(context) || responseNeedsLogin(result)) return;
+      if (result.status !== 200 && result.status !== 202) {
+        runtimeError.textContent = errorText(result.body, "The upgrade could not be started.");
+        runtimeError.hidden = false;
+      } else {
+        clearRequestKey(upgradeRequest);
+        runtimeUpgradePanel.hidden = true;
+      }
+      await loadRuntimeCluster(context);
+    } catch {
+      if (contextIsCurrent(context)) {
+        runtimeError.textContent =
+          "network · the upgrade request could not be confirmed. Refresh before retrying.";
+        runtimeError.hidden = false;
+      }
+    } finally {
+      runtimeUpgradeButton.disabled = false;
+    }
+  });
   previousPage.addEventListener("click", async () => {
     taskOffset = Math.max(0, taskOffset - taskPageSize);
     await loadEnterpriseResources();

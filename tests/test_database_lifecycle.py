@@ -311,7 +311,7 @@ async def test_empty_database_creates_exact_schema_and_second_start_is_safe(
         assert {row["conname"] for row in check_constraints} >= EXPECTED_CHECK_CONSTRAINTS
         assert (
             await database.pool.fetchval("SELECT value FROM meta WHERE key = 'schema_version'")
-            == "4"
+            == "5"
         )
     finally:
         await database.close()
@@ -322,12 +322,15 @@ async def test_empty_database_creates_exact_schema_and_second_start_is_safe(
 
 @pytest.mark.asyncio
 async def test_change_scripts_upgrade_version_one_schema(database_url: str) -> None:
-    """The recorded SQL changes produce the structure accepted by version 4."""
+    """The recorded SQL changes produce the structure accepted by version 5."""
     initial = REPOSITORY_ROOT / "database/changes/20261129_0001_initial_schema.sql"
     app_login_codes = REPOSITORY_ROOT / "database/changes/20261201_0002_app_login_codes.sql"
     service_tokens = REPOSITORY_ROOT / "database/changes/20261201_0003_service_tokens.sql"
     enterprise_foundation = (
         REPOSITORY_ROOT / "database/changes/20261208_0004_enterprise_foundation.sql"
+    )
+    runtime_image_config = (
+        REPOSITORY_ROOT / "database/changes/20261210_0005_runtime_image_config.sql"
     )
     connection = await asyncpg.connect(database_url)
     try:
@@ -335,6 +338,7 @@ async def test_change_scripts_upgrade_version_one_schema(database_url: str) -> N
         await connection.execute(app_login_codes.read_text(encoding="utf-8"))
         await connection.execute(service_tokens.read_text(encoding="utf-8"))
         await connection.execute(enterprise_foundation.read_text(encoding="utf-8"))
+        await connection.execute(runtime_image_config.read_text(encoding="utf-8"))
     finally:
         await connection.close()
 
@@ -344,12 +348,12 @@ async def test_change_scripts_upgrade_version_one_schema(database_url: str) -> N
         await database.init_schema()
         assert (
             await database.pool.fetchval("SELECT value FROM meta WHERE key = 'schema_version'")
-            == "4"
+            == "5"
         )
         assert await database.pool.fetchval("SELECT to_regclass('public.app_login_codes')") == (
             "app_login_codes"
         )
-        assert await database.pool.fetchval("SELECT COUNT(*) FROM schema_migrations") == 4
+        assert await database.pool.fetchval("SELECT COUNT(*) FROM schema_migrations") == 5
     finally:
         await database.close()
 
