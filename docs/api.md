@@ -277,7 +277,8 @@ digests where their table definition requires a digest.
 
 The table below describes the account, sign-in, device, and proxy records.
 Team records are summarized in §9.2 and are fully defined by
-`database/changes/20261208_0004_team_foundation.sql`. Columns marked with
+`20261208_0004_enterprise_foundation.sql` and `20261209_0004_team_conversion.sql`
+under `database/changes/`. Columns marked with
 `COLLATE "C"` use
 byte-by-byte PostgreSQL text ordering. All columns are `NOT NULL` except
 `device_codes.user_id`, `services.last_seen_at`,
@@ -331,7 +332,9 @@ tables listed in §9.2.
   start obtains the lock and checks the schema again.
 
 The release database migration job applies ordered scripts in
-`database/changes/` before the service starts. The
+`database/changes/` before the service starts. It recognizes an applied script
+by its file name, so a script that a release tag shipped is never renamed or
+changed; a change is a new script. The
 `20261201_0002_app_login_codes.sql` script upgrades schema version 1 to version
 2 in one transaction by adding the two App fields to
 `external_login_requests`, creating `app_login_codes` and its expiry index,
@@ -341,16 +344,21 @@ existing schema during startup.
 `20261201_0003_service_tokens.sql` then upgrades version 2 to version 3 by
 adding the required registration-key digest to `devices`, creating
 `client_tokens`, and adding its PAT, service, and expiry indexes.
-`20261208_0004_team_foundation.sql` upgrades version 3 to version 4 by
-adding Team, IAM, LLM endpoint, image, volume, runtime,
-session, task, request-key, answer, and scale-operation records.
+`20261208_0004_enterprise_foundation.sql` upgrades version 3 to version 4 by
+adding tenant, IAM, LLM endpoint, image, volume, runtime,
+session, task, request-key, answer, and scale-operation records under
+Enterprise names. `20261209_0004_team_conversion.sql` brings that schema to Team
+names before script 0005 uses them. It removes the business rows and the
+registered runtime images, keeps Site accounts and personal services, renames
+the tables, columns, functions, triggers, constraints, indexes, and sequences,
+replaces the bodies of the two trigger functions, and creates
+`team_memberships`.
 `20261210_0005_runtime_image_config.sql` upgrades version 4 to version 5 by
 adding `site_config` for dynamic site settings, `site_admin_tokens` for site
 administration credentials, and `team_upgrade_operations` for rolling
 runtime image upgrades.
 `20261210_0006_team_memberships.sql` upgrades version 5 to version 6. It
-removes former business rows, applies Team identifiers, creates
-`team_memberships`, and gives each retained Site user without a membership one
+gives each retained Site user without a membership one
 `user_default_team` Owner membership. Reapplying its initialization keeps
 existing Team rows unchanged.
 
