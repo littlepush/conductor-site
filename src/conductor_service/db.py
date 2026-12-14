@@ -23,7 +23,8 @@ import asyncpg
 
 SCHEMA_VERSION = "6"
 SCHEMA_LOCK_KEY = 842001
-_TEAM_SCHEMA_RESOURCE = "team_foundation.sql"
+_ENTERPRISE_SCHEMA_RESOURCE = "enterprise_foundation.sql"
+_TEAM_CONVERSION_RESOURCE = "team_conversion.sql"
 _RUNTIME_CONFIG_SCHEMA_RESOURCE = "runtime_image_config.sql"
 
 TABLE_NAMES = frozenset(
@@ -77,12 +78,21 @@ def _load_change_schema(resource: str, change_name: str, marker: str) -> str:
     return schema
 
 
-def _load_team_schema() -> str:
-    """Load the version-4 schema shared with the release migration."""
+def _load_enterprise_schema() -> str:
+    """Load the released version-4 schema shared with the release migration."""
     return _load_change_schema(
-        _TEAM_SCHEMA_RESOURCE,
-        "20261208_0004_team_foundation.sql",
+        _ENTERPRISE_SCHEMA_RESOURCE,
+        "20261208_0004_enterprise_foundation.sql",
         "UPDATE meta SET value = '4' WHERE key = 'schema_version' AND value = '3';",
+    )
+
+
+def _load_team_conversion() -> str:
+    """Load the script that changes the version-4 schema to Team names."""
+    return _load_change_schema(
+        _TEAM_CONVERSION_RESOURCE,
+        "20261209_0004_team_conversion.sql",
+        "INSERT INTO schema_migrations(name) VALUES ('20261209_0004_team_conversion.sql');",
     )
 
 
@@ -230,7 +240,8 @@ _SCHEMA_STATEMENTS = (
     )
     """,
     "CREATE INDEX idx_app_login_codes_expires ON app_login_codes(expires_at)",
-    _load_team_schema(),
+    _load_enterprise_schema(),
+    _load_team_conversion(),
     _load_runtime_image_config_schema(),
     "INSERT INTO meta(key, value) VALUES ('schema_version', '6')",
 )

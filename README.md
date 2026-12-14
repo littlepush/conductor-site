@@ -109,18 +109,24 @@ the `public` schema as follows:
 | Connection or schema creation fails | Roll back the transaction and stop. |
 
 The release database migration job applies the ordered SQL files under
-`database/changes/` before starting the new service version. In particular,
+`database/changes/` before starting the new service version. It recognizes an
+applied script by its file name, so a script that a release tag shipped is
+never renamed or changed; a change is a new script. In particular,
 `20261201_0002_app_login_codes.sql` upgrades schema version 1 to version 2 by
 adding the App request fields, the one-time-code table, and its expiry index.
 `20261201_0003_service_tokens.sql` upgrades version 2 to version 3 by adding
 registration-key digests and the service-specific client-token table.
-`20261208_0004_team_foundation.sql` upgrades version 3 to version 4 by
-adding Team resources, membership, IAM, endpoint, image, volume, runtime, session,
-task, idempotency, answer, and scale-operation records.
+`20261208_0004_enterprise_foundation.sql` upgrades version 3 to version 4 by
+adding tenant, IAM, endpoint, image, volume, runtime, session, task,
+idempotency, answer, and scale-operation records under Enterprise names.
+`20261209_0004_team_conversion.sql` brings that schema to Team names: it removes
+the business rows and the registered runtime images, keeps Site accounts and
+personal services, renames the tables, columns, functions, triggers,
+constraints, indexes, and sequences, and creates `team_memberships`.
 `20261210_0005_runtime_image_config.sql` adds dynamic runtime images and Site
-administration records. `20261210_0006_team_memberships.sql` removes the former
-business rows, completes Team naming, creates Owner memberships for retained
-Site users, and upgrades schema version 5 to version 6.
+administration records. `20261210_0006_team_memberships.sql` gives each retained
+Site user without a membership one `user_default_team` Owner membership and
+upgrades schema version 5 to version 6.
 The service verifies an existing schema but does not modify it during startup.
 
 This repository has no SQLite import path. The first PostgreSQL deployment

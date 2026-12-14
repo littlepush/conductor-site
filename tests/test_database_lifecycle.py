@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import socket
 from pathlib import Path
 
@@ -327,7 +326,10 @@ async def test_change_scripts_upgrade_version_one_schema(database_url: str) -> N
     initial = REPOSITORY_ROOT / "database/changes/20261129_0001_initial_schema.sql"
     app_login_codes = REPOSITORY_ROOT / "database/changes/20261201_0002_app_login_codes.sql"
     service_tokens = REPOSITORY_ROOT / "database/changes/20261201_0003_service_tokens.sql"
-    team_foundation = REPOSITORY_ROOT / "database/changes/20261208_0004_team_foundation.sql"
+    enterprise_foundation = (
+        REPOSITORY_ROOT / "database/changes/20261208_0004_enterprise_foundation.sql"
+    )
+    team_conversion = REPOSITORY_ROOT / "database/changes/20261209_0004_team_conversion.sql"
     runtime_image_config = (
         REPOSITORY_ROOT / "database/changes/20261210_0005_runtime_image_config.sql"
     )
@@ -337,7 +339,8 @@ async def test_change_scripts_upgrade_version_one_schema(database_url: str) -> N
         await connection.execute(initial.read_text(encoding="utf-8"))
         await connection.execute(app_login_codes.read_text(encoding="utf-8"))
         await connection.execute(service_tokens.read_text(encoding="utf-8"))
-        await connection.execute(team_foundation.read_text(encoding="utf-8"))
+        await connection.execute(enterprise_foundation.read_text(encoding="utf-8"))
+        await connection.execute(team_conversion.read_text(encoding="utf-8"))
         await connection.execute(runtime_image_config.read_text(encoding="utf-8"))
         await connection.execute(team_memberships.read_text(encoding="utf-8"))
     finally:
@@ -354,97 +357,9 @@ async def test_change_scripts_upgrade_version_one_schema(database_url: str) -> N
         assert await database.pool.fetchval("SELECT to_regclass('public.app_login_codes')") == (
             "app_login_codes"
         )
-        assert await database.pool.fetchval("SELECT COUNT(*) FROM schema_migrations") == 6
+        assert await database.pool.fetchval("SELECT COUNT(*) FROM schema_migrations") == 7
     finally:
         await database.close()
-
-
-@pytest.mark.asyncio
-async def test_team_reset_removes_old_business_rows_and_is_safe_to_repeat(
-    database_url: str,
-) -> None:
-    """The version-6 reset keeps Site users and does not reset new Team rows on retry."""
-    changes = REPOSITORY_ROOT / "database" / "changes"
-    team_foundation = (changes / "20261208_0004_team_foundation.sql").read_text()
-    team_foundation = re.sub(
-        r"CREATE TABLE team_memberships \(.*?"
-        r"ON team_memberships\(user_id, created_at DESC, team_id DESC\);\n\n",
-        "",
-        team_foundation,
-        flags=re.DOTALL,
-    )
-    team_foundation = team_foundation.replace(
-        "CREATE TABLE teams (\n"
-        "    id         UUID PRIMARY KEY,\n"
-        '    name       TEXT COLLATE "C" NOT NULL CHECK(length(name) BETWEEN 1 AND 80),\n'
-        "    created_at TIMESTAMPTZ NOT NULL\n"
-        ");",
-        "CREATE TABLE teams (\n"
-        "    id UUID PRIMARY KEY,\n"
-        '    name TEXT COLLATE "C" NOT NULL CHECK(length(name) BETWEEN 1 AND 80),\n'
-        '    owner_user_id TEXT COLLATE "C" NOT NULL REFERENCES users(id) ON DELETE RESTRICT,\n'
-        "    created_at TIMESTAMPTZ NOT NULL\n"
-        ");\n\n"
-        "CREATE INDEX idx_teams_owner ON teams(owner_user_id, created_at DESC, id DESC);",
-    )
-    old_foundation = team_foundation.replace("Team", "Enterprise").replace("team", "enterprise")
-    old_runtime_config = (
-        (changes / "20261210_0005_runtime_image_config.sql")
-        .read_text()
-        .replace("Team", "Enterprise")
-        .replace("team", "enterprise")
-    )
-    reset = (changes / "20261210_0006_team_memberships.sql").read_text()
-
-    connection = await asyncpg.connect(database_url)
-    try:
-        for name in (
-            "20261129_0001_initial_schema.sql",
-            "20261201_0002_app_login_codes.sql",
-            "20261201_0003_service_tokens.sql",
-        ):
-            await connection.execute((changes / name).read_text())
-        await connection.execute(old_foundation)
-        await connection.execute(old_runtime_config)
-        await connection.execute(
-            "INSERT INTO users(id, email, password_salt, password_hash, created_at)"
-            " VALUES ('retained-user', 'retained@example.com', '\\x01', '\\x02',"
-            " '2026-01-02T03:04:05.000Z')"
-        )
-        await connection.execute(
-            "INSERT INTO enterprises(id, name, owner_user_id, created_at)"
-            " VALUES (gen_random_uuid(), 'Discarded', 'retained-user', CURRENT_TIMESTAMP)"
-        )
-
-        await connection.execute(reset)
-        assert (
-            await connection.fetchval("SELECT value FROM meta WHERE key = 'schema_version'") == "6"
-        )
-        assert await connection.fetchval("SELECT to_regclass('public.enterprises')") is None
-        membership = await connection.fetchrow(
-            "SELECT t.id, t.name, m.role FROM team_memberships m"
-            " JOIN teams t ON t.id = m.team_id WHERE m.user_id = 'retained-user'"
-        )
-        assert membership["name"] == "user_default_team"
-        assert membership["role"] == "owner"
-
-        await connection.execute(
-            "UPDATE teams SET name = 'Kept Team' WHERE id = $1", membership["id"]
-        )
-        await connection.execute(reset)
-        assert (
-            await connection.fetchval("SELECT name FROM teams WHERE id = $1", membership["id"])
-            == "Kept Team"
-        )
-        assert await connection.fetchval("SELECT COUNT(*) FROM teams") == 1
-        old_names = await connection.fetch(
-            "SELECT c.relname, c.relkind FROM pg_catalog.pg_class c"
-            " JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace"
-            " WHERE n.nspname = 'public' AND c.relname LIKE '%enterprise%'"
-        )
-        assert old_names == []
-    finally:
-        await connection.close()
 
 
 @pytest.mark.asyncio

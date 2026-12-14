@@ -145,11 +145,12 @@ INSERT INTO schema_migrations(name) VALUES ('20261129_0001_initial_schema.sql');
 INSERT INTO schema_migrations(name) VALUES ('20261201_0002_app_login_codes.sql');
 INSERT INTO schema_migrations(name) VALUES ('20261201_0003_service_tokens.sql');
 
--- Keep the team foundation identical to the release change script.
-\ir ../changes/20261208_0004_team_foundation.sql
+-- Keep the version 4 scripts identical to the release change scripts.
+\ir ../changes/20261208_0004_enterprise_foundation.sql
+\ir ../changes/20261209_0004_team_conversion.sql
 
 -- Keep the runtime image configuration identical to the release change script.
 \ir ../changes/20261210_0005_runtime_image_config.sql
 
--- Record Team membership initialization and reset retained Site accounts.
+-- Record the Owner memberships of retained Site accounts.
 \ir ../changes/20261210_0006_team_memberships.sql
